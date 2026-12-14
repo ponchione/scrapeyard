@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -80,10 +81,19 @@ def get_result_store() -> ResultStore:
     async def _active_lookup(project: str, job_name: str, run_id: str) -> bool:
         return await job_store.result_run_is_active(project, job_name, run_id)
 
+    active_runs_snapshot: Callable[[], Awaitable[set[tuple[str, str, str]]]] | None = None
+    if isinstance(job_store, SQLiteJobStore):
+        active_runs_snapshot = job_store.list_active_run_identities
+    elif "list_active_run_identities" in getattr(job_store, "__dict__", ()):
+        candidate = job_store.__dict__["list_active_run_identities"]
+        if callable(candidate):
+            active_runs_snapshot = candidate
+
     return LocalResultStore(
         settings.storage_results_dir,
         _lookup,
         _active_lookup,
+        active_runs_snapshot=active_runs_snapshot,
         max_serialized_result_bytes=settings.run_max_serialized_result_bytes,
         max_artifact_tree_bytes=(
             2
@@ -197,10 +207,13 @@ class _DomainGuardHolder:
         self._instance: DomainGuard | None = None
 
     def init(self, redis: ArqRedis | None = None) -> DomainGuard:
-        if get_settings().domain_rate_limit_shared and redis is not None:
+        settings = get_settings()
+        if settings.domain_rate_limit_shared and redis is not None:
             self._instance = RedisDomainGuard(redis)
         else:
-            self._instance = LocalDomainGuard()
+            self._instance = LocalDomainGuard(
+                max_domains=settings.domain_rate_limit_max_domains,
+            )
         return self._instance
 
     def get(self) -> DomainGuard:
@@ -351,6 +364,7 @@ def get_scheduler() -> SchedulerService:
         ),
         result_store=get_result_store(),
         misfire_grace_seconds=settings.scheduler_misfire_grace_seconds,
+        webhook_notifier=get_webhook_dispatcher(),
     )
 
 

@@ -150,6 +150,9 @@ COMPOSE_ARGS=(
 )
 CREDENTIAL_DIR=""
 BACKUP_DIR=""
+API_KEY=""
+ENCRYPTION_KEY=""
+DIAGNOSTICS_LEAKED=0
 CLEANUP_COMPLETE=0
 APPARMOR_PROFILE_ACTIVE=0
 POLICY_MODE=""
@@ -241,26 +244,40 @@ cleanup_resources() {
 }
 
 scan_diagnostics() {
-  local key=$1
-  if grep -R -F -- "$key" "$DIAGNOSTICS_DIR" >/dev/null 2>&1; then
-    fail "generated API credential appeared in diagnostics"
+  local key=${1:-}
+  if [[ -n "$key" ]] && grep -R -F -- "$key" "$DIAGNOSTICS_DIR" >/dev/null 2>&1; then
+    DIAGNOSTICS_LEAKED=1
+    rm -rf -- "$DIAGNOSTICS_DIR"
+    fail "generated API credential appeared in diagnostics; they were deleted"
+  fi
+  if [[ -n "${ENCRYPTION_KEY:-}" ]] && grep -R -F -- "$ENCRYPTION_KEY" "$DIAGNOSTICS_DIR" >/dev/null 2>&1; then
+    DIAGNOSTICS_LEAKED=1
+    rm -rf -- "$DIAGNOSTICS_DIR"
+    fail "generated encryption key appeared in diagnostics; they were deleted"
   fi
   if grep -R -a -l -E 'SQLite format 3|BEGIN (IMMEDIATE )?TRANSACTION|CREATE TABLE webhook_deliveries' \
     "$DIAGNOSTICS_DIR" >/dev/null 2>&1; then
-    fail "database or backup contents appeared in diagnostics"
+    DIAGNOSTICS_LEAKED=1
+    rm -rf -- "$DIAGNOSTICS_DIR"
+    fail "database or backup contents appeared in diagnostics; they were deleted"
   fi
   if find "$DIAGNOSTICS_DIR" -type f \( -name '*.db' -o -name '*.sqlite*' -o -name '*.aof' -o -name '*.rdb' \) \
     -print -quit | grep -q .; then
-    fail "database or Redis persistence file appeared in diagnostics"
+    DIAGNOSTICS_LEAKED=1
+    rm -rf -- "$DIAGNOSTICS_DIR"
+    fail "database or Redis persistence file appeared in diagnostics; they were deleted"
   fi
 }
 
 on_exit() {
   local status=$?
   trap - EXIT INT TERM HUP
-  if ((status != 0)); then
+  if ((status != 0 && DIAGNOSTICS_LEAKED == 0)); then
     echo "Qualification failed; retaining bounded diagnostics in $DIAGNOSTICS_DIR" >&2
     capture_diagnostics
+    if [[ -d "$DIAGNOSTICS_DIR" ]]; then
+      (scan_diagnostics "${API_KEY:-}") || true
+    fi
   fi
   if ((CLEANUP_COMPLETE == 0)); then
     cleanup_resources

@@ -171,8 +171,7 @@ describe_outcome() {
   elif [[ -z "$containers" ]]; then
     running="the application is stopped; promote a retained release to start it"
   else
-    # shellcheck disable=SC2086
-    image=$(docker inspect --format '{{.Image}}' $containers 2>/dev/null | head -n 1)
+    image=$(docker inspect --format '{{.Image}}' "${containers%%$'\n'*}" 2>/dev/null || true)
     if [[ -z "$image" ]] || ! grep -q -F -- "\"scrapeyard\": \"$image\"" "$release/manifest.json"; then
       running="the application is still running the earlier release"
     elif [[ "$promoted" == "$release" ]]; then

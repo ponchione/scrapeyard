@@ -510,7 +510,8 @@ def witness(credentials, restored=False, left_out=()):
 
 def envelope(job_id):
     path = os.path.join(os.environ.get("SCRAPEYARD_DB_DIR", "/data/db"), "jobs.db")
-    database = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    quoted = urllib.parse.quote(path, safe="/:")
+    database = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
     try:
         row = database.execute("SELECT config_yaml FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     finally:
@@ -724,7 +725,7 @@ created, release, image, project, keys, manifest, witness_path, database_path = 
 witness = json.load(open(witness_path, encoding="utf-8"))
 witnessed = {job["job_id"] for job in witness["jobs"]}
 covered = witness["projects"]
-database = sqlite3.connect(f"file:{urllib.parse.quote(database_path)}?mode=ro&immutable=1", uri=True)
+database = sqlite3.connect(f"file:{urllib.parse.quote(database_path, safe='/:')}?mode=ro&immutable=1", uri=True)
 try:
     stored = database.execute("SELECT job_id, project FROM jobs").fetchall()
 finally:
@@ -1166,6 +1167,8 @@ case "$ACTION" in
     # and removes the plaintext such a run left.
     [[ $# -eq 0 ]] || usage
     install -d -m 700 "$LOCK_DIR"
+    exec 8>>"$LOCK_DIR/backup.lock"
+    flock --nonblock 8 || exit 0
     if [[ -e "$STOP_MARKER" ]]; then
       echo "scrapeyard backup: a backup stopped the application and did not start it again; starting $UNIT" >&2
       # Not waited for: while the backup unit is still stopping, systemd holds
@@ -1173,8 +1176,7 @@ case "$ACTION" in
       systemctl start --no-block "$UNIT"
       rm -f -- "$STOP_MARKER"
     fi
-    exec 8>>"$LOCK_DIR/backup.lock"
-    ! flock --nonblock 8 || sweep_leftovers
+    sweep_leftovers
     ;;
   restore-test|restore)
     [[ $# -eq 3 && "$2" == "--identity" ]] || usage

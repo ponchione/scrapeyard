@@ -16,7 +16,7 @@ import os
 import platform
 import sqlite3
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from datetime import timedelta
 from pathlib import Path
@@ -71,19 +71,34 @@ async def measure(args, layout, root):
                         await database._apply_migration(db, migration)
             if layout == "shared_file":
                 for name in ("errors.db", "results_meta.db"):
-                    db = await aiosqlite.connect(root / "db" / "jobs.db")
+                    existing = manager._connections.pop(name, None)
+                    if existing is not None:
+                        await existing.close()
+                    existing_pool = manager._read_pools.pop(name, None)
+                    if existing_pool is not None:
+                        await database._close_all(existing_pool.all_connections)
+                    db = await database._connect(root / "db" / "jobs.db")
+                    try:
+                        db.row_factory = aiosqlite.Row
+                        await database._apply_connection_pragmas(db)
+                    except BaseException:
+                        await db.close()
+                        raise
                     manager._connections[name] = db
-                    db.row_factory = aiosqlite.Row
-                    await database._apply_connection_pragmas(db)
 
         waits = {key: [] for key in ("reader", "writer")}
         holds = {key: [] for key in waits}
         original_get = manager.get
+        original_open_read = manager._open_read_connection
+
+        async def shared_file_open_read(_name: str) -> aiosqlite.Connection:
+            return await original_open_read("jobs.db")
 
         @asynccontextmanager
-        async def measured_get(name):
+        async def measured_get(name: str, *, readonly: bool = False):
             started = time.perf_counter()
-            async with original_get("jobs.db" if layout == "shared_connection" else name) as db:
+            target = "jobs.db" if layout == "shared_connection" else name
+            async with original_get(target, readonly=readonly) as db:
                 acquired = time.perf_counter()
                 operation = OPERATION.get()
                 if operation in waits:
@@ -94,9 +109,13 @@ async def measure(args, layout, root):
                     if operation in holds:
                         holds[operation].append((time.perf_counter() - acquired) * 1000)
 
-        with patch.object(database, "_default_manager", manager), patch.object(
-            manager, "get", measured_get,
-        ):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(database, "_default_manager", manager))
+            stack.enter_context(patch.object(manager, "get", measured_get))
+            if layout == "shared_file":
+                stack.enter_context(
+                    patch.object(manager, "_open_read_connection", shared_file_open_read)
+                )
             return await workload(args, layout, waits, holds)
     finally:
         await manager.close()
@@ -247,6 +266,9 @@ async def benchmark(args):
                     ),
                     "SCRAPEYARD_ENCRYPTION_KEYS": '{"benchmark":"MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="}',
                     "SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID": "benchmark",
+                    # Admission otherwise samples the host's real cgroup, so a busy
+                    # workstation refuses every scratch job in the benchmark.
+                    "SCRAPEYARD_WORKERS_MEMORY_LIMIT_MB": "0",
                 }):
                     get_settings.cache_clear()
                     reset_cached_dependencies()

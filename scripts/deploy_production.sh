@@ -47,7 +47,10 @@ archive=$work/release/$name.tar.zst
 (cd "$work/release" && sha256sum -c --quiet "$name.tar.zst.sha256") || fail "the archive fails its checksum"
 sum=$(cut -d' ' -f1 "$work/release/$name.tar.zst.sha256")
 
-remote=/home/$(ssh "$HOST" id -un)/$name.tar.zst
+remote_home=$(ssh "$HOST" 'printf %s "$HOME"')
+[[ -n "$remote_home" && "$remote_home" == /* && "$remote_home" != *"'"* && "$remote_home" != *$'\n'* ]] ||
+  fail "could not determine a safe remote home directory on $HOST"
+remote="${remote_home%/}/$name.tar.zst"
 echo "Copying it to $HOST..."
 scp -q "$archive" "$HOST:$remote"
 # The deployment runs in its own unit, so a dropped connection cannot stop it

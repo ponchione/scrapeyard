@@ -206,16 +206,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    if args.scope == "export-production":
-        if args.output is None:
-            _parser().error("--output is required with export-production")
-        export_production_requirements(args.output.resolve())
-        return 0
-    if args.output is not None:
-        _parser().error("--output is only valid with export-production")
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.scope == "export-production" and args.output is None:
+        parser.error("--output is required with export-production")
+    if args.scope != "export-production" and args.output is not None:
+        parser.error("--output is only valid with export-production")
 
     try:
+        if args.scope == "export-production":
+            assert args.output is not None
+            export_production_requirements(args.output.resolve())
+            return 0
         if args.scope in {"development", "all"}:
             audit_development(args.exceptions.resolve())
         if args.scope in {"production", "all"}:

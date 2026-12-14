@@ -81,6 +81,7 @@ async def attest_connected_ip_policy(settings: ServiceSettings) -> None:
     except OSError as exc:
         denied_errors = {
             errno.EACCES,
+            errno.EPERM,
             errno.ECONNREFUSED,
             errno.EHOSTUNREACH,
             errno.ENETUNREACH,

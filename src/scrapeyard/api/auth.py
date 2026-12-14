@@ -45,7 +45,6 @@ class AuthenticatedCaller:
     credential_name: str | None
     scopes: frozenset[AuthScope]
     projects: frozenset[str] | None
-    authentication_enabled: bool
 
     def permits_project(self, project: str) -> bool:
         return self.projects is None or project in self.projects
@@ -56,14 +55,12 @@ LOCAL_DEVELOPMENT_CALLER = AuthenticatedCaller(
     credential_name=None,
     scopes=ALL_AUTH_SCOPES,
     projects=None,
-    authentication_enabled=False,
 )
 PUBLIC_CALLER = AuthenticatedCaller(
     identity="public",
     credential_name=None,
     scopes=frozenset(),
     projects=None,
-    authentication_enabled=True,
 )
 
 
@@ -187,7 +184,6 @@ def authenticate_api_key(
         credential_name=matched.name,
         scopes=matched.scopes,
         projects=matched.projects,
-        authentication_enabled=True,
     )
 
 

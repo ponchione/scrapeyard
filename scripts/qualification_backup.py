@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import urllib.parse
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -282,6 +283,12 @@ def regular_files(root: Path) -> list[Path]:
     return files
 
 
+def _sqlite_readonly_uri(path: Path, *, immutable: bool = True) -> str:
+    quoted = urllib.parse.quote(str(path), safe="/:")
+    suffix = "&immutable=1" if immutable else ""
+    return f"file:{quoted}?mode=ro{suffix}"
+
+
 def sqlite_snapshot(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     # A read-only connection to a database in WAL mode makes -wal and -shm
@@ -294,7 +301,7 @@ def sqlite_snapshot(source: Path, destination: Path) -> None:
     logged = (wal.exists() and wal.stat().st_size > 0) or source.with_name(f"{source.name}-journal").exists()
     with (
         closing(
-            sqlite3.connect(f"file:{source}?mode=ro{'' if logged else '&immutable=1'}", uri=True)
+            sqlite3.connect(_sqlite_readonly_uri(source, immutable=not logged), uri=True)
         ) as src,
         closing(sqlite3.connect(destination)) as dst,
     ):
@@ -410,7 +417,7 @@ def _sqlite_contract(
         path = payload / "db" / database
         if not path.is_file():
             raise BackupError(f"required database absent from payload: {database}")
-        with closing(sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)) as db:
+        with closing(sqlite3.connect(_sqlite_readonly_uri(path), uri=True)) as db:
             integrity = db.execute("PRAGMA integrity_check").fetchone()
             if integrity != ("ok",):
                 raise BackupError(f"SQLite integrity check failed for {database}: {integrity}")
@@ -481,12 +488,12 @@ def _sqlite_contract(
     jobs_db = payload / "db" / "jobs.db"
     results_db = payload / "db" / "results_meta.db"
     errors_db = payload / "db" / "errors.db"
-    with closing(sqlite3.connect(f"file:{jobs_db}?mode=ro&immutable=1", uri=True)) as jobs:
+    with closing(sqlite3.connect(_sqlite_readonly_uri(jobs_db), uri=True)) as jobs:
         job_run_pairs = {
             (row[0], row[1])
             for row in jobs.execute("SELECT job_id, run_id FROM job_runs")
         }
-    with closing(sqlite3.connect(f"file:{results_db}?mode=ro&immutable=1", uri=True)) as results:
+    with closing(sqlite3.connect(_sqlite_readonly_uri(results_db), uri=True)) as results:
         for job_id, run_id, file_path in results.execute(
             "SELECT job_id, run_id, file_path FROM results_meta"
         ):
@@ -500,7 +507,7 @@ def _sqlite_contract(
             )
             if not (payload / "results" / relative / "results.json").is_file():
                 raise BackupError(f"result artifact is missing for {job_id}/{run_id}")
-    with closing(sqlite3.connect(f"file:{errors_db}?mode=ro&immutable=1", uri=True)) as errors:
+    with closing(sqlite3.connect(_sqlite_readonly_uri(errors_db), uri=True)) as errors:
         for job_id, run_id in errors.execute("SELECT job_id, run_id FROM errors"):
             if (job_id, run_id) not in job_run_pairs:
                 raise BackupError(f"error row has no matching job/run: {job_id}/{run_id}")
@@ -699,7 +706,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv or sys.argv[1:])
+    args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         if args.command == "create":
             result = create_backup(

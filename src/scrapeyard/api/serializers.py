@@ -72,23 +72,48 @@ def serialize_job_summary(
     }
 
 
-async def redact_job_config(config_yaml: str) -> str:
+def lookup_redacted_job_config(config_hash: str) -> str | None:
+    """Return a cached redacted config for *config_hash*, promoting it in LRU."""
+    cached = _redacted_configs.get(config_hash)
+    if cached is not None:
+        _redacted_configs.move_to_end(config_hash)
+    return cached
+
+
+def _store_redacted_job_config(config_hash: str, redacted: str) -> None:
+    if len(redacted) <= _REDACTED_CONFIG_CACHE_MAX_CHARS:
+        _redacted_configs[config_hash] = redacted
+        _redacted_configs.move_to_end(config_hash)
+        if len(_redacted_configs) > _REDACTED_CONFIG_CACHE_ENTRIES:
+            _redacted_configs.popitem(last=False)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+async def redact_job_config(
+    config_yaml: str,
+    *,
+    config_hash: str | None = None,
+) -> str:
     """Return the stored config with secrets redacted, as GET /jobs/{id} shows it.
 
     Redaction parses and re-dumps the whole YAML (about 80 ms at 110 KB), so it
     runs in a thread. Clients poll this route, so small results are cached by
     the config's SHA-256; redaction depends on nothing else.
     """
-    digest = hashlib.sha256(config_yaml.encode("utf-8")).hexdigest()
-    cached = _redacted_configs.get(digest)
+    if config_hash:
+        digest = config_hash
+    elif len(config_yaml) >= 4096:
+        digest = await asyncio.to_thread(_sha256_text, config_yaml)
+    else:
+        digest = _sha256_text(config_yaml)
+    cached = lookup_redacted_job_config(digest)
     if cached is not None:
-        _redacted_configs.move_to_end(digest)
         return cached
     redacted = await asyncio.to_thread(redact_sensitive_config_text, config_yaml)
-    if len(redacted) <= _REDACTED_CONFIG_CACHE_MAX_CHARS:
-        _redacted_configs[digest] = redacted
-        if len(_redacted_configs) > _REDACTED_CONFIG_CACHE_ENTRIES:
-            _redacted_configs.popitem(last=False)
+    _store_redacted_job_config(digest, redacted)
     return redacted
 
 

@@ -62,6 +62,7 @@ async def submit_scrape_job(
     sync_poll_delay_seconds: float,
     idempotency: IdempotencyContext | None = None,
     idempotency_retention_hours: int = 24,
+    config_hash: str | None = None,
 ) -> ScrapeSubmission:
     wait_for_completion = should_wait_for_completion(config)
     job, should_enqueue, replayed = await _save_adhoc_job(
@@ -71,6 +72,7 @@ async def submit_scrape_job(
         idempotency=idempotency,
         response_mode="sync" if wait_for_completion else "async",
         idempotency_retention_hours=idempotency_retention_hours,
+        config_hash=config_hash,
     )
     submitted_run_id = _require_run_id(job)
 
@@ -120,7 +122,16 @@ async def submit_scrape_job(
             timeout_seconds=sync_timeout_seconds,
             poll_delay_seconds=sync_poll_delay_seconds,
         )
-    updated_job = await job_store.get_job(job.job_id)
+    try:
+        updated_job = await job_store.get_job_metadata(job.job_id)
+    except KeyError:
+        return ScrapeSubmission(
+            job_id=job.job_id,
+            run_id=submitted_run_id,
+            status=JobStatus.cancelled.value,
+            completed=False,
+            replayed=replayed,
+        )
     durable_status = updated_job.status
     submitted_run = None
     if updated_job.current_run_id != submitted_run_id:
@@ -169,7 +180,17 @@ async def _save_adhoc_job(
     idempotency: IdempotencyContext | None,
     response_mode: str,
     idempotency_retention_hours: int,
+    config_hash: str | None = None,
 ) -> tuple[Job, bool, bool]:
+    request_hash = (
+        None
+        if idempotency is None
+        else (
+            config_hash
+            if config_hash is not None
+            else hashlib.sha256(config_yaml.encode("utf-8")).hexdigest()
+        )
+    )
     last_duplicate: DuplicateJobError | None = None
     for _ in range(_ADHOC_JOB_SAVE_ATTEMPTS):
         job = Job(
@@ -185,11 +206,12 @@ async def _save_adhoc_job(
             if idempotency is None:
                 await job_store.save_job(job)
                 return job, True, False
+            assert request_hash is not None
             outcome = await job_store.create_idempotent_job(
                 job,
                 caller_scope=idempotency.caller_scope,
                 key_digest=idempotency.key_digest,
-                request_hash=hashlib.sha256(config_yaml.encode("utf-8")).hexdigest(),
+                request_hash=request_hash,
                 response_mode=response_mode,
                 expires_at=job.created_at + timedelta(hours=idempotency_retention_hours),
             )
@@ -277,7 +299,10 @@ async def wait_for_persisted_job(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     while True:
-        job = await job_store.get_job_metadata(job_id)
+        try:
+            job = await job_store.get_job_metadata(job_id)
+        except KeyError:
+            return False
         if job.status in {JobStatus.complete, JobStatus.partial, JobStatus.failed}:
             return True
         if job.status in {JobStatus.cancelled, JobStatus.deleting}:

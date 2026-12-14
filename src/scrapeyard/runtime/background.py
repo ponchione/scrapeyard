@@ -47,10 +47,6 @@ class BackgroundLoopMonitor:
         return self._consecutive_failures
 
     @property
-    def last_success_at(self) -> float | None:
-        return self._last_success_at
-
-    @property
     def last_failure_at(self) -> float | None:
         return self._last_failure_at
 
@@ -76,7 +72,9 @@ class BackgroundLoopMonitor:
             return False
         if self._consecutive_failures > self._failure_grace_count:
             return False
-        last_healthy = self._last_success_at or self._started_at
+        last_healthy = (
+            self._started_at if self._last_success_at is None else self._last_success_at
+        )
         return self._now() - last_healthy <= self._grace_seconds
 
     @property

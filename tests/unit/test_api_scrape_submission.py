@@ -129,7 +129,7 @@ async def test_submit_scrape_job_reports_sync_completion():
         return saved_job.model_copy(update={"status": JobStatus.complete})
 
     job_store.save_job.side_effect = _save_job
-    job_store.get_job.side_effect = _get_job
+    job_store.get_job_metadata.side_effect = _get_job
     worker_pool.enqueue.return_value = _QueuedJob()
 
     submission = await submit_scrape_job(
@@ -162,7 +162,7 @@ async def test_queue_handler_completion_does_not_complete_an_active_durable_run(
         return saved_job.model_copy(update={"status": durable_status})
 
     job_store.save_job.side_effect = _save_job
-    job_store.get_job.side_effect = _get_job
+    job_store.get_job_metadata.side_effect = _get_job
     worker_pool.enqueue.return_value = _QueuedJob()
 
     submission = await submit_scrape_job(
@@ -198,7 +198,7 @@ async def test_queue_handler_completion_never_reads_artifact_for_replacement_run
         )
 
     job_store.save_job.side_effect = _save_job
-    job_store.get_job.side_effect = _get_job
+    job_store.get_job_metadata.side_effect = _get_job
     job_store.get_job_run.return_value = None
     worker_pool.enqueue.return_value = _QueuedJob()
 
@@ -231,7 +231,7 @@ async def test_submit_scrape_job_returns_queued_when_sync_wait_times_out():
         return saved_job
 
     job_store.save_job.side_effect = _save_job
-    job_store.get_job.side_effect = _get_job
+    job_store.get_job_metadata.side_effect = _get_job
 
     submission = await submit_scrape_job(
         config_yaml="project: integ",
@@ -262,7 +262,7 @@ async def test_sync_timeout_reports_current_persisted_running_status():
         return saved_job.model_copy(update={"status": JobStatus.running})
 
     job_store.save_job.side_effect = _save_job
-    job_store.get_job.side_effect = _get_job
+    job_store.get_job_metadata.side_effect = _get_job
 
     submission = await submit_scrape_job(
         config_yaml="project: integ",
