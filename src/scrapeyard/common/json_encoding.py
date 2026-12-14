@@ -16,6 +16,8 @@ _SIZE_WALK_DEPTH = 4
 _ENCODE_WALK_DEPTH = 4
 # Most consecutive list elements encoded by one C-encoder call.
 _ENCODE_MAX_BATCH = 256
+# Minimum child container size before _compact_json_size walks a dict in Python.
+_SIZE_RECURSE_THRESHOLD = 16
 # Same output as iter_json_bytes' defaults; ASCII-only, so characters are bytes.
 _SIZE_ENCODER = json.JSONEncoder(default=str, separators=(",", ":"))
 
@@ -108,13 +110,46 @@ def compact_json_size(data: Any) -> int:
     return _compact_json_size(data, _SIZE_WALK_DEPTH)
 
 
+def _should_walk_dict(mapping: dict[Any, Any], depth: int) -> bool:
+    for item in mapping.values():
+        item_type = type(item)
+        if item_type is list:
+            if len(item) > _SIZE_RECURSE_THRESHOLD:
+                return True
+        elif item_type is dict and (
+            len(item) > _SIZE_RECURSE_THRESHOLD
+            or (depth > 1 and _should_walk_dict(item, depth - 1))
+        ):
+            return True
+    return False
+
+
 def _compact_json_size(value: Any, depth: int) -> int:
     if depth and type(value) is list and value:
-        # "[" + items joined by "," + "]"
-        return len(value) + 1 + sum(_compact_json_size(item, depth - 1) for item in value)
-    if depth and type(value) is dict and value and any(
-        type(item) in (list, dict) for item in value.values()
-    ):
+        encode = _SIZE_ENCODER.encode
+        size = 1
+        start = 0
+        batch = 1
+        total = len(value)
+        while start < total:
+            if batch == 1:
+                encoded_len = len(encode(value[start]))
+                size += encoded_len + 1
+                start += 1
+                batch = 2 if encoded_len < _JSON_TEXT_CHUNK_CHARS else 1
+            else:
+                end = start + batch
+                encoded_len = len(encode(value[start:end]))
+                # encode(slice) includes "[" and "]"; content + comma/"]" is encoded_len - 1.
+                size += encoded_len - 1
+                start = end
+                batch = (
+                    min(batch * 2, _ENCODE_MAX_BATCH)
+                    if encoded_len < _JSON_TEXT_CHUNK_CHARS
+                    else 1
+                )
+        return size
+    if depth and type(value) is dict and value and _should_walk_dict(value, depth):
         # "{" + '"key":value' pairs joined by "," + "}"
         size = len(value) + 1
         for key, item in value.items():

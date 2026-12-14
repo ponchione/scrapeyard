@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, NoReturn, TypeVar
 
-from scrapeyard.common.async_tools import cancel_task_nowait, shield
+from scrapeyard.common.async_tools import cancel_task_nowait
 from scrapeyard.common.host_verdicts import PublicHostVerdicts
 from scrapeyard.common.traffic import HostTraffic
 
@@ -56,14 +56,6 @@ class BudgetExceeded(Exception):
             f"Run budget exceeded: {self.limit_name.value} "
             f"configured={self.configured_limit} observed={self.observed_amount}"
         )
-
-    def as_dict(self) -> dict[str, NumericLimit | str]:
-        """Return the stable structured representation used by APIs and results."""
-        return {
-            "limit_name": self.limit_name.value,
-            "configured_limit": self.configured_limit,
-            "observed_amount": self.observed_amount,
-        }
 
 
 class RunBudget:
@@ -240,6 +232,7 @@ class RunBudget:
             raise ValueError("Fetched byte amount cannot be negative")
         self.check_deadline()
         async with self._counter_lock:
+            self.check_deadline()
             observed = self._fetched_bytes + amount
             if observed > self.max_fetched_bytes:
                 self._exhausted = BudgetExceeded(
@@ -274,7 +267,8 @@ class RunBudget:
         if task in done:
             return task.result()
         cancel_task_nowait(task)
-        self._exhausted = self._duration_error()
+        if self._exhausted is None:
+            self._exhausted = self._duration_error()
         raise self._exhausted
 
     async def wait_for_owned(self, awaitable: Awaitable[T]) -> T:
@@ -303,7 +297,8 @@ class RunBudget:
         if task in done:
             return task.result()
         await self._cancel_owned(task)
-        self._exhausted = self._duration_error()
+        if self._exhausted is None:
+            self._exhausted = self._duration_error()
         raise self._exhausted
 
     @staticmethod
@@ -311,16 +306,17 @@ class RunBudget:
         """Wait for cancellation acknowledgement despite repeated caller cancels."""
 
         task.cancel()
+        caller_cancelled = False
         while not task.done():
             try:
-                await shield(task)
+                await asyncio.wait((task,))
             except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
+                caller_cancelled = True
         if task.done() and not task.cancelled():
             with suppress(Exception):
                 task.result()
+        if caller_cancelled:
+            raise asyncio.CancelledError
 
     async def sleep(self, delay_seconds: float) -> None:
         """Sleep under the one overall deadline."""
@@ -356,7 +352,6 @@ class RunBudget:
 
         if amount < 0:
             raise ValueError("Extracted record amount cannot be negative")
-        self.check_deadline()
         with self._record_counter_lock:
             self.check_deadline()
             observed = self._extracted_records + amount
@@ -390,7 +385,6 @@ class RunBudget:
 
         if amount < 0:
             raise ValueError("Estimated result byte amount cannot be negative")
-        self.check_deadline()
         with self._result_counter_lock:
             self.check_deadline()
             observed = self._estimated_result_bytes + amount

@@ -37,9 +37,7 @@ from scrapeyard.queue.heartbeat import RunHeartbeat, RunHeartbeatLeaseLost
 from scrapeyard.queue.run_lifecycle import build_run_paths, dispatch_webhook, save_run_result
 from scrapeyard.queue.worker_context import (
     JobExecutionContext,
-    OwnerFinalization,
     PersistedJobResult,
-    TargetProcessingContext,
 )
 from scrapeyard.queue.worker_output import (
     annotate_run_output,
@@ -61,13 +59,7 @@ from scrapeyard.storage.types import RunOwnershipError
 from scrapeyard.webhook.dispatcher import WebhookNotifier
 from scrapeyard.webhook.payload import build_terminal_webhook_delivery
 
-__all__ = [
-    "JobExecutionContext",
-    "OwnerFinalization",
-    "PersistedJobResult",
-    "TargetProcessingContext",
-    "scrape_task",
-]
+__all__ = ["scrape_task"]
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +156,7 @@ async def scrape_task(
     except BudgetExceeded as exc:
         metric_status = "failed"
         try:
-            await handle_budget_stop(
+            finalized = await handle_budget_stop(
                 job_id=job_id,
                 run_id=active_run_id,
                 context=context,
@@ -176,8 +168,10 @@ async def scrape_task(
                 error=exc,
                 now_fn=utc_now,
             )
+            if not finalized:
+                metric_status = "ignored"
         except asyncio.CancelledError:
-            metric_status = "cancelled"
+            metric_status = _cancellation_metric_status(context)
             if await handle_worker_cancellation(
                 job_id=job_id,
                 run_id=active_run_id,
@@ -191,7 +185,7 @@ async def scrape_task(
             ):
                 raise
     except asyncio.CancelledError:
-        metric_status = "cancelled"
+        metric_status = _cancellation_metric_status(context)
         if await handle_worker_cancellation(
             job_id=job_id,
             run_id=active_run_id,
@@ -231,7 +225,7 @@ async def scrape_task(
             await discard_unowned_result(
                 result_store, job_id, active_run_id, job_store=job_store, context=context
             )
-            await handle_execution_crash(
+            committed = await handle_execution_crash(
                 context=context,
                 job_id=job_id,
                 run_id=active_run_id,
@@ -240,8 +234,10 @@ async def scrape_task(
                 webhook_dispatcher=webhook_dispatcher,
                 now_fn=utc_now,
             )
+            if not committed:
+                metric_status = "ignored"
         except asyncio.CancelledError:
-            metric_status = "cancelled"
+            metric_status = _cancellation_metric_status(context)
             if await handle_worker_cancellation(
                 job_id=job_id,
                 run_id=active_run_id,
@@ -425,7 +421,6 @@ async def _persist_job_results(
     return PersistedJobResult(
         final_status=final_status,
         flat_data=flat_data,
-        all_errors=all_errors,
         save_meta=save_meta,
     )
 
@@ -471,6 +466,7 @@ async def _finalize_job_execution(
             ),
             webhook_delivery=webhook_delivery,
         )
+        context.finalization.committed_status = persisted.final_status.value
     except RunOwnershipError:
         logger.info(
             "Finalization rejected job_id=%s run_id=%s ownership_outcome=lost "
@@ -487,6 +483,12 @@ async def _finalize_job_execution(
         config=context.config,
         delivery=webhook_delivery,
     )
+
+
+def _cancellation_metric_status(context: JobExecutionContext | None) -> str:
+    if context is not None and context.finalization.committed_status is not None:
+        return context.finalization.committed_status
+    return "cancelled"
 
 
 def _run_superseded(job: Job, run_id: str | None) -> bool:

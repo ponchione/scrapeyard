@@ -165,6 +165,7 @@ class TargetErrorRecorder:
         target_url: str,
         fetcher_used: str,
         result: TargetResult,
+        attempt: int = 1,
     ) -> None:
         """Record a stop that never reached the site; circuit state is untouched."""
         self.pending_errors.extend(
@@ -173,7 +174,7 @@ class TargetErrorRecorder:
                 run_id=self.run_id,
                 project=self.project,
                 target_url=target_url,
-                attempt=1,
+                attempt=attempt,
                 fetcher_used=fetcher_used,
                 action=ActionTaken.skip,
                 result=result,

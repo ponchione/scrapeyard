@@ -22,6 +22,8 @@ from scrapeyard.engine.url_guard import (
 from scrapeyard.models.job import JobStatus
 from scrapeyard.queue.worker_context import JobExecutionContext
 
+_MERGE_RESERVE_CHUNK = 256
+
 
 def collect_result_payload(
     all_results: list[TargetResult],
@@ -167,19 +169,24 @@ def format_output(
         for result in all_results:
             source = url_host_label(result.url)
             source_field_size = size_fn({"_source": source}) - 2
-            for item in result.data:
-                if isinstance(item, dict):
-                    if "_source" in item:
-                        raise ValueError(
-                            "Extracted record contains reserved merge field '_source'"
-                        )
-                    if budget is not None:
-                        budget.reserve_estimated_result_bytes(
-                            source_field_size + int(bool(item))
-                        )
-                    merged.append({**item, "_source": source})
-                else:
-                    merged.append(item)
+            data = result.data
+            for start in range(0, len(data), _MERGE_RESERVE_CHUNK):
+                chunk = data[start : start + _MERGE_RESERVE_CHUNK]
+                chunk_bytes = 0
+                for item in chunk:
+                    if isinstance(item, dict):
+                        if "_source" in item:
+                            raise ValueError(
+                                "Extracted record contains reserved merge field '_source'"
+                            )
+                        chunk_bytes += source_field_size + int(bool(item))
+                if budget is not None and chunk_bytes:
+                    budget.reserve_estimated_result_bytes(chunk_bytes)
+                for item in chunk:
+                    if isinstance(item, dict):
+                        merged.append({**item, "_source": source})
+                    else:
+                        merged.append(item)
         return {**job_meta, "results": merged}
 
     grouped: dict[str, Any] = {}
@@ -350,8 +357,9 @@ def materialize_output_artifact(
         and config.resolved_secret_values
     ):
         # Every record of a target carries the same source, so each distinct
-        # source is redacted and measured once.
+        # source is redacted, measured, and reserved once.
         redacted_sources: dict[str, tuple[str, int, int]] = {}
+        source_growth: dict[str, int] = {}
         for item in output_data["results"]:
             if not isinstance(item, dict) or not isinstance(item.get("_source"), str):
                 continue
@@ -365,9 +373,11 @@ def materialize_output_artifact(
                 redacted_sources[source] = (redacted_source, source_count, growth)
             redacted_source, source_count, growth = redacted_sources[source]
             if growth > 0:
-                budget.reserve_estimated_result_bytes(growth)
+                source_growth[source] = source_growth.get(source, 0) + growth
             item["_source"] = redacted_source
             redaction_count += source_count
+        for growth_bytes in source_growth.values():
+            budget.reserve_estimated_result_bytes(growth_bytes)
     return _redact_output_artifact(
         config,
         output_data,

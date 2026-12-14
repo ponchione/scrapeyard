@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
+from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.common.budgets import BudgetExceeded
 from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.config.schema import FetcherType, TargetConfig
@@ -39,6 +40,18 @@ from scrapeyard.storage.types import RunOwnershipError
 logger = logging.getLogger(__name__)
 
 ScrapeTargetFn = Callable[..., Awaitable[TargetResult]]
+_DENIED_HOST_DETAIL = (
+    "Not attempted: an earlier target on this host was denied or challenged"
+)
+
+
+def _denied_host_result(url: str) -> TargetResult:
+    return TargetResult(
+        url=url,
+        status=TargetStatus.failed,
+        errors=[_DENIED_HOST_DETAIL],
+        error_detail=_DENIED_HOST_DETAIL,
+    )
 
 
 async def process_all_targets(
@@ -82,30 +95,28 @@ async def process_all_targets(
         pending_errors: list[ErrorRecord] = []
         cancelled = False
         target_result: TargetResult | None = None
-        target_started = 0.0
+        target_started: float | None = None
         try:
             async with sem:
                 await context.activity.checkpoint("before_target_fetch")
+                host = domain_guard_host(target_cfg.url)
+                if host in denied_hosts:
+                    return _denied_host_result(target_cfg.url)
                 if pacing and config.execution.delay_between > 0:
                     async with start_lock:
+                        if host in denied_hosts:
+                            return _denied_host_result(target_cfg.url)
                         wait_seconds = max(0.0, next_start_at - monotonic())
                         if wait_seconds > 0:
                             await context.budget.sleep(wait_seconds)
                             await context.activity.checkpoint("after_target_delay")
                         context.budget.check_deadline()
+                        if host in denied_hosts:
+                            return _denied_host_result(target_cfg.url)
                         next_start_at = monotonic() + config.execution.delay_between
                 context.budget.check_deadline()
-                host = domain_guard_host(target_cfg.url)
                 if host in denied_hosts:
-                    detail = (
-                        "Not attempted: an earlier target on this host was denied or challenged"
-                    )
-                    return TargetResult(
-                        url=target_cfg.url,
-                        status=TargetStatus.failed,
-                        errors=[detail],
-                        error_detail=detail,
-                    )
+                    return _denied_host_result(target_cfg.url)
                 target_started = monotonic()
                 with active_target():
                     target_result = await fetch_and_validate_target(
@@ -115,10 +126,11 @@ async def process_all_targets(
                         pending_errors=pending_errors,
                         scrape=scrape,
                     )
-                if (
+                denied = (
                     target_result.error_type in ACCESS_DENIAL_TYPES
                     or target_result.http_status in {401, 403, 407}
-                ):
+                )
+                if denied:
                     denied_hosts.add(host)
                     # 407 is a proxy credential failure, not the site denying access.
                     if (
@@ -131,6 +143,8 @@ async def process_all_targets(
                     pacing
                     and config.execution.post_target_delay > 0
                     and target_index < len(targets) - 1
+                    and not denied
+                    and target_result.error_type not in SELF_IMPOSED_ERROR_TYPES
                     and circuit_breaker.state(url_host_label(target_cfg.url))
                     is not CircuitState.open
                 ):
@@ -142,7 +156,7 @@ async def process_all_targets(
             pending_errors.clear()
             raise
         finally:
-            if target_started:
+            if target_started is not None:
                 observe_target(
                     status=(
                         "cancelled"
@@ -186,19 +200,23 @@ async def process_all_targets(
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if browser_pool is not None:
-                try:
-                    await browser_pool.aclose()
-                except Exception as exc:
-                    # Results are already extracted; a failed close must not lose them.
-                    logger.warning(
-                        "Closing shared browsers failed job_id=%s run_id=%s error_type=%s",
-                        job_id,
-                        run_id,
-                        type(exc).__name__,
+            try:
+                if tasks:
+                    await await_cleanup(
+                        asyncio.gather(*tasks, return_exceptions=True)
                     )
+            finally:
+                if browser_pool is not None:
+                    try:
+                        await await_cleanup(browser_pool.aclose())
+                    except Exception as exc:
+                        # Results are already extracted; a failed close must not lose them.
+                        logger.warning(
+                            "Closing shared browsers failed job_id=%s run_id=%s error_type=%s",
+                            job_id,
+                            run_id,
+                            type(exc).__name__,
+                        )
 
 
 async def fetch_and_validate_target(

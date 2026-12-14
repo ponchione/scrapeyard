@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from scrapeyard.common.async_tools import shield
+from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.common.budgets import BudgetExceeded
 from scrapeyard.common.time import utc_now
 from scrapeyard.config.schema import GroupBy
@@ -167,7 +167,7 @@ async def handle_execution_crash(
     error_store: ErrorStore,
     webhook_dispatcher: WebhookNotifier | None,
     now_fn: Callable[[], datetime] = utc_now,
-) -> None:
+) -> bool:
     failed_at = now_fn()
     error_count = await error_count_snapshot(
         error_store,
@@ -191,11 +191,13 @@ async def handle_execution_crash(
         webhook_delivery=delivery,
     )
     if committed and context is not None:
+        context.finalization.committed_status = JobStatus.failed.value
         await dispatch_webhook(
             webhook_dispatcher=webhook_dispatcher,
             config=context.config,
             delivery=delivery,
         )
+    return committed
 
 
 async def handle_budget_stop(
@@ -210,7 +212,7 @@ async def handle_budget_stop(
     webhook_dispatcher: WebhookNotifier | None,
     error: BudgetExceeded,
     now_fn: Callable[[], datetime] = utc_now,
-) -> None:
+) -> bool:
     """Fail a run that hit a hard run limit, falling back to crash handling."""
     if context is None:
         logger.error(
@@ -222,7 +224,7 @@ async def handle_budget_stop(
             error.configured_limit,
             error.observed_amount,
         )
-        await handle_execution_crash(
+        return await handle_execution_crash(
             context=None,
             job_id=job_id,
             run_id=run_id,
@@ -231,9 +233,8 @@ async def handle_budget_stop(
             webhook_dispatcher=webhook_dispatcher,
             now_fn=now_fn,
         )
-        return
     try:
-        await handle_budget_exhaustion(
+        return await handle_budget_exhaustion(
             context=context,
             job_id=job_id,
             run_id=context.run_id,
@@ -257,7 +258,7 @@ async def handle_budget_stop(
         await discard_unowned_result(
             result_store, job_id, context.run_id, job_store=job_store, context=context
         )
-        await handle_execution_crash(
+        return await handle_execution_crash(
             context=context,
             job_id=job_id,
             run_id=context.run_id,
@@ -333,9 +334,9 @@ async def handle_worker_cancellation(
         )
     )
     try:
-        await shield(recovery)
+        await await_cleanup(recovery)
     except asyncio.CancelledError:
-        await recovery
+        pass
     return True
 
 
@@ -351,7 +352,7 @@ async def handle_budget_exhaustion(
     webhook_dispatcher: WebhookNotifier | None,
     heartbeat: RunHeartbeat | None,
     now_fn: Callable[[], datetime] = utc_now,
-) -> None:
+) -> bool:
     """Persist a controlled, queryable failed outcome for any hard run limit."""
     try:
         await context.activity.checkpoint("before_budget_failure_persistence")
@@ -359,7 +360,7 @@ async def handle_budget_exhaustion(
         await discard_unowned_result(
             result_store, job_id, run_id, job_store=job_store, context=context
         )
-        return
+        return False
     details = BudgetErrorDetails(
         limit_name=error.limit_name.value,
         configured_limit=error.configured_limit,
@@ -391,6 +392,11 @@ async def handle_budget_exhaustion(
     try:
         await context.activity.checkpoint("before_budget_error_flush")
         await error_store.log_error(budget_record)
+    except RunOwnershipError:
+        await discard_unowned_result(
+            result_store, job_id, run_id, job_store=job_store, context=context
+        )
+        return False
     except Exception as exc:
         logger.error(
             "Failed to persist budget error job_id=%s run_id=%s error_type=%s",
@@ -431,7 +437,7 @@ async def handle_budget_exhaustion(
         await discard_unowned_result(
             result_store, job_id, run_id, job_store=job_store, context=context
         )
-        return
+        return False
     except Exception as exc:
         logger.error(
             "Failed to persist terminal budget result job_id=%s run_id=%s "
@@ -449,7 +455,7 @@ async def handle_budget_exhaustion(
             await discard_unowned_result(
                 result_store, job_id, run_id, job_store=job_store, context=context
             )
-            return
+            return False
         await heartbeat.stop()
 
     error_count = await error_count_snapshot(
@@ -484,6 +490,7 @@ async def handle_budget_exhaustion(
             ),
             webhook_delivery=webhook_delivery,
         )
+        context.finalization.committed_status = JobStatus.failed.value
     except RunOwnershipError:
         logger.info(
             "Budget finalization rejected job_id=%s run_id=%s ownership_outcome=lost",
@@ -493,7 +500,7 @@ async def handle_budget_exhaustion(
         await discard_unowned_result(
             result_store, job_id, run_id, job_store=job_store, context=context
         )
-        return
+        return False
     except Exception as exc:
         logger.error(
             "Failed to finalize terminal budget status job_id=%s run_id=%s "
@@ -505,7 +512,7 @@ async def handle_budget_exhaustion(
         await discard_unowned_result(
             result_store, job_id, run_id, job_store=job_store, context=context
         )
-        await handle_execution_crash(
+        return await handle_execution_crash(
             context=context,
             job_id=job_id,
             run_id=run_id,
@@ -514,10 +521,10 @@ async def handle_budget_exhaustion(
             webhook_dispatcher=webhook_dispatcher,
             now_fn=now_fn,
         )
-        return
 
     await dispatch_webhook(
         webhook_dispatcher=webhook_dispatcher,
         config=context.config,
         delivery=webhook_delivery,
     )
+    return True

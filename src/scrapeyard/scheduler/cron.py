@@ -8,6 +8,7 @@ import logging
 import random
 from contextlib import suppress
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -29,7 +30,10 @@ from scrapeyard.queue.reconciliation import (
     QueuedReconciliationError,
     reconcile_stale_queued_job,
 )
-from scrapeyard.queue.terminal_reconciliation import reconcile_terminal_webhook_intents
+from scrapeyard.queue.terminal_reconciliation import (
+    TerminalIntentReconciliationError,
+    reconcile_terminal_webhook_intents,
+)
 from scrapeyard.runtime.metrics import mark_last_success
 from scrapeyard.storage.job_store import AdmissionCapacityError
 from scrapeyard.storage.protocols import JobStore, ResultStore
@@ -38,6 +42,9 @@ from scrapeyard.storage.secret_envelope import (
     SecretKeyConfigurationError,
 )
 from scrapeyard.storage.types import StaleQueuedJob
+
+if TYPE_CHECKING:
+    from scrapeyard.webhook.dispatcher import WebhookNotifier
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +104,8 @@ class SchedulerService:
         running_heartbeat_timeout_seconds: int = 600,
         result_store: ResultStore | None = None,
         misfire_grace_seconds: int = 60,
+        webhook_notifier: WebhookNotifier | None = None,
+        reconcile_batch_size: int = 100,
     ) -> None:
         self._pool = worker_pool
         self._job_store = job_store
@@ -105,6 +114,8 @@ class SchedulerService:
         self._running_heartbeat_timeout_seconds = running_heartbeat_timeout_seconds
         self._result_store = result_store
         self._misfire_grace_seconds = misfire_grace_seconds
+        self._webhook_notifier = webhook_notifier
+        self._reconcile_batch_size = reconcile_batch_size
         self._scheduler = AsyncIOScheduler()
         self._schedule_failures: dict[str, str] = {}
 
@@ -318,6 +329,7 @@ class SchedulerService:
             trigger="manual",
             raise_enqueue_errors=True,
             job=job,
+            active_checked=True,
         )
         if result is None:
             raise ManualTriggerConflictError(
@@ -333,6 +345,7 @@ class SchedulerService:
         raise_enqueue_errors: bool = False,
         new_run_id: str | None = None,
         job: Job | None = None,
+        active_checked: bool = False,
     ) -> tuple[str, str] | None:
         """Called by APScheduler when a cron trigger fires.
 
@@ -365,7 +378,7 @@ class SchedulerService:
             return None
 
         now = utc_now()
-        if await self._job_has_active_run(job, now=now):
+        if not active_checked and await self._job_has_active_run(job, now=now):
             return None
 
         if job.status == JobStatus.running:
@@ -407,11 +420,58 @@ class SchedulerService:
                     self._running_heartbeat_timeout_seconds,
                 )
             if self._result_store is not None:
-                await reconcile_terminal_webhook_intents(
-                    job_store=self._job_store,
-                    result_store=self._result_store,
+                repaired = 0
+                try:
+                    summary = await reconcile_terminal_webhook_intents(
+                        job_store=self._job_store,
+                        result_store=self._result_store,
+                        batch_size=self._reconcile_batch_size,
+                    )
+                    repaired = summary.repaired
+                except TerminalIntentReconciliationError as exc:
+                    repaired = exc.summary.repaired
+                    logger.error(
+                        "Terminal webhook intent reconciliation failed after stale run recovery "
+                        "job_id=%s run_id=%s repaired_count=%s error_type=%s "
+                        "recovery_action=continue_trigger",
+                        job_id,
+                        run_id,
+                        repaired,
+                        type(exc).__name__,
+                    )
+                if self._webhook_notifier is not None and repaired > 0:
+                    await self._webhook_notifier.notify()
+            try:
+                job = await self._job_store.get_job(job_id)
+            except KeyError:
+                self.remove_job(job_id)
+                return None
+            if job.status in {JobStatus.cancelled, JobStatus.deleting}:
+                logger.info(
+                    "Scheduled trigger blocked by lifecycle state after stale recovery "
+                    "job_id=%s run_id=%s status=%s recovery_action=remove_local_schedule",
+                    job_id,
+                    job.current_run_id,
+                    job.status.value,
                 )
-            job = await self._job_store.get_job(job_id)
+                self.remove_job(job_id)
+                return None
+            if trigger == "scheduled" and not job.schedule_enabled:
+                logger.info(
+                    "Ignoring disabled scheduled trigger after stale recovery "
+                    "job_id=%s recovery_action=no_op",
+                    job_id,
+                )
+                return None
+            if job.status in {JobStatus.queued, JobStatus.running}:
+                logger.info(
+                    "Skipping trigger after stale recovery because another run is active "
+                    "job_id=%s run_id=%s status=%s recovery_action=no_op",
+                    job_id,
+                    job.current_run_id,
+                    job.status.value,
+                )
+                return None
 
         config = await asyncio.to_thread(load_config, job.config_yaml)
         delivery = queue_delivery_metadata(config)

@@ -19,7 +19,9 @@ from redis.exceptions import RedisError
 from scrapeyard.common.async_tools import (
     AwaitableCancelled,
     MonotonicDeadline,
+    await_cleanup,
     await_with_timeout,
+    cancel_task_nowait,
     shield,
 )
 from scrapeyard.common.settings import get_settings
@@ -274,6 +276,8 @@ class _PriorityWorker(Worker):
                 )
                 available = max(0, self.max_jobs - ready_execution_members)
                 for _ in range(available):
+                    if not self.allow_pick_jobs:
+                        break
                     if not await self._admit_one():
                         break
             await super()._poll_iteration()
@@ -285,6 +289,8 @@ class _PriorityWorker(Worker):
         mark_last_success("worker")
 
     async def start_jobs(self, job_ids: list[bytes]) -> None:
+        if not self.allow_pick_jobs:
+            return
         # Jobs this process runs stay in the execution queue until they finish;
         # arq would spend four Redis round trips per poll rediscovering each.
         job_ids = [job_id for job_id in job_ids if not self._running_here(job_id)]
@@ -292,6 +298,8 @@ class _PriorityWorker(Worker):
             # arq acknowledges queued aborts in run_job before calling the
             # scrape handler. Let those acknowledgements drain under pressure.
             scores = await self.pool.zmscore(abort_jobs_ss, [job_id.decode() for job_id in job_ids])
+            if not self.allow_pick_jobs:
+                return
             job_ids = [job_id for job_id, score in zip(job_ids, scores, strict=True) if score is not None]
             if not job_ids:
                 return
@@ -435,8 +443,8 @@ class WorkerPool:
 
         try:
             await self._release_abandoned_deliveries(redis)
-        except Exception:
-            await redis.aclose(close_connection_pool=True)
+        except BaseException:
+            await await_cleanup(redis.aclose(close_connection_pool=True))
             raise
         self._redis = redis
         worker = _PriorityWorker(
@@ -580,6 +588,7 @@ class WorkerPool:
         drain_timed_out = False
         connections_dropped = False
         unresolved_phases: list[str] = []
+        cancelled_tasks: set[asyncio.Task[Any]] = set()
         pending = [
             task for task in self._worker.tasks.values()
             if not task.done()
@@ -592,6 +601,7 @@ class WorkerPool:
                 drain_timed_out = True
                 for task in still_running:
                     task.cancel()
+                    cancelled_tasks.add(task)
                 # Cancelled jobs record their terminal state within the
                 # reserve, before Redis and the worker are closed.
                 remaining = deadline.remaining
@@ -608,6 +618,8 @@ class WorkerPool:
 
         if self._worker.main_task is not None:
             self._worker.main_task.cancel()
+        elif self._runner_task is not None and not self._runner_task.done():
+            self._runner_task.cancel()
         if self._runner_task is not None:
             try:
                 await deadline.run(self._runner_task)
@@ -624,7 +636,29 @@ class WorkerPool:
                         "Embedded worker ended during shutdown: %s", type(exc).__name__
                     )
 
-        active_jobs_unresolved = any(not task.done() for task in pending)
+        late_running = [
+            task
+            for task in self._worker.tasks.values()
+            if not task.done() and task not in cancelled_tasks
+        ]
+        if late_running:
+            drain_timed_out = True
+            for task in late_running:
+                task.cancel()
+                cancelled_tasks.add(task)
+            remaining = deadline.remaining
+            _done, still_late = await asyncio.wait(
+                late_running,
+                timeout=None if remaining is None else remaining / 2,
+            )
+            if still_late:
+                if not connections_dropped:
+                    connections_dropped = await self._drop_redis_connections(deadline)
+                await asyncio.wait(still_late, timeout=deadline.remaining)
+
+        active_jobs_unresolved = any(
+            not task.done() for task in self._worker.tasks.values()
+        )
         if active_jobs_unresolved:
             unresolved_phases.append("active_jobs")
 
@@ -644,8 +678,10 @@ class WorkerPool:
                 # The worker's close() first deletes its health-check key (it
                 # expires on its own), which a Redis that stopped answering
                 # holds past the deadline. Its runs' outcomes are logged here.
-                outcomes = await asyncio.gather(
-                    *self._worker.tasks.values(), return_exceptions=True,
+                outcomes = await deadline.run(
+                    asyncio.gather(
+                        *self._worker.tasks.values(), return_exceptions=True,
+                    )
                 )
                 for job_id, outcome in zip(list(self._worker.tasks), outcomes, strict=True):
                     if isinstance(outcome, Exception):
@@ -909,13 +945,6 @@ class WorkerPool:
                 initial,
             )
 
-        delivery_queue = initial_snapshot.queue_name
-        if delivery_queue is None:
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.unavailable,
-                initial,
-            )
         if initial in {QueueDeliveryState.queued, QueueDeliveryState.deferred}:
             # A delivery that has not started is taken out of its queue at
             # once. An arq abort would wait for the worker to pick it up,
@@ -990,7 +1019,7 @@ class WorkerPool:
             # the run quiescent. Shielded, the caller's cancellation stays its own.
             aborted = await shield(abort)
         except asyncio.CancelledError:
-            abort.cancel()
+            cancel_task_nowait(abort)
             raise
         except TimeoutError:
             logger.error(
