@@ -231,24 +231,26 @@ async def persist_attempt_outcome(
     WEBHOOK_DELIVERIES.labels(result.status.value).inc()
 
     if result.status is WebhookDispatchStatus.delivered:
-        await outbox_store.mark_delivered(
+        transitioned = await outbox_store.mark_delivered(
             reserved.delivery_id,
             delivered_at=completed_at,
             expected_attempts=reserved.attempts,
         )
-        mark_last_success("webhook")
+        if transitioned:
+            mark_last_success("webhook")
         return
 
     if result.status is WebhookDispatchStatus.permanent_failed:
         reason = terminal_reason(result.reason_code)
-        await outbox_store.mark_failed(
+        transitioned = await outbox_store.mark_failed(
             reserved.delivery_id,
             failed_at=completed_at,
             reason=reason,
             last_error=result.last_error or "Non-retryable webhook failure",
             expected_attempts=reserved.attempts,
         )
-        log_dead_letter(reserved, completed_at, reason, policy)
+        if transitioned:
+            log_dead_letter(reserved, completed_at, reason, policy)
         return
 
     if reserved.attempts >= policy.max_attempts:
@@ -291,28 +293,29 @@ async def persist_attempt_outcome(
         return
     retry_at = completed_at + timedelta(seconds=delay)
 
-    await outbox_store.mark_retryable_failure(
+    transitioned = await outbox_store.mark_retryable_failure(
         reserved.delivery_id,
         attempted_at=completed_at,
         next_attempt_at=retry_at,
         last_error=result.last_error or "Retryable webhook delivery failure",
         expected_attempts=reserved.attempts,
     )
-    RETRIES.labels("webhook", "scheduled").inc()
-    logger.info(
-        "Webhook retry scheduled delivery_id=%s job_id=%s run_id=%s "
-        "event=%s attempt_count=%s max_attempts=%s "
-        "delivery_age_seconds=%.3f max_age_seconds=%s "
-        "reason_code=%s retry_delay_seconds=%.3f "
-        "recovery_action=wait_for_due_time",
-        reserved.delivery_id,
-        reserved.job_id,
-        reserved.run_id,
-        reserved.event,
-        reserved.attempts,
-        policy.max_attempts,
-        policy.delivery_age_seconds(reserved, completed_at),
-        policy.max_age_seconds,
-        reason_code,
-        delay,
-    )
+    if transitioned:
+        RETRIES.labels("webhook", "scheduled").inc()
+        logger.info(
+            "Webhook retry scheduled delivery_id=%s job_id=%s run_id=%s "
+            "event=%s attempt_count=%s max_attempts=%s "
+            "delivery_age_seconds=%.3f max_age_seconds=%s "
+            "reason_code=%s retry_delay_seconds=%.3f "
+            "recovery_action=wait_for_due_time",
+            reserved.delivery_id,
+            reserved.job_id,
+            reserved.run_id,
+            reserved.event,
+            reserved.attempts,
+            policy.max_attempts,
+            policy.delivery_age_seconds(reserved, completed_at),
+            policy.max_age_seconds,
+            reason_code,
+            delay,
+        )

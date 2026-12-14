@@ -84,11 +84,6 @@ def _cleanup_unsaved_artifact(path: Path, run_dir: Path, remove_dir: bool) -> No
             run_dir.rmdir()
 
 
-def _rmdir_if_empty(run_dir: Path) -> None:
-    with suppress(OSError):
-        run_dir.rmdir()
-
-
 def _remove_dir_returning_existed(run_dir: Path) -> bool:
     existed = run_dir.is_dir() and not run_dir.is_symlink()
     remove_directories([run_dir])
@@ -119,6 +114,11 @@ class _ScannedArtifactEntry:
     cursor: tuple[str, str, str]
     run_candidate: _RemovalCandidate | None = None
     temp_candidates: tuple[_RemovalCandidate, ...] = ()
+    recent_temp_count: int = 0
+    entries_inspected: int = 1
+    run_dirs_inspected: int = 0
+    malformed_entries: int = 0
+    scan_failure: ReconciliationOperationFailure | None = None
 
 
 @dataclass(slots=True)
@@ -187,6 +187,7 @@ class LocalResultStore:
         job_lookup: Callable[[str], Awaitable[tuple[str, str]]],
         active_run_lookup: Callable[[str, str, str], Awaitable[bool]] | None = None,
         *,
+        active_runs_snapshot: Callable[[], Awaitable[set[tuple[str, str, str]]]] | None = None,
         max_serialized_result_bytes: int = _DEFAULT_MAX_SERIALIZED_RESULT_BYTES,
         max_artifact_tree_bytes: int = _DEFAULT_MAX_ARTIFACT_TREE_BYTES,
         max_artifact_tree_entries: int = _DEFAULT_MAX_ARTIFACT_TREE_ENTRIES,
@@ -200,6 +201,7 @@ class LocalResultStore:
         self._results_dir = Path(results_dir)
         self._job_lookup = job_lookup
         self._active_run_lookup = active_run_lookup
+        self._active_runs_snapshot = active_runs_snapshot
         self._max_serialized_result_bytes = max_serialized_result_bytes
         self._max_artifact_tree_bytes = max_artifact_tree_bytes
         self._max_artifact_tree_entries = max_artifact_tree_entries
@@ -262,16 +264,6 @@ class LocalResultStore:
                     f"Unsafe symlinked result path may resolve outside results_dir: {file_path!r}"
                 )
         return resolved
-
-    def _checked_result_dirs(self, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
-        paths: list[Path] = []
-        for row in rows:
-            file_path = str(row["file_path"])
-            try:
-                paths.append(self._checked_result_dir(file_path))
-            except ValueError:
-                logger.warning("Skipping unsafe result directory during cleanup: %r", file_path)
-        return paths
 
     @staticmethod
     async def _load_reconciliation_cursors(
@@ -371,57 +363,146 @@ class LocalResultStore:
                 continue
         return False
 
+    def _resolve_referenced_paths(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        candidate_paths: set[Path],
+    ) -> set[Path]:
+        referenced: set[Path] = set()
+        for row in rows:
+            try:
+                checked = self._checked_result_dir(str(row["file_path"]))
+            except (OSError, ValueError):
+                continue
+            if checked in candidate_paths:
+                referenced.add(checked)
+        return referenced
+
+    async def _batch_referenced_paths(
+        self,
+        candidates: Sequence[_RemovalCandidate],
+    ) -> set[Path]:
+        if not candidates:
+            return set()
+        by_project: dict[str, set[str]] = {}
+        candidate_paths: set[Path] = set()
+        for candidate in candidates:
+            by_project.setdefault(candidate.identity.project, set()).add(
+                candidate.identity.run_id
+            )
+            candidate_paths.add(candidate.path)
+        meta_rows: list[Mapping[str, Any]] = []
+        async with get_db("results_meta.db", readonly=True) as db:
+            for project, run_ids in by_project.items():
+                sorted_ids = sorted(run_ids)
+                for start in range(0, len(sorted_ids), _DELETE_ID_BATCH_SIZE):
+                    chunk = sorted_ids[start : start + _DELETE_ID_BATCH_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor = await db.execute(
+                        f"SELECT file_path FROM results_meta "
+                        f"WHERE project = ? AND run_id IN ({placeholders})",
+                        (project, *chunk),
+                    )
+                    meta_rows.extend(cast(list[Mapping[str, Any]], await cursor.fetchall()))
+        if not meta_rows:
+            return set()
+        return await cleanup_safe_to_thread(
+            self._resolve_referenced_paths,
+            meta_rows,
+            candidate_paths,
+        )
+
     async def _delete_retention_batch(
         self,
         query: str,
-        params: Sequence[object],
+        base_params: Sequence[object],
+        *,
+        limit: int,
     ) -> int:
-        async with get_db("results_meta.db", readonly=True) as db:
-            cursor = await db.execute(query, params)
-            rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
-
-        resolved_rows = await cleanup_safe_to_thread(self._resolve_retention_identities, rows)
         inactive_rows: list[Mapping[str, Any]] = []
         removal_paths: list[Path] = []
-        for row, identity, checked_path in resolved_rows:
-            if identity is None:
-                # Unsafe metadata is still eligible for metadata cleanup; its
-                # unsafe filesystem path is skipped below.
-                inactive_rows.append(row)
-                continue
-            try:
-                active = await self._active(identity)
-            except Exception as exc:
-                logger.error(
-                    "Result retention active-run lookup failed run=%s "
-                    "error_type=%s recovery_action=retry_next_cleanup_pass",
-                    identity.identifier,
-                    type(exc).__name__,
-                )
-                continue
-            if active:
-                logger.info(
-                    "Result retention skipped active run=%s "
-                    "recovery_action=retry_after_run_finalization",
-                    identity.identifier,
-                )
-                continue
-            inactive_rows.append(row)
-            if checked_path is not None:
-                removal_paths.append(checked_path)
+        seen_ids: set[int] = set()
+        offset = 0
+        inspected = 0
+        max_inspected = limit * 2
+        active_snapshot: set[tuple[str, str, str]] | None = None
+        snapshot_loaded = False
+        lookup_error: Exception | None = None
 
-        if not inactive_rows:
-            return 0
-        async with get_db("results_meta.db") as db, db_transaction(db, immediate=True):
-            await self._delete_metadata_ids(db, inactive_rows)
-        # Delete files after metadata so a crash leaves orphaned files
-        # (recoverable) rather than orphaned metadata rows pointing to
-        # missing files. The database context has exited here so filesystem
-        # latency cannot block unrelated metadata access.
-        await cleanup_safe_to_thread(
-            remove_directories,
-            removal_paths,
-        )
+        while len(inactive_rows) < limit and inspected < max_inspected:
+            fetch_limit = min(limit - len(inactive_rows), max_inspected - inspected)
+            async with get_db("results_meta.db", readonly=True) as db:
+                cursor = await db.execute(query, (*base_params, fetch_limit, offset))
+                rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
+            if not rows:
+                break
+            offset += len(rows)
+            inspected += len(rows)
+            unseen_rows = [row for row in rows if int(row["id"]) not in seen_ids]
+            seen_ids.update(int(row["id"]) for row in unseen_rows)
+            if not unseen_rows:
+                if len(rows) < fetch_limit:
+                    break
+                continue
+            resolved_rows = await cleanup_safe_to_thread(
+                self._resolve_retention_identities, unseen_rows
+            )
+            skipped_active = False
+            for row, identity, checked_path in resolved_rows:
+                if identity is None:
+                    # Unsafe metadata is still eligible for metadata cleanup; its
+                    # unsafe filesystem path is skipped below.
+                    inactive_rows.append(row)
+                    continue
+                try:
+                    if self._active_runs_snapshot is not None:
+                        if not snapshot_loaded:
+                            active_snapshot = await self._active_runs_snapshot()
+                            snapshot_loaded = True
+                        assert active_snapshot is not None
+                        active = (
+                            identity.project,
+                            identity.job_name,
+                            identity.run_id,
+                        ) in active_snapshot
+                    else:
+                        active = await self._active(identity)
+                except Exception as exc:
+                    logger.error(
+                        "Result retention active-run lookup failed run=%s "
+                        "error_type=%s recovery_action=retry_next_cleanup_pass",
+                        identity.identifier,
+                        type(exc).__name__,
+                    )
+                    lookup_error = exc
+                    break
+                if active:
+                    skipped_active = True
+                    logger.info(
+                        "Result retention skipped active run=%s "
+                        "recovery_action=retry_after_run_finalization",
+                        identity.identifier,
+                    )
+                    continue
+                inactive_rows.append(row)
+                if checked_path is not None:
+                    removal_paths.append(checked_path)
+            if lookup_error is not None or len(rows) < fetch_limit or not skipped_active:
+                break
+
+        if inactive_rows:
+            async with get_db("results_meta.db") as db, db_transaction(db, immediate=True):
+                await self._delete_metadata_ids(db, inactive_rows)
+            # Delete files after metadata so a crash leaves orphaned files
+            # (recoverable) rather than orphaned metadata rows pointing to
+            # missing files. The database context has exited here so filesystem
+            # latency cannot block unrelated metadata access.
+            await cleanup_safe_to_thread(
+                remove_directories,
+                removal_paths,
+            )
+        if lookup_error is not None:
+            raise lookup_error
         return len(inactive_rows)
 
     async def _delete_files_then_ids(
@@ -492,6 +573,7 @@ class LocalResultStore:
             except FileNotFoundError:
                 previous_payload = None
 
+            artifact_replaced = False
             metadata_committed = False
             serialized_bytes = 0
             write_cancelled = threading.Event()
@@ -502,6 +584,10 @@ class LocalResultStore:
                 if budget is not None:
                     budget.check_deadline()
 
+            def mark_metadata_committed() -> None:
+                nonlocal metadata_committed
+                metadata_committed = True
+
             async def restore_previous() -> None:
                 """Put back the prior artifact, or remove this run's new one."""
                 if previous_payload is None:
@@ -511,25 +597,39 @@ class LocalResultStore:
                         run_dir,
                         not run_dir_existed,
                     )
-                else:
+                elif artifact_replaced:
                     await cleanup_safe_to_thread(write_bytes_file, path, previous_payload)
-                    if not run_dir_existed:
-                        await cleanup_safe_to_thread(_rmdir_if_empty, run_dir)
 
             try:
-                serialized_bytes = await cleanup_safe_to_thread(
-                    write_json_file_bounded,
-                    path,
-                    data,
-                    effective_limit,
-                    write_checkpoint,
-                    cancel_on_cancellation=write_cancelled.set,
-                )
+                try:
+                    serialized_bytes = await cleanup_safe_to_thread(
+                        write_json_file_bounded,
+                        path,
+                        data,
+                        effective_limit,
+                        write_checkpoint,
+                        cancel_on_cancellation=write_cancelled.set,
+                    )
+                    artifact_replaced = True
+                except (
+                    JsonFileSizeLimitExceeded,
+                    BudgetExceeded,
+                    FilesystemWriteCancelled,
+                    TypeError,
+                    ValueError,
+                ):
+                    raise
+                except BaseException:
+                    artifact_replaced = True
+                    raise
                 qualification_checkpoint("after_result_artifact_write")
                 if budget is not None:
                     budget.check_deadline()
 
-                async with get_db("results_meta.db") as db, db_transaction(db):
+                async with (
+                    get_db("results_meta.db") as db,
+                    db_transaction(db, on_commit=mark_metadata_committed),
+                ):
                     # Single atomic statement — the UNIQUE index on (job_id, run_id)
                     # lets INSERT OR REPLACE handle the upsert without a separate DELETE.
                     await db.execute(
@@ -571,6 +671,41 @@ class LocalResultStore:
             serialized_bytes=serialized_bytes,
         )
 
+    async def _read_result_payload(
+        self,
+        *,
+        job_id: str,
+        project: str,
+        run_id: str,
+        status: str,
+        file_path: str,
+    ) -> ResultPayload:
+        run_dir = await cleanup_safe_to_thread(self._checked_result_dir, file_path)
+        path = run_dir / "results.json"
+        try:
+            data = await asyncio.to_thread(
+                read_json_file_no_follow,
+                path,
+                max_bytes=self._max_serialized_result_bytes,
+            )
+        except (FileSizeLimitExceeded, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            logger.warning(
+                "Result artifact unavailable job_id=%s run_id=%s classification=corrupt "
+                "error_type=%s",
+                job_id,
+                run_id,
+                type(exc).__name__,
+            )
+            raise ResultArtifactReadError("Result artifact is unavailable") from exc
+        if isinstance(data, dict):
+            expected = {"job_id": job_id, "run_id": run_id, "project": project}
+            for field_name, expected_value in expected.items():
+                if field_name in data and data[field_name] != expected_value:
+                    raise ResultArtifactReadError(
+                        f"Result artifact identity mismatch: {field_name}"
+                    )
+        return ResultPayload(run_id=run_id, data=data, status=status)
+
     async def get_result(
         self,
         job_id: str,
@@ -587,32 +722,24 @@ class LocalResultStore:
                 f"No results found for job {job_id!r}" + (f" run {run_id!r}" if run_id else "")
             )
 
-        result_run_id = row["run_id"]
-        status = row["status"]
-        file_path = row["file_path"]
+        return await self._read_result_payload(
+            job_id=str(row["job_id"]),
+            project=str(row["project"]),
+            run_id=str(row["run_id"]),
+            status=str(row["status"]),
+            file_path=str(row["file_path"]),
+        )
 
-        run_dir = await cleanup_safe_to_thread(self._checked_result_dir, str(file_path))
-        path = run_dir / "results.json"
-        try:
-            data = await asyncio.to_thread(
-                read_json_file_no_follow,
-                path,
-                max_bytes=self._max_serialized_result_bytes,
-            )
-        except (FileSizeLimitExceeded, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            logger.warning(
-                "Result artifact unavailable job_id=%s run_id=%s classification=corrupt "
-                "error_type=%s",
-                job_id,
-                result_run_id,
-                type(exc).__name__,
-            )
-            raise ResultArtifactReadError("Result artifact is unavailable") from exc
-        if isinstance(data, dict):
-            for field in ("job_id", "run_id", "project"):
-                if field in data and data[field] != row[field]:
-                    raise ResultArtifactReadError(f"Result artifact identity mismatch: {field}")
-        return ResultPayload(run_id=result_run_id, data=data, status=status)
+    async def get_result_for_metadata(self, meta: ResultMetadata) -> ResultPayload:
+        """Load the result artifact for *meta* without re-querying results_meta.db."""
+
+        return await self._read_result_payload(
+            job_id=meta.job_id,
+            project=meta.project,
+            run_id=meta.run_id,
+            status=meta.status,
+            file_path=meta.file_path,
+        )
 
     async def get_result_metadata(
         self,
@@ -935,14 +1062,15 @@ class LocalResultStore:
         scanned_entries: list[_ScannedArtifactEntry] = []
         root = self._root()
 
-        def namespace_leaves(parts: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+        def namespace_leaves(
+            parts: tuple[str, ...],
+        ) -> Iterator[tuple[tuple[str, ...], bool, ReconciliationOperationFailure | None]]:
             directory = root.joinpath(*parts)
             try:
                 if deadline_reached():
                     raise FilesystemDeadlineReached
                 if parts and not stat.S_ISDIR(directory.lstat().st_mode):
-                    state.malformed_entries_ignored += 1
-                    yield parts
+                    yield (parts, True, None)
                     return
                 # The root may be reached through a link; nothing below it.
                 flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -968,30 +1096,30 @@ class LocalResultStore:
                 raise
             except FileNotFoundError:
                 if parts:
-                    yield parts
+                    yield (parts, False, None)
                 return
             except (OSError, ValueError) as exc:
-                state.operation_failures.append(
-                    ReconciliationOperationFailure(
-                        ("scan_root", "scan_project", "scan_job")[len(parts)],
-                        "/".join(part[:80] for part in parts) or ".",
-                        type(exc).__name__,
-                    )
+                failure = ReconciliationOperationFailure(
+                    ("scan_root", "scan_project", "scan_job")[len(parts)],
+                    "/".join(part[:80] for part in parts) or ".",
+                    type(exc).__name__,
                 )
                 if parts:
-                    yield parts
+                    yield (parts, False, failure)
+                else:
+                    state.operation_failures.append(failure)
                 return
             if not names and parts:
-                yield parts
+                yield (parts, False, None)
             for name in names:
                 child = (*parts, name)
                 if len(child) == _RESULT_RUN_DIR_DEPTH:
-                    yield child
+                    yield (child, False, None)
                     continue
                 yield from namespace_leaves(child)
 
         try:
-            for parts in namespace_leaves(()):
+            for parts, malformed_parent, parent_failure in namespace_leaves(()):
                 # Empty strings represent parent entries in the existing durable cursor.
                 cursor = cast(tuple[str, str, str], parts + ("",) * (3 - len(parts)))
                 if after is not None and cursor <= after:
@@ -999,16 +1127,26 @@ class LocalResultStore:
                 if deadline_reached() or len(scanned_entries) >= limit:
                     return scanned_entries, False
                 if len(parts) < _RESULT_RUN_DIR_DEPTH:
-                    scanned_entries.append(_ScannedArtifactEntry(cursor))
-                    state.filesystem_entries_inspected += 1
+                    scanned_entries.append(
+                        _ScannedArtifactEntry(
+                            cursor,
+                            entries_inspected=1,
+                            malformed_entries=1 if malformed_parent else 0,
+                            scan_failure=parent_failure,
+                        )
+                    )
                     continue
                 identity = _RunIdentity(*cursor)
                 try:
                     run_path = root.joinpath(*parts)
                     if not stat.S_ISDIR(run_path.lstat().st_mode):
-                        state.malformed_entries_ignored += 1
-                        scanned_entries.append(_ScannedArtifactEntry(cursor))
-                        state.filesystem_entries_inspected += 1
+                        scanned_entries.append(
+                            _ScannedArtifactEntry(
+                                cursor,
+                                entries_inspected=1,
+                                malformed_entries=1,
+                            )
+                        )
                         continue
                     run_dir = self._checked_result_dir(str(run_path))
                     total_bytes, newest_mtime, temporary_files = self._tree_snapshot(
@@ -1018,16 +1156,16 @@ class LocalResultStore:
                 except FilesystemDeadlineReached:
                     return scanned_entries, False
                 except (OSError, ValueError) as exc:
-                    state.operation_failures.append(
-                        ReconciliationOperationFailure(
-                            "scan_run", identity.identifier, type(exc).__name__
+                    scanned_entries.append(
+                        _ScannedArtifactEntry(
+                            cursor,
+                            entries_inspected=1,
+                            scan_failure=ReconciliationOperationFailure(
+                                "scan_run", identity.identifier, type(exc).__name__
+                            ),
                         )
                     )
-                    scanned_entries.append(_ScannedArtifactEntry(cursor))
-                    state.filesystem_entries_inspected += 1
                     continue
-                state.filesystem_entries_inspected += 1
-                state.filesystem_run_directories_inspected += 1
                 run_is_recent = newest_mtime >= cutoff_timestamp
                 run_candidate = _RemovalCandidate(
                     identity,
@@ -1036,17 +1174,20 @@ class LocalResultStore:
                     recent=run_is_recent,
                 )
                 temp_candidates: list[_RemovalCandidate] = []
+                recent_temp_count = 0
                 for temp_path, temp_size, temp_mtime in temporary_files:
                     if temp_mtime >= cutoff_timestamp or run_is_recent:
-                        state.recent_candidates_skipped += 1
+                        recent_temp_count += 1
                         continue
-                    state.stale_temporary_candidates += 1
                     temp_candidates.append(_RemovalCandidate(identity, temp_path, temp_size))
                 scanned_entries.append(
                     _ScannedArtifactEntry(
                         cursor,
-                        run_candidate,
-                        tuple(temp_candidates),
+                        run_candidate=run_candidate,
+                        temp_candidates=tuple(temp_candidates),
+                        recent_temp_count=recent_temp_count,
+                        entries_inspected=1,
+                        run_dirs_inspected=1,
                     )
                 )
         except FilesystemDeadlineReached:
@@ -1116,7 +1257,10 @@ class LocalResultStore:
             raise FilesystemDeadlineReached
         if not shutil.rmtree.avoids_symlink_attacks:
             raise RuntimeError("recursive removal is not symlink-safe")
-        shutil.rmtree(path)
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            return "missing", 0
         self._prune_empty_namespace((candidate.identity.project, candidate.identity.job_name))
         return "removed", size
 
@@ -1161,7 +1305,10 @@ class LocalResultStore:
             return "recent", 0
         if deadline_reached is not None and deadline_reached():
             raise FilesystemDeadlineReached
-        candidate.path.unlink()
+        try:
+            candidate.path.unlink()
+        except FileNotFoundError:
+            return "missing", 0
         return "removed", temp_stat.st_size
 
     async def _reconcile_scanned_entry(
@@ -1173,6 +1320,8 @@ class LocalResultStore:
         dry_run: bool,
         blocking_stop_reached: Callable[[], bool],
         stop_blocking_work: Callable[[], None],
+        referenced_paths: set[Path] | None = None,
+        initial_active_check: Callable[[_RunIdentity], Awaitable[bool]] | None = None,
     ) -> bool:
         """Finish one scanned run entry, returning false on a cooperative stop."""
 
@@ -1185,9 +1334,18 @@ class LocalResultStore:
                 )
             return True
 
-        async def active_or_failed(item: _RemovalCandidate, action: str) -> bool:
+        active_checker = initial_active_check or self._active
+
+        async def active_or_failed(
+            item: _RemovalCandidate,
+            action: str,
+            *,
+            recheck: bool = False,
+        ) -> bool:
             try:
-                return await self._active(item.identity)
+                if recheck:
+                    return await self._active(item.identity)
+                return await active_checker(item.identity)
             except Exception as exc:
                 state.operation_failures.append(
                     ReconciliationOperationFailure(
@@ -1196,17 +1354,25 @@ class LocalResultStore:
                 )
                 return True
 
-        if await self._metadata_references(candidate):
+        referenced = (
+            candidate.path in referenced_paths
+            if referenced_paths is not None
+            else await self._metadata_references(candidate)
+        )
+        if referenced:
             for temp_candidate in entry.temp_candidates:
                 if blocking_stop_reached():
                     return False
+                state.stale_temporary_candidates += 1
                 if await active_or_failed(temp_candidate, "check_active_temp"):
                     state.active_run_candidates_skipped += 1
                     continue
                 state.files_would_remove += 1
                 if dry_run:
                     continue
-                if await active_or_failed(temp_candidate, "recheck_active_temp"):
+                if await active_or_failed(
+                    temp_candidate, "recheck_active_temp", recheck=True
+                ):
                     state.active_run_race_candidates_skipped += 1
                     continue
                 try:
@@ -1233,6 +1399,7 @@ class LocalResultStore:
                     state.removed_bytes += removed_bytes
                 elif outcome == "recent":
                     state.recent_candidates_skipped += 1
+            state.recent_candidates_skipped += entry.recent_temp_count
             return True
 
         if candidate.recent:
@@ -1248,7 +1415,7 @@ class LocalResultStore:
         if await self._metadata_references(candidate):
             state.metadata_race_candidates_skipped += 1
             return True
-        if await active_or_failed(candidate, "recheck_active_run"):
+        if await active_or_failed(candidate, "recheck_active_run", recheck=True):
             state.active_run_race_candidates_skipped += 1
             return True
         try:
@@ -1381,6 +1548,33 @@ class LocalResultStore:
                     deadline_reached,
                     cancel_on_cancellation=stop_requested.set,
                 )
+            run_candidates = [
+                entry.run_candidate
+                for entry in scanned_entries
+                if entry.run_candidate is not None
+            ]
+            referenced_paths = (
+                await self._batch_referenced_paths(run_candidates)
+                if run_candidates
+                else set()
+            )
+            snapshot_value: set[tuple[str, str, str]] | None = None
+            snapshot_loaded = False
+
+            async def initial_active_check(identity: _RunIdentity) -> bool:
+                nonlocal snapshot_value, snapshot_loaded
+                if self._active_runs_snapshot is not None:
+                    if not snapshot_loaded:
+                        snapshot_value = await self._active_runs_snapshot()
+                        snapshot_loaded = True
+                    assert snapshot_value is not None
+                    return (
+                        identity.project,
+                        identity.job_name,
+                        identity.run_id,
+                    ) in snapshot_value
+                return await self._active(identity)
+
             completed_entries = 0
             for index, entry in enumerate(scanned_entries):
                 if index and deadline_reached():
@@ -1395,9 +1589,16 @@ class LocalResultStore:
                     dry_run=dry_run,
                     blocking_stop_reached=blocking_stop_reached,
                     stop_blocking_work=stop_requested.set,
+                    referenced_paths=referenced_paths,
+                    initial_active_check=initial_active_check,
                 )
                 if not completed:
                     break
+                state.filesystem_entries_inspected += entry.entries_inspected
+                state.filesystem_run_directories_inspected += entry.run_dirs_inspected
+                state.malformed_entries_ignored += entry.malformed_entries
+                if entry.scan_failure is not None:
+                    state.operation_failures.append(entry.scan_failure)
                 completed_entries += 1
                 next_filesystem_cursor = entry.cursor
             filesystem_exhausted = (
@@ -1432,7 +1633,8 @@ class LocalResultStore:
         cutoff = (utc_now() - timedelta(days=retention_days)).isoformat()
         return await self._delete_retention_batch(
             EXPIRED_RESULTS_QUERY,
-            (cutoff, limit),
+            (cutoff,),
+            limit=limit,
         )
 
     async def prune_excess_per_job(
@@ -1449,7 +1651,8 @@ class LocalResultStore:
             raise ValueError("result cleanup limit must be positive")
         return await self._delete_retention_batch(
             EXCESS_RESULTS_PER_JOB_QUERY,
-            (max_results_per_job, limit),
+            (max_results_per_job, max_results_per_job),
+            limit=limit,
         )
 
     async def summarize_cleanup_backlog(
@@ -1473,15 +1676,20 @@ class LocalResultStore:
                 """SELECT COUNT(*) AS eligible_count,
                           MIN(created_at) AS oldest_eligible_at
                    FROM (
-                       SELECT created_at,
+                       SELECT r.created_at,
                               ROW_NUMBER() OVER (
-                                  PARTITION BY job_id
-                                  ORDER BY created_at DESC, id DESC
+                                  PARTITION BY r.job_id
+                                  ORDER BY r.created_at DESC, r.id DESC
                               ) AS rn
-                       FROM results_meta
+                       FROM (
+                           SELECT job_id FROM results_meta
+                           GROUP BY job_id
+                           HAVING COUNT(*) > ?
+                       ) AS over_cap
+                       CROSS JOIN results_meta AS r ON r.job_id = over_cap.job_id
                    )
                    WHERE rn > ?""",
-                (max_results_per_job,),
+                (max_results_per_job, max_results_per_job),
             )
             excess_row = await excess_cursor.fetchone()
         assert expired_row is not None and excess_row is not None

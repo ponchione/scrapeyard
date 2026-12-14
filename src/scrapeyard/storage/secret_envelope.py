@@ -9,7 +9,7 @@ import json
 import os
 import re
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -77,6 +77,14 @@ def _parse_keyring(raw: str, active_key_id: str) -> EncryptionKeyring:
 class EncryptionKeyring:
     keys: dict[str, bytes]
     active_key_id: str
+    _ciphers: dict[str, AESGCM] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_ciphers",
+            {key_id: AESGCM(key) for key_id, key in self.keys.items()},
+        )
 
     @classmethod
     def from_settings(cls, *, required: bool = True) -> EncryptionKeyring | None:
@@ -94,7 +102,7 @@ class EncryptionKeyring:
 
     def protect(self, plaintext: str, *, purpose: str) -> str:
         nonce = os.urandom(12)
-        ciphertext = AESGCM(self.keys[self.active_key_id]).encrypt(
+        ciphertext = self._ciphers[self.active_key_id].encrypt(
             nonce,
             plaintext.encode("utf-8"),
             purpose.encode("utf-8"),
@@ -106,8 +114,8 @@ class EncryptionKeyring:
         key_id = envelope_key_id(value)
         if key_id is None:
             return value
-        key = self.keys.get(key_id)
-        if key is None:
+        cipher = self._ciphers.get(key_id)
+        if cipher is None:
             raise SecretDecryptionError(
                 f"Persisted secret requires unavailable encryption key {key_id!r}"
             )
@@ -120,7 +128,7 @@ class EncryptionKeyring:
             )
             if len(combined) < 12 + 16:
                 raise ValueError("short ciphertext")
-            return AESGCM(key).decrypt(
+            return cipher.decrypt(
                 combined[:12],
                 combined[12:],
                 purpose.encode("utf-8"),
@@ -156,16 +164,23 @@ def reveal_text(value: str, *, purpose: str) -> str:
 _MIGRATION_PAGE_ROWS = 100
 
 
-async def _paged_rows(db: aiosqlite.Connection, sql: str) -> AsyncIterator[Sequence[Any]]:
+async def _paged_rows(
+    db: aiosqlite.Connection,
+    sql: str,
+    *,
+    filter_params: tuple[Any, ...] = (),
+) -> AsyncIterator[Sequence[Any]]:
     """Yield rows of *sql* in key order, one page at a time.
 
     *sql* filters on its first selected column with ``> ?``, orders by it, and
-    takes the page size as a second parameter. Keyset paging stays exact while
-    the same transaction rewrites the rows it has already returned.
+    takes *filter_params* followed by the page size. Keyset paging stays exact
+    while the same transaction rewrites the rows it has already returned.
     """
     after = ""
     while True:
-        async with db.execute(sql, (after, _MIGRATION_PAGE_ROWS)) as cursor:
+        async with db.execute(
+            sql, (after, *filter_params, _MIGRATION_PAGE_ROWS)
+        ) as cursor:
             rows = list(await cursor.fetchall())
         for row in rows:
             yield row
@@ -178,14 +193,15 @@ async def migrate_persisted_secrets() -> None:
     """Atomically encrypt legacy plaintext and rotate envelopes to the active key."""
 
     keyring = EncryptionKeyring.from_settings(required=False)
-    legacy_migrated = False
+    rewrote_any = False
     secure_delete_before: int | None = None
     async with get_db("jobs.db") as db:
 
         async def rewrite(sql: str, params: tuple[Any, ...]) -> None:
             # Scrub the replaced plaintext or old-key ciphertext from freed
             # pages. Only rewrites need it; it multiplies WAL bytes per delete.
-            nonlocal secure_delete_before
+            nonlocal secure_delete_before, rewrote_any
+            rewrote_any = True
             if secure_delete_before is None:
                 async with db.execute("PRAGMA secure_delete") as cursor:
                     setting = await cursor.fetchone()
@@ -211,10 +227,23 @@ async def migrate_persisted_secrets() -> None:
                         )
                     return
 
+                active_prefix = f"{_PREFIX}{keyring.active_key_id}:"
+                prefix_len = len(active_prefix)
+                prefix_params = (prefix_len, active_prefix, prefix_len + 1)
+
                 async for row in _paged_rows(
                     db,
                     """SELECT job_id, config_yaml, config_hash FROM jobs
-                       WHERE job_id > ? ORDER BY job_id LIMIT ?""",
+                       WHERE job_id > ?
+                         AND (
+                             SUBSTR(config_yaml, 1, ?) != ?
+                             OR SUBSTR(config_yaml, ?, 1) = ''
+                             OR config_hash IS NULL
+                             OR LENGTH(config_hash) != 64
+                             OR config_hash GLOB '*[^0-9a-f]*'
+                         )
+                       ORDER BY job_id LIMIT ?""",
+                    filter_params=prefix_params,
                 ):
                     job_id = str(row[0])
                     stored = str(row[1])
@@ -228,7 +257,6 @@ async def migrate_persisted_secrets() -> None:
                     purpose = f"jobs.config_yaml:{job_id}"
                     plaintext = keyring.reveal(stored, purpose=purpose)
                     expected_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
-                    legacy_migrated |= key_id is None
                     protected = (
                         stored
                         if key_id == keyring.active_key_id
@@ -244,8 +272,14 @@ async def migrate_persisted_secrets() -> None:
                 async for row in _paged_rows(
                     db,
                     """SELECT run_id, config_yaml FROM job_runs
-                       WHERE run_id > ? AND config_yaml IS NOT NULL
+                       WHERE run_id > ?
+                         AND config_yaml IS NOT NULL
+                         AND (
+                             SUBSTR(config_yaml, 1, ?) != ?
+                             OR SUBSTR(config_yaml, ?, 1) = ''
+                         )
                        ORDER BY run_id LIMIT ?""",
+                    filter_params=prefix_params,
                 ):
                     run_id = str(row[0])
                     stored = str(row[1])
@@ -254,7 +288,6 @@ async def migrate_persisted_secrets() -> None:
                         continue
                     purpose = f"job_runs.config_yaml:{run_id}"
                     run_plaintext = keyring.reveal(stored, purpose=purpose)
-                    legacy_migrated |= key_id is None
                     await rewrite(
                         "UPDATE job_runs SET config_yaml = ? WHERE run_id = ?",
                         (keyring.protect(run_plaintext, purpose=purpose), run_id),
@@ -270,8 +303,10 @@ async def migrate_persisted_secrets() -> None:
                     """SELECT job_runs.run_id, job_runs.job_id, jobs.config_yaml,
                               job_runs.config_hash
                        FROM job_runs JOIN jobs ON jobs.job_id = job_runs.job_id
-                       WHERE job_runs.run_id > ? AND job_runs.config_yaml IS NULL
+                       WHERE job_runs.run_id > ?
+                         AND job_runs.config_yaml IS NULL
                          AND job_runs.failure_code IS NULL
+                         AND jobs.config_hash = job_runs.config_hash
                        ORDER BY job_runs.run_id LIMIT ?""",
                 ):
                     run_id = str(row[0])
@@ -293,7 +328,16 @@ async def migrate_persisted_secrets() -> None:
                 async for row in _paged_rows(
                     db,
                     """SELECT run_id, config_yaml, config_hash FROM queued_run_snapshots
-                       WHERE run_id > ? ORDER BY run_id LIMIT ?""",
+                       WHERE run_id > ?
+                         AND (
+                             SUBSTR(config_yaml, 1, ?) != ?
+                             OR SUBSTR(config_yaml, ?, 1) = ''
+                             OR config_hash IS NULL
+                             OR LENGTH(config_hash) != 64
+                             OR config_hash GLOB '*[^0-9a-f]*'
+                         )
+                       ORDER BY run_id LIMIT ?""",
+                    filter_params=prefix_params,
                 ):
                     run_id = str(row[0])
                     stored = str(row[1])
@@ -307,7 +351,6 @@ async def migrate_persisted_secrets() -> None:
                     purpose = f"queued_run_snapshots.config_yaml:{run_id}"
                     plaintext = keyring.reveal(stored, purpose=purpose)
                     expected_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
-                    legacy_migrated |= key_id is None
                     protected = (
                         stored
                         if key_id == keyring.active_key_id
@@ -324,8 +367,22 @@ async def migrate_persisted_secrets() -> None:
                     db,
                     """SELECT delivery_id, url, headers_json, payload_json, last_error
                        FROM webhook_deliveries
-                       WHERE delivery_id > ? AND scrubbed_at IS NULL
+                       WHERE delivery_id > ?
+                         AND scrubbed_at IS NULL
+                         AND (
+                             SUBSTR(url, 1, ?) != ? OR SUBSTR(url, ?, 1) = ''
+                             OR SUBSTR(headers_json, 1, ?) != ? OR SUBSTR(headers_json, ?, 1) = ''
+                             OR SUBSTR(payload_json, 1, ?) != ? OR SUBSTR(payload_json, ?, 1) = ''
+                             OR (
+                                 last_error IS NOT NULL
+                                 AND (
+                                     SUBSTR(last_error, 1, ?) != ?
+                                     OR SUBSTR(last_error, ?, 1) = ''
+                                 )
+                             )
+                         )
                        ORDER BY delivery_id LIMIT ?""",
+                    filter_params=prefix_params * 4,
                 ):
                     delivery_id = str(row[0])
                     updates: dict[str, str] = {}
@@ -340,7 +397,6 @@ async def migrate_persisted_secrets() -> None:
                             continue
                         purpose = f"webhook.{column}:{delivery_id}"
                         plaintext = keyring.reveal(stored, purpose=purpose)
-                        legacy_migrated |= key_id is None
                         updates[column] = keyring.protect(
                             plaintext,
                             purpose=purpose,
@@ -351,7 +407,6 @@ async def migrate_persisted_secrets() -> None:
                         if error_key_id != keyring.active_key_id:
                             purpose = f"webhook.last_error:{delivery_id}"
                             plaintext_error = keyring.reveal(stored_error, purpose=purpose)
-                            legacy_migrated |= error_key_id is None
                             updates["last_error"] = keyring.protect(
                                 plaintext_error,
                                 purpose=purpose,
@@ -364,7 +419,7 @@ async def migrate_persisted_secrets() -> None:
                             (*updates.values(), delivery_id),
                         )
 
-            if legacy_migrated:
+            if rewrote_any:
                 cursor = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 await cursor.fetchall()
                 await cursor.close()

@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.config.schema import WebhookConfig
 from scrapeyard.engine.url_guard import (
     ResolvedPublicURL,
@@ -145,7 +146,7 @@ async def send_webhook_request(
                 now=now_fn(),
             )
         finally:
-            await response.aclose()
+            await await_cleanup(response.aclose())
 
     except UnsafeURLError:
         logger.warning(
@@ -183,7 +184,7 @@ async def send_webhook_request(
         )
     finally:
         if acquired_hostname is not None and client is not None:
-            await release_client(acquired_hostname, client)
+            await await_cleanup(release_client(acquired_hostname, client))
 
 
 def _classify_response(

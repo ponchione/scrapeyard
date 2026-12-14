@@ -4,22 +4,39 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import cast
 
 import aiosqlite
 
-from scrapeyard.common.dt import fmt_dt
+from scrapeyard.common.dt import fmt_dt, parse_dt
 from scrapeyard.common.settings import get_settings
-from scrapeyard.models.job import Job, JobMetadata, JobStatus
+from scrapeyard.models.job import Job, JobMetadata, JobRun, JobStatus
 from scrapeyard.queue.memory import memory_headroom_mb
-from scrapeyard.storage.job_rows import row_to_job, row_to_job_metadata
-from scrapeyard.storage.job_sql import JOB_COLUMNS, JOB_METADATA_COLUMNS, select_columns
-from scrapeyard.storage.secret_envelope import protect_text
+from scrapeyard.storage.job_rows import (
+    row_to_job,
+    row_to_job_metadata,
+    row_to_job_run,
+    row_to_job_with_stats,
+)
+from scrapeyard.storage.job_sql import (
+    JOB_COLUMNS,
+    JOB_METADATA_COLUMNS,
+    JOB_RUN_COLUMNS,
+    select_columns,
+)
+from scrapeyard.storage.secret_envelope import (
+    EncryptionKeyring,
+    envelope_key_id,
+    protect_text,
+)
 from scrapeyard.storage.types import IdempotentJobAction, IdempotentJobOutcome
 
-_OFFLOAD_CRYPTO_THRESHOLD_CHARS = 16 * 1024
+OFFLOAD_CRYPTO_THRESHOLD_CHARS = 16 * 1024
+_OFFLOAD_CRYPTO_THRESHOLD_CHARS = OFFLOAD_CRYPTO_THRESHOLD_CHARS
+VERIFIED_JOB_CONFIG_CACHE_ENTRIES = 512
 
 
 def prepare_config_crypto(
@@ -91,6 +108,176 @@ async def get_job_in_db(db: aiosqlite.Connection, job_id: str) -> Job | None:
     )
     row = await cursor.fetchone()
     return None if row is None else row_to_job(cast(Mapping[str, object], row))
+
+
+async def fetch_job_row(
+    db: aiosqlite.Connection,
+    job_id: str,
+) -> dict[str, object] | None:
+    cursor = await db.execute(
+        f"SELECT {select_columns(JOB_COLUMNS)} FROM jobs WHERE job_id = ?",
+        (job_id,),
+    )
+    row = await cursor.fetchone()
+    return None if row is None else dict(row)
+
+
+async def fetch_job_with_stats_row(
+    db: aiosqlite.Connection,
+    job_id: str,
+) -> dict[str, object] | None:
+    cursor = await db.execute(
+        f"SELECT {select_columns(JOB_COLUMNS)}, "
+        "lifetime_run_count AS run_count, last_run_at "
+        "FROM jobs WHERE job_id = ?",
+        (job_id,),
+    )
+    row = await cursor.fetchone()
+    return None if row is None else dict(row)
+
+
+async def row_to_job_async(row: Mapping[str, object]) -> Job:
+    if len(str(row["config_yaml"])) >= OFFLOAD_CRYPTO_THRESHOLD_CHARS:
+        return await asyncio.to_thread(row_to_job, row)
+    return row_to_job(row)
+
+
+async def row_to_job_with_stats_async(
+    row: Mapping[str, object],
+) -> tuple[Job, int, datetime | None]:
+    if len(str(row["config_yaml"])) >= OFFLOAD_CRYPTO_THRESHOLD_CHARS:
+        return await asyncio.to_thread(row_to_job_with_stats, row)
+    return row_to_job_with_stats(row)
+
+
+def _row_to_job_without_decrypt(row: Mapping[str, object], *, config_yaml: str = "") -> Job:
+    created_at = parse_dt(cast(str | None, row["created_at"]))
+    if created_at is None:
+        raise ValueError("Job row is missing created_at")
+    delete_on_delete = row.get("delete_results_on_delete")
+    return Job(
+        job_id=cast(str, row["job_id"]),
+        project=cast(str, row["project"]),
+        name=cast(str, row["name"]),
+        status=JobStatus(cast(str, row["status"])),
+        config_yaml=config_yaml,
+        created_at=created_at,
+        updated_at=parse_dt(cast(str | None, row["updated_at"])),
+        schedule_cron=cast(str | None, row["schedule_cron"]),
+        schedule_timezone=cast(str, row.get("schedule_timezone") or "UTC"),
+        schedule_enabled=bool(row["schedule_enabled"]),
+        current_run_id=cast(str | None, row["current_run_id"]),
+        current_trigger=cast(str | None, row.get("current_trigger")),
+        deletion_requested_at=parse_dt(cast(str | None, row.get("deletion_requested_at"))),
+        delete_results_on_delete=(
+            None if delete_on_delete is None else bool(delete_on_delete)
+        ),
+        schedule_failure_at=parse_dt(cast(str | None, row.get("schedule_failure_at"))),
+        schedule_failure_code=cast(str | None, row.get("schedule_failure_code")),
+        schedule_consecutive_failures=cast(
+            int, row.get("schedule_consecutive_failures") or 0
+        ),
+    )
+
+
+async def fetch_job_with_stats_and_runs_for_project(
+    db: aiosqlite.Connection,
+    job_id: str,
+    *,
+    allowed_projects: frozenset[str] | None,
+    runs_limit: int = 10,
+) -> tuple[dict[str, object], list[JobRun]]:
+    cursor = await db.execute(
+        f"SELECT {select_columns(JOB_COLUMNS)}, "
+        "lifetime_run_count AS run_count, last_run_at "
+        "FROM jobs WHERE job_id = ?",
+        (job_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None or (
+        allowed_projects is not None and str(row["project"]) not in allowed_projects
+    ):
+        raise KeyError(f"Job not found: {job_id!r}")
+    runs_cursor = await db.execute(
+        f"SELECT {select_columns(JOB_RUN_COLUMNS)} FROM job_runs "
+        "WHERE job_id = ? ORDER BY started_at DESC LIMIT ?",
+        (job_id, runs_limit),
+    )
+    run_rows = cast(list[Mapping[str, object]], await runs_cursor.fetchall())
+    return dict(row), [row_to_job_run(run_row) for run_row in run_rows]
+
+
+async def build_job_with_stats_for_project(
+    row: Mapping[str, object],
+    runs: list[JobRun],
+    *,
+    redacted_cache_lookup: Callable[[str], str | None] | None = None,
+    verified_cache: OrderedDict[str, tuple[str, str, str | None]] | None = None,
+) -> tuple[Job, int, datetime | None, list[JobRun], str | None, str]:
+    run_count = cast(int, row["run_count"])
+    last_run_at = parse_dt(cast(str | None, row["last_run_at"]))
+    job_id = cast(str, row["job_id"])
+    stored = str(row["config_yaml"])
+
+    keyring = EncryptionKeyring.from_settings(required=True)
+    assert keyring is not None
+    key_id = envelope_key_id(stored)
+    ciphertext_sha256: str | None = None
+
+    if verified_cache is not None:
+        if key_id is None or key_id in keyring.keys:
+            ciphertext_sha256 = await sha256_text_async(stored)
+            entry = verified_cache.get(job_id)
+            if (
+                entry is not None
+                and entry[0] == ciphertext_sha256
+                and entry[2] == key_id
+            ):
+                verified_cache.move_to_end(job_id)
+                verified_plaintext_sha256 = entry[1]
+                if redacted_cache_lookup is not None:
+                    cached_redacted = redacted_cache_lookup(verified_plaintext_sha256)
+                    if cached_redacted is not None:
+                        job = _row_to_job_without_decrypt(row, config_yaml="")
+                        return (
+                            job,
+                            run_count,
+                            last_run_at,
+                            runs,
+                            cached_redacted,
+                            verified_plaintext_sha256,
+                        )
+            elif entry is not None:
+                verified_cache.pop(job_id, None)
+        else:
+            verified_cache.pop(job_id, None)
+
+    job = await row_to_job_async(row)
+    actual_hash = await sha256_text_async(job.config_yaml)
+    if verified_cache is not None:
+        if ciphertext_sha256 is None:
+            ciphertext_sha256 = await sha256_text_async(stored)
+        verified_cache[job_id] = (ciphertext_sha256, actual_hash, key_id)
+        verified_cache.move_to_end(job_id)
+        while len(verified_cache) > VERIFIED_JOB_CONFIG_CACHE_ENTRIES:
+            verified_cache.popitem(last=False)
+    return job, run_count, last_run_at, runs, None, actual_hash
+
+
+async def list_active_run_identities(
+    db: aiosqlite.Connection,
+) -> set[tuple[str, str, str]]:
+    cursor = await db.execute(
+        """SELECT project, name, current_run_id
+           FROM jobs
+           WHERE status IN ('queued', 'running')
+             AND current_run_id IS NOT NULL"""
+    )
+    rows = await cursor.fetchall()
+    return {
+        (str(row["project"]), str(row["name"]), str(row["current_run_id"]))
+        for row in rows
+    }
 
 
 async def get_job_metadata_in_db(
@@ -177,7 +364,7 @@ async def insert_job(
         )
 
 
-async def create_idempotent_job(
+async def create_idempotent_job_in_db(
     db: aiosqlite.Connection,
     job: Job,
     *,
@@ -190,8 +377,8 @@ async def create_idempotent_job(
     is_duplicate_error: Callable[[Exception], bool],
     duplicate_error_cls: type[Exception],
     capacity_error_cls: type[Exception],
-) -> IdempotentJobOutcome:
-    """Create one job/idempotency pair or return the serialized winner."""
+) -> tuple[IdempotentJobOutcome | None, dict[str, object] | None]:
+    """Create one job/idempotency pair or return the serialized winner row."""
 
     assert job.current_run_id is not None
     await db.execute(
@@ -212,18 +399,7 @@ async def create_idempotent_job(
     )
     row = await cursor.fetchone()
     if row is not None:
-        existing = row_to_job(cast(Mapping[str, object], row))
-        action = (
-            IdempotentJobAction.matched
-            if row["request_hash"] == request_hash and row["response_mode"] == response_mode
-            else IdempotentJobAction.conflict
-        )
-        return IdempotentJobOutcome(
-            action=action,
-            job=existing,
-            run_id=cast(str, row["run_id"]),
-            response_mode=cast(str, row["response_mode"]),
-        )
+        return None, dict(row)
 
     try:
         await insert_job(
@@ -252,11 +428,35 @@ async def create_idempotent_job(
             fmt_dt(expires_at),
         ),
     )
+    return (
+        IdempotentJobOutcome(
+            action=IdempotentJobAction.created,
+            job=job,
+            run_id=job.current_run_id,
+            response_mode=response_mode,
+        ),
+        None,
+    )
+
+
+async def resolve_idempotent_existing_row(
+    row: Mapping[str, object],
+    *,
+    request_hash: str,
+    response_mode: str,
+) -> IdempotentJobOutcome:
+    """Decode an existing idempotency winner after releasing the write lock."""
+    existing = await row_to_job_async(row)
+    action = (
+        IdempotentJobAction.matched
+        if row["request_hash"] == request_hash and row["response_mode"] == response_mode
+        else IdempotentJobAction.conflict
+    )
     return IdempotentJobOutcome(
-        action=IdempotentJobAction.created,
-        job=job,
-        run_id=job.current_run_id,
-        response_mode=response_mode,
+        action=action,
+        job=existing,
+        run_id=cast(str, row["run_id"]),
+        response_mode=cast(str, row["response_mode"]),
     )
 
 

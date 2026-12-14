@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import cast
 
@@ -25,10 +26,8 @@ from scrapeyard.storage.database import db_transaction, get_db
 from scrapeyard.storage.job_queries import PROJECT_SUMMARY_QUERY, build_list_jobs_with_stats_query
 from scrapeyard.storage.job_rows import (
     row_to_job_summary_with_stats,
-    row_to_job_with_stats,
     row_to_project_summary,
 )
-from scrapeyard.storage.job_sql import JOB_COLUMNS, select_columns
 from scrapeyard.storage.secret_envelope import reveal_text
 from scrapeyard.storage.types import (
     CancellationOutcome,
@@ -101,6 +100,7 @@ class SQLiteJobStore:
 
     def __init__(self) -> None:
         self._run_state_cache = job_runs.RunStateCache()
+        self._verified_job_configs: OrderedDict[str, tuple[str, str, str | None]] = OrderedDict()
 
     @staticmethod
     async def _prepare_job_insert_crypto(job: Job) -> tuple[str, str, str | None]:
@@ -135,32 +135,27 @@ class SQLiteJobStore:
         return job.job_id
 
     async def create_idempotent_job(
-        self,
-        job: Job,
-        *,
-        caller_scope: str,
-        key_digest: str,
-        request_hash: str,
-        response_mode: str,
-        expires_at: datetime,
+        self, job: Job, *, caller_scope: str, key_digest: str,
+        request_hash: str, response_mode: str, expires_at: datetime,
     ) -> IdempotentJobOutcome:
         if job.current_run_id is None:
             raise ValueError("Idempotent ad-hoc jobs require current_run_id")
         prepared = await self._prepare_job_insert_crypto(job)
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
-            return await job_crud.create_idempotent_job(
-                db,
-                job,
-                prepared=prepared,
-                caller_scope=caller_scope,
-                key_digest=key_digest,
-                request_hash=request_hash,
-                response_mode=response_mode,
-                expires_at=expires_at,
+            created, existing_row = await job_crud.create_idempotent_job_in_db(
+                db, job, prepared=prepared, caller_scope=caller_scope,
+                key_digest=key_digest, request_hash=request_hash,
+                response_mode=response_mode, expires_at=expires_at,
                 is_duplicate_error=is_duplicate_job_integrity_error,
                 duplicate_error_cls=DuplicateJobError,
                 capacity_error_cls=AdmissionCapacityError,
             )
+        if created is not None:
+            return created
+        assert existing_row is not None
+        return await job_crud.resolve_idempotent_existing_row(
+            existing_row, request_hash=request_hash, response_mode=response_mode
+        )
 
     async def get_submission_receipt(
         self, caller_scope: str, key_digest: str, observed_at: datetime
@@ -180,10 +175,10 @@ class SQLiteJobStore:
 
     async def get_job(self, job_id: str) -> Job:
         async with get_db("jobs.db", readonly=True) as db:
-            job = await job_crud.get_job_in_db(db, job_id)
-        if job is None:
+            row = await job_crud.fetch_job_row(db, job_id)
+        if row is None:
             raise KeyError(f"Job not found: {job_id!r}")
-        return job
+        return await job_crud.row_to_job_async(row)
 
     async def get_job_metadata(self, job_id: str) -> JobMetadata:
         async with get_db("jobs.db", readonly=True) as db:
@@ -202,16 +197,33 @@ class SQLiteJobStore:
 
     async def get_job_with_stats(self, job_id: str) -> tuple[Job, int, datetime | None]:
         async with get_db("jobs.db", readonly=True) as db:
-            cursor = await db.execute(
-                f"SELECT {select_columns(JOB_COLUMNS)}, "
-                "lifetime_run_count AS run_count, last_run_at "
-                "FROM jobs WHERE job_id = ?",
-                (job_id,),
-            )
-            row = await cursor.fetchone()
+            row = await job_crud.fetch_job_with_stats_row(db, job_id)
         if row is None:
             raise KeyError(f"Job not found: {job_id!r}")
-        return row_to_job_with_stats(cast(Mapping[str, object], row))
+        return await job_crud.row_to_job_with_stats_async(row)
+
+    async def get_job_with_stats_for_project(
+        self,
+        job_id: str,
+        *,
+        allowed_projects: frozenset[str] | None,
+        runs_limit: int = 10,
+        redacted_cache_lookup: Callable[[str], str | None] | None = None,
+    ) -> tuple[Job, int, datetime | None, list[JobRun], str | None, str]:
+        async with get_db("jobs.db", readonly=True) as db:
+            row, runs = await job_crud.fetch_job_with_stats_and_runs_for_project(
+                db, job_id, allowed_projects=allowed_projects, runs_limit=runs_limit
+            )
+        return await job_crud.build_job_with_stats_for_project(
+            row,
+            runs,
+            redacted_cache_lookup=redacted_cache_lookup,
+            verified_cache=self._verified_job_configs,
+        )
+
+    async def list_active_run_identities(self) -> set[tuple[str, str, str]]:
+        async with get_db("jobs.db", readonly=True) as db:
+            return await job_crud.list_active_run_identities(db)
 
     async def list_jobs_with_stats(
         self, project: str | None = None, limit: int | None = None, offset: int = 0
@@ -235,21 +247,30 @@ class SQLiteJobStore:
             row, job_id=job_id, run_id=run_id, reveal_identity=_reveal_verified_identity
         )
 
+    async def get_job_run_state_for_project(
+        self, job_id: str, run_id: str, *, allowed_projects: frozenset[str] | None
+    ) -> tuple[bool, dict[str, object] | None]:
+        async with get_db("jobs.db", readonly=True) as db:
+            row = await job_runs.fetch_job_run_state_for_project_row(db, job_id, run_id)
+        return await job_runs.resolve_job_run_state_for_project(
+            row,
+            job_id=job_id,
+            run_id=run_id,
+            allowed_projects=allowed_projects,
+            cache=self._run_state_cache,
+            reveal_identity=_reveal_verified_identity,
+        )
+
     # --- Retention delegates ---
 
     async def summarize_cleanup_backlog(
-        self,
-        *,
-        observed_at: datetime,
-        adhoc_expired_before: datetime,
-        scheduled_expired_before: datetime,
-        tombstone_expired_before: datetime,
+        self, *, observed_at: datetime, adhoc_expired_before: datetime,
+        scheduled_expired_before: datetime, tombstone_expired_before: datetime,
         max_scheduled_runs_per_job: int,
     ) -> dict[str, CleanupBacklogSnapshot]:
         async with get_db("jobs.db", readonly=True) as db:
             rows = await job_retention.cleanup_backlog_rows(
-                db,
-                observed_at=observed_at,
+                db, observed_at=observed_at,
                 adhoc_expired_before=adhoc_expired_before,
                 scheduled_expired_before=scheduled_expired_before,
                 tombstone_expired_before=tombstone_expired_before,
@@ -258,60 +279,38 @@ class SQLiteJobStore:
         return job_retention.cleanup_backlog_snapshots(*rows)
 
     async def list_adhoc_jobs_for_retention(
-        self,
-        expired_before: datetime,
-        *,
-        idempotency_observed_at: datetime,
-        tombstone_expired_before: datetime,
-        limit: int,
+        self, expired_before: datetime, *, idempotency_observed_at: datetime,
+        tombstone_expired_before: datetime, limit: int,
     ) -> list[str]:
         if limit < 1:
             raise ValueError("Ad-hoc job cleanup limit must be positive")
         async with get_db("jobs.db", readonly=True) as db:
             return await job_retention.list_adhoc_jobs_for_retention(
-                db,
-                expired_before,
-                idempotency_observed_at=idempotency_observed_at,
-                tombstone_expired_before=tombstone_expired_before,
-                limit=limit,
+                db, expired_before, idempotency_observed_at=idempotency_observed_at,
+                tombstone_expired_before=tombstone_expired_before, limit=limit,
             )
 
     async def list_scheduled_runs_for_retention(
-        self,
-        expired_before: datetime,
-        *,
-        tombstone_expired_before: datetime,
-        max_runs_per_job: int,
-        limit: int,
+        self, expired_before: datetime, *, tombstone_expired_before: datetime,
+        max_runs_per_job: int, limit: int,
     ) -> list[tuple[str, str]]:
         if max_runs_per_job < 1 or limit < 1:
             raise ValueError("Scheduled run retention bounds must be positive")
         async with get_db("jobs.db", readonly=True) as db:
             return await job_retention.list_scheduled_runs_for_retention(
-                db,
-                expired_before,
-                tombstone_expired_before=tombstone_expired_before,
-                max_runs_per_job=max_runs_per_job,
-                limit=limit,
+                db, expired_before, tombstone_expired_before=tombstone_expired_before,
+                max_runs_per_job=max_runs_per_job, limit=limit,
             )
 
     async def prune_scheduled_run_for_retention(
-        self,
-        job_id: str,
-        run_id: str,
-        *,
-        expired_before: datetime,
-        tombstone_expired_before: datetime,
-        max_runs_per_job: int,
+        self, job_id: str, run_id: str, *, expired_before: datetime,
+        tombstone_expired_before: datetime, max_runs_per_job: int,
     ) -> HistoryPruneResult:
         if max_runs_per_job < 1:
             raise ValueError("Scheduled run retention count must be positive")
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             return await job_retention.prune_scheduled_run_for_retention(
-                db,
-                job_id,
-                run_id,
-                expired_before=expired_before,
+                db, job_id, run_id, expired_before=expired_before,
                 tombstone_expired_before=tombstone_expired_before,
                 max_runs_per_job=max_runs_per_job,
             )
@@ -319,15 +318,8 @@ class SQLiteJobStore:
     # --- Scheduled job delegates ---
 
     async def update_scheduled_job(
-        self,
-        job_id: str,
-        *,
-        project: str,
-        name: str,
-        config_yaml: str,
-        schedule_cron: str,
-        schedule_timezone: str,
-        schedule_enabled: bool,
+        self, job_id: str, *, project: str, name: str, config_yaml: str,
+        schedule_cron: str, schedule_timezone: str, schedule_enabled: bool,
         updated_at: datetime,
     ) -> ScheduledJobMutationOutcome:
         config_hash, protected_config, _ = await job_crud.prepare_config_crypto_async(
@@ -335,17 +327,10 @@ class SQLiteJobStore:
         )
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             return await job_schedules.update_scheduled_job(
-                db,
-                job_id,
-                project=project,
-                name=name,
-                config_yaml=config_yaml,
-                config_hash=config_hash,
-                protected_config=protected_config,
-                schedule_cron=schedule_cron,
-                schedule_timezone=schedule_timezone,
-                schedule_enabled=schedule_enabled,
-                updated_at=updated_at,
+                db, job_id, project=project, name=name, config_yaml=config_yaml,
+                config_hash=config_hash, protected_config=protected_config,
+                schedule_cron=schedule_cron, schedule_timezone=schedule_timezone,
+                schedule_enabled=schedule_enabled, updated_at=updated_at,
                 get_job_in_db=job_crud.get_job_in_db,
                 is_duplicate_error=is_duplicate_job_integrity_error,
                 duplicate_error_cls=DuplicateJobError,
@@ -464,22 +449,31 @@ class SQLiteJobStore:
 
     async def get_queued_run_config(self, job_id: str, run_id: str) -> str:
         async with get_db("jobs.db", readonly=True) as db:
-            return await job_runs.get_queued_run_config(
-                db, job_id, run_id, reveal_verified=_reveal_verified
+            encrypted, config_hash, purpose, err = await job_runs.fetch_queued_run_config_row(
+                db, job_id, run_id
             )
+        return await job_runs.reveal_queued_run_config(
+            encrypted,
+            config_hash=config_hash,
+            purpose=purpose,
+            error_message=err,
+            reveal_verified=_reveal_verified,
+        )
 
     async def claim_run(
         self, run_id: str, job_id: str, trigger: str, config_hash: str, started_at: datetime
     ) -> bool:
+        async with get_db("jobs.db", readonly=True) as db:
+            preread = await job_runs.fetch_claim_preread_row(
+                db, run_id, job_id, trigger, config_hash
+            )
+        prepared = await job_runs.prepare_claimed_config_async(
+            preread, run_id=run_id, config_hash=config_hash, reveal_verified=_reveal_verified
+        )
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             return await job_runs.claim_run(
-                db,
-                run_id,
-                job_id,
-                trigger,
-                config_hash,
-                started_at,
-                reveal_verified=_reveal_verified,
+                db, run_id, job_id, trigger, config_hash, started_at,
+                reveal_verified=_reveal_verified, prepared_config=prepared,
             )
 
     async def heartbeat_run(self, job_id: str, run_id: str, heartbeat_at: datetime) -> None:
@@ -487,16 +481,9 @@ class SQLiteJobStore:
             await job_runs.heartbeat_run(db, job_id, run_id, heartbeat_at)
 
     async def finalize_owned_run(
-        self,
-        job_id: str,
-        run_id: str,
-        status: str,
-        record_count: int,
-        error_count: int,
-        completed_at: datetime,
-        heartbeat_cutoff: datetime,
-        *,
-        webhook_delivery: WebhookDeliveryCreate | None = None,
+        self, job_id: str, run_id: str, status: str, record_count: int,
+        error_count: int, completed_at: datetime, heartbeat_cutoff: datetime,
+        *, webhook_delivery: WebhookDeliveryCreate | None = None,
     ) -> None:
         if status not in job_terminal_reconciliation.TERMINAL_RUN_STATUSES:
             raise ValueError(f"Invalid terminal run status: {status!r}")
@@ -506,56 +493,30 @@ class SQLiteJobStore:
             )
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             await job_runs.finalize_owned_run(
-                db,
-                job_id,
-                run_id,
-                status,
-                record_count,
-                error_count,
-                completed_at,
-                heartbeat_cutoff,
-                webhook_delivery=webhook_delivery,
+                db, job_id, run_id, status, record_count, error_count,
+                completed_at, heartbeat_cutoff, webhook_delivery=webhook_delivery,
             )
 
     async def fail_owned_run(
-        self,
-        job_id: str,
-        run_id: str,
-        failed_at: datetime,
-        heartbeat_cutoff: datetime | None = None,
-        *,
-        error_count: int = 0,
+        self, job_id: str, run_id: str, failed_at: datetime,
+        heartbeat_cutoff: datetime | None = None, *, error_count: int = 0,
         webhook_delivery: WebhookDeliveryCreate | None = None,
     ) -> None:
         if webhook_delivery is not None:
             job_terminal_reconciliation.validate_terminal_delivery(
-                webhook_delivery,
-                job_id=job_id,
-                run_id=run_id,
+                webhook_delivery, job_id=job_id, run_id=run_id,
                 status=JobStatus.failed.value,
             )
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             await job_runs.fail_owned_run(
-                db,
-                job_id,
-                run_id,
-                failed_at,
-                heartbeat_cutoff,
-                error_count=error_count,
-                webhook_delivery=webhook_delivery,
+                db, job_id, run_id, failed_at, heartbeat_cutoff,
+                error_count=error_count, webhook_delivery=webhook_delivery,
             )
 
     async def queue_run(
-        self,
-        job_id: str,
-        *,
-        expected_status: str,
-        expected_run_id: str | None,
-        new_run_id: str,
-        new_trigger: str,
-        queued_at: datetime,
-        stale_before: datetime | None = None,
-        expected_config_yaml: str | None = None,
+        self, job_id: str, *, expected_status: str, expected_run_id: str | None,
+        new_run_id: str, new_trigger: str, queued_at: datetime,
+        stale_before: datetime | None = None, expected_config_yaml: str | None = None,
         require_schedule_enabled: bool = False,
     ) -> bool:
         if expected_status in {JobStatus.cancelled.value, JobStatus.deleting.value}:
@@ -568,15 +529,10 @@ class SQLiteJobStore:
             )
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             return await job_runs.queue_run(
-                db,
-                job_id,
-                expected_status=expected_status,
-                expected_run_id=expected_run_id,
-                new_run_id=new_run_id,
-                new_trigger=new_trigger,
-                queued_at=queued_at,
-                stale_before=stale_before,
-                expected_hash=expected_hash,
+                db, job_id, expected_status=expected_status,
+                expected_run_id=expected_run_id, new_run_id=new_run_id,
+                new_trigger=new_trigger, queued_at=queued_at,
+                stale_before=stale_before, expected_hash=expected_hash,
                 prepared_snapshot=prepared_snapshot,
                 require_schedule_enabled=require_schedule_enabled,
                 check_admission=self._check_admission,
@@ -605,9 +561,16 @@ class SQLiteJobStore:
         candidate: TerminalWebhookCandidate,
         webhook_delivery: WebhookDeliveryCreate | None,
     ) -> TerminalIntentReconcileResult:
+        async with get_db("jobs.db", readonly=True) as db:
+            fetched = await job_terminal_reconciliation.fetch_terminal_webhook_config_row(
+                db, candidate
+            )
+        verified = await job_terminal_reconciliation.verify_terminal_webhook_config_async(
+            candidate, fetched
+        )
         async with get_db("jobs.db") as db, db_transaction(db, immediate=True):
             return await job_terminal_reconciliation.reconcile_terminal_webhook_candidate(
-                db, candidate, webhook_delivery
+                db, candidate, webhook_delivery, verified_config=verified
             )
 
     async def mark_terminal_webhook_reconciliation_failure(
