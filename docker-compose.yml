@@ -1,6 +1,6 @@
 services:
   egress-probe:
-    image: python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+    image: python:3.12.16-alpine3.25@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7
     command: ["python", "/opt/scrapeyard/egress_probe.py", "--challenge-port", "8080", "--liveness-port", "8081"]
     user: "10001:10001"
     init: true
