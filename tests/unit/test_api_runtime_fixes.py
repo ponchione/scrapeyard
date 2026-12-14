@@ -897,6 +897,10 @@ async def test_refresh_metrics_runs_probes_concurrently_single_flight_and_update
     started_disk = 0
     release_disk = threading.Event()
     disk_entered = threading.Event()
+    queue_entered = asyncio.Event()
+    webhook_entered = asyncio.Event()
+    memory_entered = threading.Event()
+    probe_finished_at = 0.0
 
     def slow_disk_usage(_path: str):
         nonlocal started_disk
@@ -906,15 +910,23 @@ async def test_refresh_metrics_runs_probes_concurrently_single_flight_and_update
         raise RuntimeError("unexpected disk failure")
 
     async def slow_queue():
-        await asyncio.sleep(0.05)
+        nonlocal probe_finished_at
+        queue_entered.set()
+        # Only succeeds if webhook_entered runs concurrently with queue_operational_snapshot.
+        await asyncio.wait_for(webhook_entered.wait(), timeout=1.0)
+        probe_finished_at = max(probe_finished_at, time.monotonic())
         return {"high": (1, 0.5)}
 
     async def slow_webhook():
-        await asyncio.sleep(0.05)
+        nonlocal probe_finished_at
+        webhook_entered.set()
+        await asyncio.wait_for(queue_entered.wait(), timeout=1.0)
+        probe_finished_at = max(probe_finished_at, time.monotonic())
         return WebhookOutboxSummary(0, 0, 0, None, 0, 0, 0)
 
     def slow_memory(_limit: int) -> float:
-        time.sleep(0.05)
+        memory_entered.set()
+        assert disk_entered.wait(timeout=1.0)
         return 256.0
 
     pool = SimpleNamespace(
@@ -943,14 +955,13 @@ async def test_refresh_metrics_runs_probes_concurrently_single_flight_and_update
     )
     monkeypatch.setattr(main_module, "_metrics_refreshed_at", float("-inf"))
 
-    t0 = time.monotonic()
     try:
         await main_module._refresh_metrics()
-        elapsed = time.monotonic() - t0
-        # All 5 phases run concurrently, so elapsed stays well below sequential sum (0.2s+).
-        assert elapsed < 0.16
-        assert main_module._metrics_refreshed_at >= t0 + 0.05
+        assert queue_entered.is_set()
+        assert webhook_entered.is_set()
+        assert memory_entered.is_set()
         assert disk_entered.is_set()
+        assert main_module._metrics_refreshed_at >= probe_finished_at
         assert started_disk == 1
 
         # Trigger a second refresh while the first disk probe is still blocked: single-flight reuses it.
@@ -1051,10 +1062,9 @@ async def test_health_cache_bounds_joining_caller_timeout_and_fresh_boot_init() 
     caller1 = asyncio.create_task(cache.project_summary(timeout=5.0))
     await started.wait()
 
-    t0 = time.monotonic()
     with pytest.raises(TimeoutError):
         await cache.project_summary(timeout=0.02)
-    assert time.monotonic() - t0 < 0.2
+    assert not caller1.done()
 
     # Caller 1's shared refresh must not have been cancelled by caller 2's timeout.
     release.set()
