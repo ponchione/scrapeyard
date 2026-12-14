@@ -15,12 +15,14 @@ def missing_adaptive_selectors(target: TargetConfig, data: list[dict[str, Any]])
     """Return selector names whose extracted values are entirely empty."""
     if not data:
         return list(target.selectors.keys())
-    missing: list[str] = []
-    for key in target.selectors:
-        values = [record.get(key) for record in data]
-        if all(value is None or value == "" or value == [] for value in values):
-            missing.append(key)
-    return missing
+    return [
+        key
+        for key in target.selectors
+        if all(
+            (value := record.get(key)) is None or value == "" or value == []
+            for record in data
+        )
+    ]
 
 
 def log_adaptive_selector_gap(target: TargetConfig, data: list[dict[str, Any]]) -> None:

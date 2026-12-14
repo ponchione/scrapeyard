@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
-from typing import cast
+from typing import Any
 
 from lxml import etree  # type: ignore[import-untyped]
 
-_NON_VISIBLE_TAGS = {"script", "style"}
+_NON_VISIBLE_TAGS = frozenset({"script", "style"})
+
+
+def _is_non_visible_tag(tag: object) -> bool:
+    if type(tag) is not str:
+        return False
+    if tag in _NON_VISIBLE_TAGS:
+        return True
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1].lower() in _NON_VISIBLE_TAGS
+    return not tag.islower() and tag.lower() in _NON_VISIBLE_TAGS
 
 
 def element_text_content(element: object) -> str:
@@ -27,11 +36,15 @@ def element_text_content(element: object) -> str:
     if element is None:
         return ""
     if isinstance(element, str):
-        return element
+        # Convert lxml _ElementUnicodeResult / TextHandler subclasses to plain str
+        # so retained values never pin a C libxml2 document tree in memory.
+        return element if type(element) is str else str(element)
+    if etree.iselement(element):
+        return _extract_lxml_text(element)
 
     root = getattr(element, "_root", None)
     if etree.iselement(root):
-        return "".join(_visible_text_segments(root))
+        return _extract_lxml_text(root)
 
     direct_text = _text_attribute(element)
     get_all_text = getattr(element, "get_all_text", None)
@@ -45,28 +58,35 @@ def element_text_content(element: object) -> str:
     return descendant_text or direct_text
 
 
-def _visible_text_segments(element: object) -> Iterator[str]:
+def _extract_lxml_text(root: Any) -> str:
+    if _is_non_visible_tag(root.tag):
+        return ""
+    if not len(root):
+        text = root.text
+        return text if type(text) is str else ""
+
+    parts: list[str] = []
     # A stack, not recursion: a page nested deeper than Python's recursion
     # limit would otherwise fail its target. A string on it is a tail.
-    pending: list[object] = [element]
+    pending: list[Any] = [root]
     while pending:
         node = pending.pop()
-        if isinstance(node, str):
-            yield node
+        if type(node) is str:
+            parts.append(node)
             continue
-        tag = getattr(node, "tag", "")
-        local_tag = tag.rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
-        if local_tag in _NON_VISIBLE_TAGS:
+        if _is_non_visible_tag(node.tag):
             continue
 
-        text = getattr(node, "text", None)
-        if isinstance(text, str):
-            yield text
-        for child in reversed(list(cast(Iterable[object], node))):
-            tail = getattr(child, "tail", None)
-            if isinstance(tail, str):
+        text = node.text
+        if type(text) is str:
+            parts.append(text)
+        for index in range(len(node) - 1, -1, -1):
+            child = node[index]
+            tail = child.tail
+            if type(tail) is str:
                 pending.append(tail)
             pending.append(child)
+    return "".join(parts)
 
 
 def _text_attribute(element: object) -> str:

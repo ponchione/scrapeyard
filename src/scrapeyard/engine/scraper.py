@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -52,6 +52,7 @@ from scrapeyard.engine.page_cache import (
     PageCache,
     PageCacheMiss,
     current_page_cache,
+    earliest_recorded_at,
 )
 from scrapeyard.engine.pagination import paginate_target
 from scrapeyard.engine.rate_limiter import DomainRateLimiter
@@ -69,8 +70,12 @@ from scrapeyard.engine.scrape_models import (
 from scrapeyard.engine.selectors import (
     SelectorExecutionError,
     TransformCache,
+    XPathCache,
     count_selector_matches_strict,
+    extract_selector_value_strict,
     extract_selectors_strict,
+    is_adaptive_scope,
+    precompute_selector_key_sizes,
     select_items_strict,
 )
 from scrapeyard.engine.url_guard import (
@@ -102,13 +107,8 @@ class ScrapeContext:
     response_observer: Callable[[], None] | None
     rate_limiter: DomainRateLimiter | None
     domain_rate_limit: float
-
-
-@dataclass(frozen=True)
-class ScrapePageResult:
-    page: Any
-    debug: dict[str, Any]
-    page_data: list[dict[str, Any]]
+    transform_cache: TransformCache = field(default_factory=dict)
+    xpath_cache: XPathCache = field(default_factory=dict)
 
 
 async def _run_page_cpu_work(
@@ -132,18 +132,108 @@ def _extract_page_data(
     target: TargetConfig,
     *,
     budget: RunBudget | None = None,
+    transform_cache: TransformCache | None = None,
+    xpath_cache: XPathCache | None = None,
 ) -> list[dict[str, Any]]:
     """Extract records and enrich with pricing visibility and stock status detection."""
+    resolved_transform_cache = transform_cache if transform_cache is not None else {}
+    resolved_xpath_cache = xpath_cache if xpath_cache is not None else {}
     if target.item_selector is not None:
-        items = select_items_strict(page, target.item_selector)
+        items = select_items_strict(
+            page,
+            target.item_selector,
+            xpath_cache=resolved_xpath_cache,
+        )
     else:
         items = [page]
 
     if budget is not None:
         budget.reserve_extracted_records(len(items))
 
-    data: list[dict[str, Any]] = []
-    transform_cache: TransformCache = {}
+    serialized_key_sizes = (
+        precompute_selector_key_sizes(target.selectors)
+        if budget is not None and items
+        else None
+    )
+    if target.item_selector is not None and items and is_adaptive_scope(page):
+        extracted: list[tuple[dict[str, Any], int]] = []
+        unmatched_fields = set(target.selectors)
+        for element in items:
+            reserved_bytes = 0
+
+            def reserve_direct_bytes(amount: int) -> None:
+                nonlocal reserved_bytes
+                if budget is not None:
+                    budget.reserve_estimated_result_bytes(amount)
+                    reserved_bytes += amount
+
+            item_data = extract_selectors_strict(
+                element,
+                target.selectors,
+                reserve_output_bytes=reserve_direct_bytes if budget is not None else None,
+                transform_cache=resolved_transform_cache,
+                xpath_cache=resolved_xpath_cache,
+                serialized_key_sizes=serialized_key_sizes,
+                adaptive_save=True,
+                adaptive_relocate=False,
+            )
+            if unmatched_fields:
+                unmatched_fields = {
+                    name for name in unmatched_fields if item_data.get(name) is None
+                }
+            extracted.append((item_data, reserved_bytes))
+
+        if unmatched_fields:
+            relocate_selectors = {
+                name: selector
+                for name, selector in target.selectors.items()
+                if name in unmatched_fields
+            }
+            for index, (element, (item_data, reserved_bytes)) in enumerate(
+                zip(items, extracted, strict=True)
+            ):
+                relocated_reserved = reserved_bytes
+
+                def reserve_relocated_bytes(amount: int) -> None:
+                    nonlocal relocated_reserved
+                    if budget is not None:
+                        budget.reserve_estimated_result_bytes(amount)
+                        relocated_reserved += amount
+
+                for name, selector in relocate_selectors.items():
+                    item_data[name] = extract_selector_value_strict(
+                        element,
+                        selector,
+                        field_name=name,
+                        reserve_output_bytes=(
+                            reserve_relocated_bytes if budget is not None else None
+                        ),
+                        transform_cache=resolved_transform_cache,
+                        xpath_cache=resolved_xpath_cache,
+                        adaptive_save=False,
+                        adaptive_relocate=True,
+                    )
+                extracted[index] = (item_data, relocated_reserved)
+
+        data: list[dict[str, Any]] = []
+        for element, (item_data, reserved_bytes) in zip(items, extracted, strict=True):
+            enrich_item_detection(
+                item_data,
+                element,
+                target.map_detection,
+                target.stock_detection,
+                budget=budget,
+                xpath_cache=resolved_xpath_cache,
+            )
+            if budget is not None:
+                finalized_size = compact_json_size(item_data)
+                budget.reserve_estimated_result_bytes(
+                    max(0, finalized_size - reserved_bytes) + 1
+                )
+            data.append(item_data)
+        return data
+
+    data = []
     for element in items:
         reserved_bytes = 0
 
@@ -157,7 +247,9 @@ def _extract_page_data(
             element,
             target.selectors,
             reserve_output_bytes=reserve_output_bytes if budget is not None else None,
-            transform_cache=transform_cache,
+            transform_cache=resolved_transform_cache,
+            xpath_cache=resolved_xpath_cache,
+            serialized_key_sizes=serialized_key_sizes,
         )
         enrich_item_detection(
             item_data,
@@ -165,6 +257,7 @@ def _extract_page_data(
             target.map_detection,
             target.stock_detection,
             budget=budget,
+            xpath_cache=resolved_xpath_cache,
         )
         if budget is not None:
             finalized_size = compact_json_size(item_data)
@@ -310,8 +403,6 @@ async def _fetch_basic_with_safe_redirects(
             if isinstance(received, int):
                 budget.traffic.received(current_url, site, received, "document")
         if getattr(response, "status", None) not in _BASIC_REDIRECT_STATUSES:
-            if redirects:
-                debug["redirects"] = redirects
             return response
         location = _response_header(response, "location")
         if not location:
@@ -389,19 +480,60 @@ def _requires_verified_dns(target: TargetConfig, fetcher_type: FetcherType, prox
 def _selector_debug(page: Any, target: TargetConfig) -> dict[str, Any]:
     item_selector_count = None
     selector_scope = page
+    xpath_cache: XPathCache = {}
     if target.item_selector is not None:
-        items = select_items_strict(page, target.item_selector)
+        items = select_items_strict(
+            page,
+            target.item_selector,
+            xpath_cache=xpath_cache,
+            adaptive_save=False,
+            adaptive_relocate=False,
+        )
         item_selector_count = len(items)
         if items:
             selector_scope = items[0]
     selector_counts = {
-        name: count_selector_matches_strict(selector_scope, selector, field_name=name)
+        name: count_selector_matches_strict(
+            selector_scope,
+            selector,
+            field_name=name,
+            xpath_cache=xpath_cache,
+        )
         for name, selector in target.selectors.items()
     }
     return {
         "item_selector_count": item_selector_count,
         "selector_counts": selector_counts,
     }
+
+
+async def _populate_fetch_debug(
+    debug: dict[str, Any],
+    response: Any,
+    url: str,
+    *,
+    budget: RunBudget | None,
+) -> None:
+    if not debug.get("page_title") or not debug.get("_html_excerpt_captured"):
+        await run_thread_work(
+            populate_fetch_debug,
+            debug,
+            response,
+            url,
+            run_budget=budget,
+        )
+    else:
+        populate_fetch_debug(debug, response, url)
+
+
+def _utf8_length(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+async def _html_utf8_byte_length(html: str, budget: RunBudget | None) -> int:
+    if html.isascii():
+        return len(html)
+    return int(await run_thread_work(_utf8_length, html, run_budget=budget))
 
 
 def _replay_parser_arguments(
@@ -429,7 +561,7 @@ def _replayed_response_kwargs(
         "cookies": {},
         "headers": {"content-type": cached.content_type},
         "request_headers": {},
-        "encoding": cached.content_type or "utf-8",
+        "encoding": "",
         **parser_arguments,
     }
 
@@ -437,7 +569,7 @@ def _replayed_response_kwargs(
 def _build_replayed_response(cached: CachedPage, parser_arguments: dict[str, Any]) -> Response:
     return Response(
         text=cached.html,
-        body=cached.html.encode("utf-8"),
+        body=b"",
         **_replayed_response_kwargs(cached, parser_arguments),
     )
 
@@ -448,7 +580,7 @@ async def _replayed_response(
     budget: RunBudget | None,
 ) -> Response:
     if budget is not None:
-        await budget.consume_fetched_bytes(len(cached.html.encode("utf-8")))
+        await budget.consume_fetched_bytes(await _html_utf8_byte_length(cached.html, budget))
     return await run_thread_work(
         _build_replayed_response,
         cached,
@@ -463,7 +595,7 @@ async def _replayed_click_snapshot(
     budget: RunBudget | None,
 ) -> ClickSnapshot:
     if budget is not None:
-        await budget.consume_fetched_bytes(len(cached.html.encode("utf-8")))
+        await budget.consume_fetched_bytes(await _html_utf8_byte_length(cached.html, budget))
     return await run_thread_work(
         ClickSnapshot.capture,
         cached.html,
@@ -489,15 +621,18 @@ async def _replay_cached_page(
     parser_arguments = _replay_parser_arguments(target, adaptive=adaptive, adaptive_dir=adaptive_dir)
     response = await _replayed_response(cached, parser_arguments, budget)
     drop_self_reference(response)
+    recorded_at: str | None = cached.recorded_at
     if (
         cached.click_pagination is not None
         and target.pagination is not None
         and target.pagination.mode is PaginationMode.click
     ):
         snapshots: list[ClickSnapshot] = []
+        recorded_pages = max(0, int(cached.click_pagination.get("pages") or 0))
+        max_follow_on = max(0, target.pagination.max_pages - 1)
         stop_reason = str(cached.click_pagination.get("stop_reason") or "unknown")
         stop_detail: str | None = None
-        for index in range(1, int(cached.click_pagination.get("pages") or 0) + 1):
+        for index in range(1, min(recorded_pages, max_follow_on) + 1):
             snapshot = await run_thread_work(
                 cache.load, url, fetcher_type.value, click_index=index, run_budget=budget,
             )
@@ -505,15 +640,18 @@ async def _replay_cached_page(
                 stop_reason = "cache_miss"
                 stop_detail = str(PageCacheMiss(url, click_index=index))
                 break
+            recorded_at = earliest_recorded_at(recorded_at, snapshot.recorded_at)
             snapshots.append(await _replayed_click_snapshot(snapshot, parser_arguments, budget))
+        if stop_reason != "cache_miss" and recorded_pages > max_follow_on:
+            stop_reason = "max_pages"
         setattr(
             response,
             CLICK_PAGINATION_ATTRIBUTE,
             ClickPaginationResult(pages=snapshots, stop_reason=stop_reason, stop_detail=stop_detail),
         )
     debug = default_debug_blob(fetcher_type, target, url)
-    populate_fetch_debug(debug, response, url)
-    debug["page_cache"] = {"mode": PageCacheMode.replay.value, "recorded_at": cached.recorded_at}
+    await _populate_fetch_debug(debug, response, url, budget=budget)
+    debug["page_cache"] = {"mode": PageCacheMode.replay.value, "recorded_at": recorded_at}
     return FetchOutcome(page=response, debug=debug)
 
 
@@ -681,7 +819,7 @@ async def _fetch_page(
         debug.update(capture)
 
     drop_self_reference(response)
-    populate_fetch_debug(debug, response, url)
+    await _populate_fetch_debug(debug, response, url, budget=budget)
     await _assert_fetch_url(
         debug["final_url"],
         require_resolved_dns=require_resolved_dns,
@@ -698,6 +836,8 @@ async def _fetch_page(
         if not page_shows_expected_content(counts):
             debug.update(counts)
             raise FetchError(response.status, debug=debug)
+        debug.update(counts)
+        debug["_selector_debug_computed"] = True
     if page_cache is not None and page_cache.mode is PageCacheMode.record:
         debug["page_cache"] = {"mode": PageCacheMode.record.value}
         try:
@@ -821,7 +961,7 @@ async def _scrape_first_page(
     adaptive: bool,
     proxy_url: str | None,
     artifacts_dir: str | None,
-) -> ScrapePageResult:
+) -> Any:
     outcome = await _fetch_target_page(
         context.retry_handler,
         context.fetcher_cls,
@@ -844,19 +984,22 @@ async def _scrape_first_page(
     )
     result.debug = outcome.debug
     result.recorded_at = (outcome.debug.get("page_cache") or {}).get("recorded_at")
-    selector_debug = await _run_page_cpu_work(
-        context,
-        _selector_debug,
-        outcome.page,
-        target,
-    )
-    result.debug.update(selector_debug)
+    if not result.debug.pop("_selector_debug_computed", False):
+        selector_debug = await _run_page_cpu_work(
+            context,
+            _selector_debug,
+            outcome.page,
+            target,
+        )
+        result.debug.update(selector_debug)
     page_data = await _run_page_cpu_work(
         context,
         _extract_page_data,
         outcome.page,
         target,
         budget=context.budget,
+        transform_cache=context.transform_cache,
+        xpath_cache=context.xpath_cache,
     )
     if adaptive:
         await _run_page_cpu_work(
@@ -867,7 +1010,7 @@ async def _scrape_first_page(
         )
     result.data.extend(page_data)
     result.pages_scraped = 1
-    return ScrapePageResult(page=outcome.page, debug=outcome.debug, page_data=page_data)
+    return outcome.page
 
 
 async def _scrape_paginated_pages(
@@ -889,6 +1032,8 @@ async def _scrape_paginated_pages(
             page,
             target,
             budget=context.budget,
+            transform_cache=context.transform_cache,
+            xpath_cache=context.xpath_cache,
         ),
         retry_handler=context.retry_handler,
         fetcher_cls=context.fetcher_cls,
@@ -942,7 +1087,7 @@ def _handle_scrape_exception(
     result.error_type = error_type
     result.http_status = http_status
     result.error_detail = detail
-    result.debug = debug or default_debug_blob(target.fetcher, target, target.url)
+    result.debug = debug or result.debug or default_debug_blob(target.fetcher, target, target.url)
     result.debug.setdefault("classification", error_type.value)
     result.errors.append(detail)
 
@@ -1000,7 +1145,7 @@ async def scrape_target(
                 artifacts_dir=artifacts_dir,
             )
             await _scrape_paginated_pages(
-                page=first_page.page,
+                page=first_page,
                 target=target,
                 result=result,
                 context=context,

@@ -48,21 +48,31 @@ async def _run_cpu_work(
     return await run_thread_work(function, *args, run_budget=budget, **kwargs)
 
 
+_HTML_ASCII_WHITESPACE = " \t\n\r\f"
+
+
 def resolve_href(element: object, base_url: str) -> str | None:
     """Return an absolute URL for a next-page element or None."""
-    attrib = getattr(element, "attrib", None)
-    attrib_get = getattr(attrib, "get", None)
-    href = attrib_get("href") if callable(attrib_get) else None
-    if href is None:
-        attributes = getattr(element, "attributes", None)
-        attributes_get = getattr(attributes, "get", None)
-        if not callable(attributes_get):
-            return None
-        href = attributes_get("href")
+    href: object
+    if isinstance(element, str):
+        href = element
+    else:
+        attrib = getattr(element, "attrib", None)
+        attrib_get = getattr(attrib, "get", None)
+        href = attrib_get("href") if callable(attrib_get) else None
+        if href is None:
+            attributes = getattr(element, "attributes", None)
+            attributes_get = getattr(attributes, "get", None)
+            if not callable(attributes_get):
+                return None
+            href = attributes_get("href")
     if not href:
         return None
     if not isinstance(href, str):
         href = str(href)
+    href = href.strip(_HTML_ASCII_WHITESPACE)
+    if not href:
+        return None
     return urljoin(base_url, href)
 
 
@@ -295,6 +305,8 @@ async def paginate_target(
             next_selector,
             budget=budget,
             operation="select_pagination_next",
+            adaptive_save=False,
+            adaptive_relocate=False,
         )
         if not next_links:
             result.pagination_stop_reason = "exhausted"
@@ -302,6 +314,15 @@ async def paginate_target(
         next_url = resolve_href(next_links[0], current_url)
         if not next_url:
             result.pagination_stop_reason = "invalid_next_link"
+            break
+        try:
+            public_dns_hostname(next_url)
+        except UnsafeURLError:
+            result.pagination_stop_reason = "unsafe_next_url"
+            break
+        next_key = pagination_url_key(next_url)
+        if next_key in seen_urls:
+            result.pagination_stop_reason = "repeated_url"
             break
         if page_number == target.pagination.max_pages:
             result.pagination_stop_reason = "max_pages"
@@ -312,10 +333,6 @@ async def paginate_target(
             cancellation_guard=cancellation_guard,
         ):
             result.pagination_stop_reason = "unsafe_next_url"
-            break
-        next_key = pagination_url_key(next_url)
-        if next_key in seen_urls:
-            result.pagination_stop_reason = "repeated_url"
             break
 
         try:
@@ -381,6 +398,8 @@ async def _paginate_by_page_param(
                 pagination.next,
                 budget=budget,
                 operation="select_pagination_next",
+                adaptive_save=False,
+                adaptive_relocate=False,
             )
             if not next_links:
                 result.pagination_stop_reason = "exhausted"
