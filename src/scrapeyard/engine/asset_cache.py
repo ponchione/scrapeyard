@@ -61,11 +61,12 @@ def freshness_seconds(headers: dict[str, str]) -> float | None:
     lifetime: float | None = None
     for directive in headers.get("cache-control", "").split(","):
         name, _, value = directive.strip().lower().partition("=")
+        name = name.strip()
         if name in {"no-store", "no-cache", "private"}:
             return None
         if name == "max-age":
             value = value.strip().strip('"')
-            if not value.isdigit():
+            if not (value.isascii() and value.isdigit()):
                 return None
             lifetime = float(value)
     if lifetime is None and "expires" in headers:
@@ -81,8 +82,8 @@ def freshness_seconds(headers: dict[str, str]) -> float | None:
             return None
     if lifetime is None:
         return None
-    age = headers.get("age", "")
-    lifetime -= float(age) if age.isdigit() else 0.0
+    age = headers.get("age", "").strip()
+    lifetime -= float(age) if age.isascii() and age.isdigit() else 0.0
     return lifetime if lifetime > 0 else None
 
 
@@ -118,12 +119,14 @@ class AssetCache:
     def wants(self, site: str | None, response: Any) -> bool:
         """Cheap check before reading a response's headers and body."""
         request = response.request
-        return bool(
-            response.status == 200
-            and request.method == "GET"
-            and request.resource_type in CACHED_RESOURCE_TYPES
-            and (site, request.url) not in self._entries
-        )
+        if (
+            response.status != 200
+            or request.method != "GET"
+            or request.resource_type not in CACHED_RESOURCE_TYPES
+        ):
+            return False
+        existing = self._entries.get((site, request.url))
+        return existing is None or existing.expires_at <= time.monotonic()
 
     async def store(self, site: str | None, response: Any) -> None:
         """Keep *response* when a private HTTP cache could reuse it."""
@@ -132,8 +135,12 @@ class AssetCache:
             lifetime = freshness_seconds(headers)
             if lifetime is None:
                 return
-            declared = headers.get("content-length", "")
-            if declared.isdigit() and int(declared) > self._max_entry_bytes:
+            declared = headers.get("content-length", "").strip()
+            if (
+                declared.isascii()
+                and declared.isdigit()
+                and int(declared) > self._max_entry_bytes
+            ):
                 return
             body = await response.body()
         except Exception:

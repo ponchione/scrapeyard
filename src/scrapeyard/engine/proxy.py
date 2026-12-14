@@ -6,7 +6,7 @@ import secrets
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from scrapeyard.engine.url_guard import assert_public_url
+from scrapeyard.engine.url_guard import assert_public_url, redact_userinfo_in_url
 
 if TYPE_CHECKING:
     from scrapeyard.config.schema import ProxyConfig, TargetConfig
@@ -115,23 +115,29 @@ def resolve_proxy(
     if job_proxy is not None:
         return None if job_proxy.url == _DIRECT_PROXY else job_proxy.url
 
-    if service_proxy_url:
-        service_proxy_url = service_proxy_url.strip()
-        return None if service_proxy_url == _DIRECT_PROXY else service_proxy_url
-
-    return None
+    stripped = service_proxy_url.strip()
+    if not stripped or stripped == _DIRECT_PROXY:
+        return None
+    return stripped
 
 
 def redact_proxy_url(url: str) -> str:
     """Return 'host:port' from a proxy URL, stripping scheme and credentials."""
-    parsed = urlparse(url)
-    host = parsed.hostname
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        host = None
     if not host:
-        return url
+        redacted = redact_userinfo_in_url(url)
+        if "@" in redacted:
+            redacted = redacted.rsplit("@", 1)[1]
+        return redacted or "<redacted>"
     try:
         port = parsed.port
     except ValueError:
         return host
     if port is not None:
-        return f"{host}:{port}"
+        formatted_host = f"[{host}]" if ":" in host else host
+        return f"{formatted_host}:{port}"
     return host

@@ -172,24 +172,36 @@ def _holds_a_secret(texts: Iterable[str]) -> bool:
 _JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|/)")
 
 
+def _base_readings(text: str) -> Iterator[str]:
+    yield text
+    if "&" in text:
+        yield html_text.unescape(text)
+    if "\\" in text:
+        yield _JSON_ESCAPE.sub(
+            lambda match: chr(int(match[1], 16)) if match[1] else "/",
+            text,
+        )
+
+
 def _readings(text: str) -> Iterator[str]:
-    unescaped = (
-        text,
-        html_text.unescape(text),
-        _JSON_ESCAPE.sub(lambda match: chr(int(match[1], 16)) if match[1] else "/", text),
-    )
-    for index, base in enumerate(unescaped):
-        if base in unescaped[:index]:
+    seen: set[str] = set()
+    for base in _base_readings(text):
+        if base in seen:
             continue
+        seen.add(base)
         yield base
-        for decode in (unquote, unquote_plus):
+        for decode, triggers in ((unquote, ("%",)), (unquote_plus, ("%", "+"))):
             reading = base
             for _ in range(4):
+                if not any(ch in reading for ch in triggers):
+                    break
                 decoded = decode(reading)
                 if decoded == reading:
                     break
                 reading = decoded
-                yield reading
+                if reading not in seen:
+                    seen.add(reading)
+                    yield reading
 
 
 def _strings(value: Any) -> Iterator[str]:

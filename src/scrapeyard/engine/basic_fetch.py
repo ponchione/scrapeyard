@@ -21,6 +21,7 @@ from scrapling.engines.toolbelt.fingerprints import (
 )
 from tldextract import tldextract
 
+from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.run_threads import run_thread_work
 from scrapeyard.common.traffic import OFFLINE_TLD_EXTRACTOR
@@ -61,7 +62,8 @@ class BasicSession:
         key = (canonical_url_origin(logical_url), canonical_url_origin(url), proxy)
         if self._client is None or key != self._key:
             if self._client is not None:
-                await self._client.aclose()
+                old, self._client, self._key = self._client, None, None
+                await old.aclose()
             self._client = httpx.AsyncClient(
                 transport=httpx.AsyncHTTPTransport(
                     verify=_tls_context(), proxy=proxy, retries=0, trust_env=False,
@@ -74,7 +76,7 @@ class BasicSession:
         return self._client
 
     async def aclose(self) -> None:
-        client, self._client = self._client, None
+        client, self._client, self._key = self._client, None, None
         self.cookies.clear()
         if client is not None:
             await client.aclose()
@@ -86,15 +88,15 @@ def _request_headers(url: str, supplied: object, *, stealthy: bool) -> dict[str,
         for name, value in (supplied.items() if isinstance(supplied, Mapping) else ())
     }
     names = {name.lower() for name in headers}
-    generated = generate_headers(browser_mode=False)
     if stealthy:
+        generated = generate_headers(browser_mode=False)
         for name, value in generated.items():
             if name.lower() not in names:
                 headers[str(name)] = str(value)
         if "referer" not in names:
             headers["referer"] = generate_convincing_referer(url)
     elif "user-agent" not in names:
-        user_agent = generated.get("User-Agent")
+        user_agent = generate_headers(browser_mode=False).get("User-Agent")
         if user_agent is not None:
             headers["User-Agent"] = str(user_agent)
     return headers
@@ -104,36 +106,37 @@ def _declared_content_length(response: httpx.Response) -> int | None:
     if "transfer-encoding" in response.headers:
         return None
     values = response.headers.get_list("content-length")
-    if len(values) != 1 or not values[0].isdigit():
+    if len(values) != 1:
         return None
-    return int(values[0])
+    token = values[0].strip()
+    if not (token.isascii() and token.isdigit()):
+        return None
+    return int(token)
 
 
-def _decode_body(body: bytes, encoding: str) -> tuple[str, str]:
-    """Decode *body* as declared, or as UTF-8 when that gives nothing parseable.
-
-    Returns the text and the encoding to parse it with.
-    """
+def _decode_body(body: bytes, encoding: str) -> str:
+    """Decode *body* as declared, or as UTF-8 when that gives nothing parseable."""
     try:
-        if codecs.lookup(encoding).name == "punycode":
+        codec = codecs.lookup(encoding)
+        if codec.name == "punycode":
             # Its decoder is pure Python and quadratic: a 1.3 MB page that
             # declared it held the event loop for 34 s. No browser reads one.
             raise LookupError(encoding)
         text = body.decode(encoding, errors="replace")
     except (LookupError, UnicodeError):
         # Not a text encoding (zlib), or one that rejects replacement (idna).
-        return body.decode("utf-8", errors="replace"), "utf-8"
+        return body.decode("utf-8", errors="replace")
     # utf-7 and the unicode_escape codecs can decode to surrogate code points,
     # which no encoder accepts, so parsing the page would fail. UTF-8, nearly
     # every page, never decodes to one and skips the scan.
-    if codecs.lookup(encoding).name != "utf-8" and _SURROGATE_RE.search(text):
-        return body.decode("utf-8", errors="replace"), "utf-8"
-    return text, encoding
+    if codec.name != "utf-8" and _SURROGATE_RE.search(text):
+        return body.decode("utf-8", errors="replace")
+    return text
 
 
 def _parsed_response(body: bytes, encoding: str, response_kwargs: dict[str, Any]) -> Response:
-    text, parse_encoding = _decode_body(body, encoding)
-    return Response(text=text, body=body, encoding=parse_encoding, **response_kwargs)
+    text = _decode_body(body, encoding)
+    return Response(text=text, body=b"", encoding="", **response_kwargs)
 
 
 def _apply_cookie_jar(
@@ -144,7 +147,7 @@ def _apply_cookie_jar(
     """Apply RFC cookie matching against the logical URL, not a pinned IP."""
 
     logical_request = httpx.Request("GET", logical_url)
-    if "cookie" not in {name.lower() for name in headers}:
+    if cookie_jar.jar and "cookie" not in {name.lower() for name in headers}:
         strict_jar = CookieJar(
             policy=DefaultCookiePolicy(
                 strict_ns_domain=DefaultCookiePolicy.DomainStrict,
@@ -231,6 +234,7 @@ async def fetch_streaming_response(
                 extensions=extensions,
                 **kwargs,
             ))
+            logical_response: httpx.Response | None = None
             if cookie_jar is not None and logical_request is not None:
                 logical_response = httpx.Response(
                     response.status_code,
@@ -267,7 +271,9 @@ async def fetch_streaming_response(
                     "url": str(response.url),
                     "status": response.status_code,
                     "reason": response.reason_phrase,
-                    "cookies": _response_cookie_metadata(response.cookies),
+                    "cookies": _response_cookie_metadata(
+                        (logical_response if logical_response is not None else response).cookies
+                    ),
                     "headers": dict(response.headers),
                     "request_headers": dict(response.request.headers),
                     "method": response.request.method,
@@ -312,13 +318,13 @@ async def fetch_streaming_response(
     except BaseException:
         if task is not None and not task.done():
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await await_cleanup(asyncio.gather(task, return_exceptions=True))
         raise
     assert task is not None
     if task in done:
         return await _parse(task.result())
     task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    await await_cleanup(asyncio.gather(task, return_exceptions=True))
     if not request_limit_first:
         assert budget is not None
         budget.exhaust_duration()

@@ -32,7 +32,8 @@ from scrapeyard.engine.scrape_models import (
     ClickSnapshot,
     ScrapeStop,
 )
-from scrapeyard.engine.url_guard import UnsafeURLError
+from scrapeyard.engine.url_guard import UnsafeURLError, URLResolutionError, assert_public_url
+from scrapeyard.engine.url_verdicts import assert_public_url_in_run
 
 logger = logging.getLogger(__name__)
 
@@ -193,8 +194,8 @@ def _declared_response_bytes(response: Any) -> int | None:
     header_bytes = 19 + sum(len(name) + len(value) + 4 for name, value in headers.items())
     if response.status in _BODYLESS_STATUSES or response.request.method == "HEAD":
         return header_bytes
-    length = headers.get("content-length", "")
-    return header_bytes + int(length) if length.isdigit() else None
+    length = headers.get("content-length", "").strip()
+    return header_bytes + int(length) if length.isascii() and length.isdigit() else None
 
 
 async def _received_bytes(request: Any) -> int:
@@ -529,7 +530,7 @@ class BrowserSession:
             "url": page.url,
             "status": final_response.status,
             "reason": final_response.status_text or StatusText.get(final_response.status),
-            "encoding": final_response.headers.get("content-type", "") or "utf-8",
+            "encoding": "",
             "cookies": {cookie["name"]: cookie["value"] for cookie in await context.cookies()},
             "headers": await first_response.all_headers(),
             "request_headers": await first_response.request.all_headers(),
@@ -651,6 +652,7 @@ class BrowserSession:
             return
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_ms / 1000
+        observer: Any = None
         try:
             observer = await page.evaluate_handle(_OBSERVE_MUTATIONS_SCRIPT)
             seen = 0
@@ -674,9 +676,12 @@ class BrowserSession:
             if remaining > 0:
                 await page.wait_for_timeout(remaining * 1000)
             return
-        with suppress(Exception):
-            await observer.evaluate("state => state.observer.disconnect()")
-            await observer.dispose()
+        finally:
+            if observer is not None:
+                with suppress(Exception):
+                    await observer.evaluate("state => state.observer.disconnect()")
+                with suppress(Exception):
+                    await observer.dispose()
 
     @staticmethod
     async def _activate_control(control: Any, timeout_ms: float) -> None:
@@ -700,6 +705,8 @@ class BrowserSession:
         final_response: Any,
         budget: RunBudget | None,
         spec: ClickPaginationSpec,
+        *,
+        allow_unresolved_dns: bool = True,
     ) -> ClickPaginationResult:
         # Page requests in flight, so the post-click wait can tell when the
         # rendered page is still loading content.
@@ -717,7 +724,15 @@ class BrowserSession:
             page.on(event, listener)
         try:
             return await self._click_pages(
-                page, context, engine, first_response, final_response, budget, spec, in_flight,
+                page,
+                context,
+                engine,
+                first_response,
+                final_response,
+                budget,
+                spec,
+                in_flight,
+                allow_unresolved_dns=allow_unresolved_dns,
             )
         finally:
             for event, listener in listeners:
@@ -733,10 +748,13 @@ class BrowserSession:
         budget: RunBudget | None,
         spec: ClickPaginationSpec,
         in_flight: set[Any],
+        *,
+        allow_unresolved_dns: bool = True,
     ) -> ClickPaginationResult:
         pages: list[ClickSnapshot] = []
         previous = await self._item_fingerprint(page, spec)
         seen = {previous}
+        validated_url: Any = page.url
         timeout_ms = float(engine.timeout)
         for _ in range(spec.max_pages - 1):
             if budget is not None:
@@ -766,8 +784,17 @@ class BrowserSession:
                             state=engine.wait_selector_state,
                         )
                 await self._settle_after_click(page, engine.wait, in_flight)
+                current_url = page.url
+                if current_url != validated_url:
+                    await assert_public_url_in_run(
+                        assert_public_url,
+                        current_url if isinstance(current_url, str) else "",
+                        run_budget=budget,
+                        allow_unresolved=allow_unresolved_dns,
+                    )
+                    validated_url = current_url
                 current = await self._item_fingerprint(page, spec)
-            except (BudgetExceeded, asyncio.CancelledError):
+            except (BudgetExceeded, asyncio.CancelledError, UnsafeURLError, URLResolutionError):
                 raise
             except Exception as exc:
                 logger.info("Click pagination stopped: %s", type(exc).__name__)
@@ -829,11 +856,13 @@ class BrowserSession:
                 # Closing a page can release a browser-native request whose
                 # frame disappeared before interception. Disable networking
                 # before aborting/closing, including unload beacons and icons.
-                await state.context.set_offline(True)
+                with suppress(Exception):
+                    await state.context.set_offline(True)
                 with suppress(Exception):
                     await route.abort()
                 if state.page is not None:
-                    await state.close_page_once(state.page)
+                    with suppress(Exception):
+                        await state.close_page_once(state.page)
 
         return guard
 
@@ -842,9 +871,13 @@ class BrowserSession:
         state: _FetchState,
         url: str,
         engine: Any,
+        *,
+        on_page: Callable[[Any], None] | None = None,
     ) -> tuple[Any, Any, Any]:
         page = await state.context.new_page()
         state.page = page
+        if on_page is not None:
+            on_page(page)
         page.set_default_navigation_timeout(engine.timeout)
         page.set_default_timeout(engine.timeout)
         final_response = None
@@ -892,6 +925,7 @@ class BrowserSession:
         final_response = final_response or first_response
         if final_response is None:
             raise ValueError("Failed to get a response from the page")
+        first_response = first_response or final_response
         return page, first_response, final_response
 
     async def _capture_fetch_output(
@@ -902,6 +936,8 @@ class BrowserSession:
         first_response: Any,
         final_response: Any,
         click_spec: ClickPaginationSpec | None,
+        *,
+        allow_unresolved_dns: bool = True,
     ) -> Any:
         response = await self._snapshot_response(
             page,
@@ -921,6 +957,7 @@ class BrowserSession:
                 final_response,
                 state.budget,
                 click_spec,
+                allow_unresolved_dns=allow_unresolved_dns,
             )
             if state.route_error is not None:
                 raise state.route_error
@@ -951,18 +988,18 @@ class BrowserSession:
             except TimeoutError as exc:
                 raise httpx.NetworkError("Browser did not release the page") from exc
             stopped = True
-        except BaseException:
+        except BaseException as cleanup_exc:
             # A crashed page/context can reject cleanup RPCs, or never
             # answer them, while its driver is still connected. Stop the
             # whole session before releasing reservations, and preserve
-            # the original fetch/budget failure.
+            # the original fetch/budget failure unless teardown was cancelled.
             try:
                 await await_cleanup(self.aclose())
             except asyncio.CancelledError:
                 stopped = True
                 raise
             stopped = True
-            if fetch_error is None:
+            if fetch_error is None or isinstance(cleanup_exc, asyncio.CancelledError):
                 raise
         finally:
             await state.finalize_reservations(stopped=stopped)
@@ -975,6 +1012,8 @@ class BrowserSession:
         *,
         budget: RunBudget | None = None,
         site: str | None = None,
+        on_page: Callable[[Any], None] | None = None,
+        allow_unresolved_dns: bool = True,
     ) -> Any:
         engine, click_spec = self._build_engine(call_kwargs)
         if self.disconnected:
@@ -998,6 +1037,7 @@ class BrowserSession:
                 state,
                 url,
                 engine,
+                on_page=on_page,
             )
             return await self._capture_fetch_output(
                 state,
@@ -1006,6 +1046,7 @@ class BrowserSession:
                 first_response,
                 final_response,
                 click_spec,
+                allow_unresolved_dns=allow_unresolved_dns,
             )
         except BaseException as exc:
             fetch_error = exc
@@ -1021,4 +1062,4 @@ class BrowserSession:
 
 
 def _html_response(html: str, response_kwargs: dict[str, Any]) -> Response:
-    return Response(text=html, body=html.encode("utf-8"), **response_kwargs)
+    return Response(text=html, body=b"", **response_kwargs)

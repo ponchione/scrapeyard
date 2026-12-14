@@ -846,9 +846,15 @@ def test_redact_sensitive_config_text_masks_secret_keys_when_yaml_is_invalid() -
 webhook:
   headers:
     Authorization: Bearer webhook-secret
+    X-Custom: header-secret
+  options:
+    Authorization: Bearer option-secret
     X-Test: visible
 target:
   url: https://example.com?api_key=target-secret&page=2
+  browser:
+    extra_headers:
+      X-Vendor: browser-secret
 copy: &copy [1]
 ref: *copy
 """
@@ -856,7 +862,12 @@ ref: *copy
     redacted = redact_sensitive_config_text(config_yaml)
 
     assert "webhook-secret" not in redacted
+    assert "header-secret" not in redacted
+    assert "option-secret" not in redacted
+    assert "browser-secret" not in redacted
     assert "target-secret" not in redacted
+    assert "headers: <redacted>" in redacted
+    assert "extra_headers: <redacted>" in redacted
     assert "Authorization: <redacted>" in redacted
     assert "X-Test: visible" in redacted
     assert "*copy" in redacted
@@ -864,7 +875,7 @@ ref: *copy
 
 def test_redact_sensitive_config_text_masks_invalid_yaml_secret_block_values() -> None:
     config_yaml = """
-headers:
+options:
   Authorization: |
     Bearer line one
     Bearer line two
@@ -880,7 +891,7 @@ ref: *copy
 
 def test_redact_sensitive_config_text_masks_invalid_yaml_list_item_secret_keys() -> None:
     config_yaml = """
-headers:
+options:
   - Authorization: Bearer webhook-secret
   - X-Test: visible
 copy: &copy [1]
@@ -896,7 +907,7 @@ ref: *copy
 
 def test_redact_sensitive_config_text_masks_invalid_yaml_explicit_secret_keys() -> None:
     config_yaml = """
-headers:
+options:
   ? Authorization
   : Bearer webhook-secret
 copy: &copy [1]
@@ -911,7 +922,7 @@ ref: *copy
 
 def test_redact_sensitive_config_text_masks_invalid_yaml_list_explicit_secret_keys() -> None:
     config_yaml = """
-headers:
+options:
   - ? Authorization
     : Bearer webhook-secret
 copy: &copy [1]

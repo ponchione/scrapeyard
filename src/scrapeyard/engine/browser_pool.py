@@ -66,11 +66,9 @@ class BrowserPool:
             del self._idle[session]
             if not session.disconnected:
                 return session
-            try:
-                # The next fetch relaunches instead of failing its first attempt.
-                await await_cleanup(session.aclose())
-            finally:
-                self._groups.pop(session, None)
+            self._groups.pop(session, None)
+            # The next fetch relaunches instead of failing its first attempt.
+            await await_cleanup(session.aclose())
         evicted = None
         if len(self._groups) >= self._capacity and self._idle:
             evicted = next(iter(self._idle))
@@ -82,8 +80,8 @@ class BrowserPool:
             try:
                 await await_cleanup(evicted.aclose())
             except BaseException:
-                # Never opened; keep it for the group instead of leaking a slot.
-                self._idle[session] = None
+                # Never opened; drop the unhanded slot so the pool does not leak capacity.
+                self._groups.pop(session, None)
                 raise
         return session
 
