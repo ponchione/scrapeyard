@@ -27,6 +27,15 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
   the host.
 
 ### Dependencies
+- December 2026 security refresh: advanced `Dockerfile` `DEBIAN_SNAPSHOT` to
+  `20261214T204653Z` (closing 28 Debian 12 HIGH CVEs in `util-linux`, `dbus`,
+  `glibc`, `libcups2`, `libpam`, `libtiff6`, `libzstd1`, and `zlib1g`), moved
+  `egress-probe` to `python:3.12.16-alpine3.25` (0 Trivy HIGH/CRITICAL
+  findings), bumped `filelock` from `4.2.6` to `4.6.0` (closing 30 CVEs), and
+  added 30-day time-bounded exceptions (expiring `2027-01-14`) for the five
+  unrebuilt Debian 12 OS CVEs in `redis:7.4.12-bookworm` and the three unfixed
+  transitive `orjson` advisories (`PYSEC-2026-4403`, `PYSEC-2026-4405`,
+  `PYSEC-2026-4406`).
 - Brotli CVE-2026-111497 in every decoder that reads target responses:
   playwright 1.62.0 (Chromium 151, revision 1234), rebrowser-playwright
   1.64.101 (Chromium 156, revision 1248) and Camoufox 0.5.8 with browser

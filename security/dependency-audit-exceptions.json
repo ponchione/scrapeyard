@@ -1,3 +1,31 @@
 {
-  "exceptions": []
+  "exceptions": [
+    {
+      "id": "PYSEC-2026-4403",
+      "package": "orjson",
+      "scopes": ["development", "production"],
+      "owner": "ponchione",
+      "rationale": "No upstream fix exists through latest orjson 3.13.0. Scrapeyard never imports orjson directly (only stdlib json); it is pulled transitively by scrapling/camoufox/browserforge for static local assets rather than attacker-controlled JSON.",
+      "expires": "2027-01-14",
+      "upstream": "https://osv.dev/vulnerability/PYSEC-2026-4403"
+    },
+    {
+      "id": "PYSEC-2026-4405",
+      "package": "orjson",
+      "scopes": ["development", "production"],
+      "owner": "ponchione",
+      "rationale": "No upstream fix exists through latest orjson 3.13.0. Scrapeyard never imports orjson directly or passes released memoryviews into orjson.loads().",
+      "expires": "2027-01-14",
+      "upstream": "https://osv.dev/vulnerability/PYSEC-2026-4405"
+    },
+    {
+      "id": "PYSEC-2026-4406",
+      "package": "orjson",
+      "scopes": ["development", "production"],
+      "owner": "ponchione",
+      "rationale": "No upstream fix exists through latest orjson 3.13.0. Scrapeyard never imports orjson directly or serializes deeply nested untrusted arrays with orjson.dumps().",
+      "expires": "2027-01-14",
+      "upstream": "https://osv.dev/vulnerability/PYSEC-2026-4406"
+    }
+  ]
 }

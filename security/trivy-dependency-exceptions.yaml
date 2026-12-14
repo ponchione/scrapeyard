@@ -4,7 +4,41 @@
 # images only. Each entry says why it does not apply and expires; after that
 # date the gate fails again until the image digest is refreshed.
 #
-# Empty since 2026-11-25: CVE-2026-84782 and CVE-2026-109518 were closed by
-# moving Redis to redis:7.4.12-bookworm and the egress probe to
-# python:3.12.16-slim-bookworm.
-vulnerabilities: []
+# The application image takes all five Debian 12 fixes from snapshot
+# 20261214T204653Z, and egress-probe runs on python:3.12.16-alpine3.25 (0
+# findings). On 2026-12-14, redis:7.4.12-bookworm (sha256:6b645a37...) has not
+# yet been rebuilt upstream since 2026-11-25. Replace the Redis digest when the
+# tag is rebuilt and remove these entries.
+vulnerabilities:
+  - id: CVE-2026-53613
+    statement: >-
+      TOCTOU in util-linux mount (2.38.1-5+deb12u3) in redis:7.4.12-bookworm.
+      The Redis container runs unprivileged as user redis with all Linux
+      capabilities dropped and no-new-privileges enabled, and never executes
+      mount.
+    expired_at: 2027-01-14
+  - id: CVE-2025-6020
+    statement: >-
+      PAM pam_namespace directory traversal (1.5.2-6+deb12u2) in
+      redis:7.4.12-bookworm. The Redis container runs redis-server directly as
+      unprivileged user redis with no PAM, login, su, or sudo session.
+    expired_at: 2027-01-14
+  - id: CVE-2026-136270
+    statement: >-
+      glibc privilege escalation in AT_SECURE (setuid) programs
+      (2.36-9+deb12u14) in redis:7.4.12-bookworm. The Redis container runs with
+      no-new-privileges: true and cap_drop: ALL, so setuid privilege elevation
+      is disabled by the kernel.
+    expired_at: 2027-01-14
+  - id: CVE-2026-124851
+    statement: >-
+      zstd information disclosure (libzstd1 1.5.4+dfsg2-5) in
+      redis:7.4.12-bookworm. redis-server does not link against or invoke
+      libzstd1.
+    expired_at: 2027-01-14
+  - id: CVE-2026-85091
+    statement: >-
+      zlib gz_vacate() heap buffer overflow (zlib1g 1:1.2.13.dfsg-1) in
+      redis:7.4.12-bookworm. redis-server does not use zlib's gz* file stream
+      API.
+    expired_at: 2027-01-14
