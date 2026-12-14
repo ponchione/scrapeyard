@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from scrapeyard.common.async_tools import consume_result_when_done, shield
@@ -37,8 +37,6 @@ class OwnedThreadPool:
         if max_workers < 1:
             raise ValueError(capacity_error)
         self.max_workers = max_workers
-        self._label = label
-        self._lingering_label = f"lingering_{label}"
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix=thread_name_prefix,
@@ -48,8 +46,10 @@ class OwnedThreadPool:
         self._active = 0
         self._lingering = 0
         WORK_CAPACITY.labels(label).set(max_workers)
-        ACTIVE_WORK.labels(label).set(0)
-        ACTIVE_WORK.labels(self._lingering_label).set(0)
+        self._active_gauge = ACTIVE_WORK.labels(label)
+        self._lingering_gauge = ACTIVE_WORK.labels(f"lingering_{label}")
+        self._active_gauge.set(0)
+        self._lingering_gauge.set(0)
 
     @property
     def active(self) -> int:
@@ -80,16 +80,16 @@ class OwnedThreadPool:
 
         with self._state_lock:
             self._active += 1
-            ACTIVE_WORK.labels(self._label).set(self._active)
+            self._active_gauge.set(self._active)
 
         def release_slot(completed: Future[T]) -> None:
             del completed
             with self._state_lock:
                 self._active -= 1
+                self._active_gauge.set(self._active)
                 if lingering:
                     self._lingering -= 1
-                ACTIVE_WORK.labels(self._label).set(self._active)
-                ACTIVE_WORK.labels(self._lingering_label).set(self._lingering)
+                    self._lingering_gauge.set(self._lingering)
             try:
                 loop.call_soon_threadsafe(self._slots.release)
             except RuntimeError:
@@ -110,7 +110,7 @@ class OwnedThreadPool:
                 if not future.done():
                     lingering = True
                     self._lingering += 1
-                    ACTIVE_WORK.labels(self._lingering_label).set(self._lingering)
+                    self._lingering_gauge.set(self._lingering)
             raise
 
     def shutdown(self) -> None:
@@ -138,9 +138,21 @@ class RunThreadPool(OwnedThreadPool):
     ) -> T:
         """Run blocking work without releasing its slot on coroutine cancellation."""
 
+        payload: list[Any] = [copy_context(), function, args, kwargs]
         return await self._run_owned(
-            lambda executor: executor.submit(copy_context().run, function, *args, **kwargs)
+            lambda executor: executor.submit(_run_in_context, payload)
         )
+
+
+def _run_in_context(payload: list[Any]) -> Any:
+    """Invoke queued work in its captured context and drop refs before returning."""
+    context: Context
+    function: Callable[..., Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    context, function, args, kwargs = payload
+    payload.clear()
+    return context.run(function, *args, **kwargs)
 
 
 async def run_thread_work(
