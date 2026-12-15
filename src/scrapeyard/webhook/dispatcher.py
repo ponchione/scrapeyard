@@ -5,25 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import datetime, timedelta
-from typing import Any, cast
+from datetime import timedelta
+from typing import Any
 
 import httpx
 
 from scrapeyard.common.async_tools import MonotonicDeadline
+from scrapeyard.common.dt import as_utc
 from scrapeyard.common.time import utc_now
 from scrapeyard.config.schema import WebhookConfig
 from scrapeyard.engine.url_guard import resolve_public_url
 from scrapeyard.storage.protocols import WebhookOutboxStore
-from scrapeyard.webhook.client_pool import WebhookClientPool, _ClientCacheEntry
-from scrapeyard.webhook.http_delivery import (
-    is_retryable_status,
-    parse_retry_after,
-    send_webhook_request,
-)
+from scrapeyard.webhook.client_pool import WebhookClientPool
+from scrapeyard.webhook.http_delivery import send_webhook_request
 from scrapeyard.webhook.outcome import (
     RetryPolicy,
-    as_utc,
     fail_if_exhausted,
     log_delivery_event,
     log_startup_backlog,
@@ -49,14 +45,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_BACKOFF_BASE = 1.0
-_DEFAULT_BACKOFF_MAX = 30.0
-_DEFAULT_MAX_DELIVERY_ATTEMPTS = 5
-_DEFAULT_MAX_DELIVERY_AGE_SECONDS = 86400
-_DEFAULT_DISPATCH_CONCURRENCY = 4
-_DEFAULT_DISPATCH_BATCH_SIZE = 100
-_DEFAULT_CLIENT_CACHE_MAX_SIZE = 64
-_DEFAULT_CLIENT_CACHE_IDLE_TTL_SECONDS = 300.0
 _COORDINATOR_ERROR_RETRY_SECONDS = 1.0
 _COORDINATOR_MIN_IDLE_DELAY_SECONDS = 0.05
 
@@ -72,15 +60,15 @@ class HttpWebhookDispatcher:
         self,
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
         *,
-        backoff_base: float = _DEFAULT_BACKOFF_BASE,
-        backoff_max: float = _DEFAULT_BACKOFF_MAX,
+        backoff_base: float = 1.0,
+        backoff_max: float = 30.0,
         outbox_store: WebhookOutboxStore | None = None,
-        max_delivery_attempts: int = _DEFAULT_MAX_DELIVERY_ATTEMPTS,
-        max_delivery_age_seconds: int = _DEFAULT_MAX_DELIVERY_AGE_SECONDS,
-        dispatch_concurrency: int = _DEFAULT_DISPATCH_CONCURRENCY,
-        dispatch_batch_size: int = _DEFAULT_DISPATCH_BATCH_SIZE,
-        client_cache_max_size: int = _DEFAULT_CLIENT_CACHE_MAX_SIZE,
-        client_cache_idle_ttl_seconds: float = _DEFAULT_CLIENT_CACHE_IDLE_TTL_SECONDS,
+        max_delivery_attempts: int = 5,
+        max_delivery_age_seconds: int = 86400,
+        dispatch_concurrency: int = 4,
+        dispatch_batch_size: int = 100,
+        client_cache_max_size: int = 64,
+        client_cache_idle_ttl_seconds: float = 300.0,
     ) -> None:
         if max_delivery_attempts < 1:
             raise ValueError("max_delivery_attempts must be positive")
@@ -100,11 +88,13 @@ class HttpWebhookDispatcher:
         self._accepting_tasks = True
         self._started = False
         self._stopping = False
-        self._backoff_base = backoff_base
-        self._backoff_max = backoff_max
         self._outbox_store = outbox_store
-        self._max_delivery_attempts = max_delivery_attempts
-        self._max_delivery_age_seconds = max_delivery_age_seconds
+        self._retry_policy = RetryPolicy(
+            backoff_base=backoff_base,
+            backoff_max=backoff_max,
+            max_attempts=max_delivery_attempts,
+            max_age_seconds=max_delivery_age_seconds,
+        )
         self._dispatch_concurrency = dispatch_concurrency
         self._dispatch_batch_size = dispatch_batch_size
         self._queue: asyncio.Queue[QueuedWebhookDelivery] | None = None
@@ -114,40 +104,6 @@ class HttpWebhookDispatcher:
         self._tasks: set[asyncio.Task[None]] = set()
         self._scheduled_ids: set[str] = set()
         self._active_ids: set[str] = set()
-
-    @property
-    def _retry_policy(self) -> RetryPolicy:
-        return RetryPolicy(
-            backoff_base=self._backoff_base,
-            backoff_max=self._backoff_max,
-            max_attempts=self._max_delivery_attempts,
-            max_age_seconds=self._max_delivery_age_seconds,
-        )
-
-    @property
-    def _clients(self) -> dict[str, _ClientCacheEntry]:
-        return self._client_pool.entries
-
-    @property
-    def _client_close_task(self) -> asyncio.Task[None] | None:
-        return self._client_pool.close_task
-
-    @property
-    def pending_tasks(self) -> int:
-        """Return queued plus actively processed delivery count."""
-
-        queue = self._queue
-        return (0 if queue is None else queue.qsize()) + len(self._active_ids)
-
-    @property
-    def background_task_count(self) -> int:
-        """Return live coordinator/worker task count for boundedness checks."""
-
-        return sum(1 for task in self._tasks if not task.done())
-
-    @property
-    def client_cache_size(self) -> int:
-        return self._client_pool.size
 
     @property
     def shutdown_pending(self) -> bool:
@@ -160,27 +116,25 @@ class HttpWebhookDispatcher:
             or self._client_pool.close_pending
         )
 
+    def _background_tasks(self) -> list[asyncio.Task[None]]:
+        tasks = list(self._worker_tasks)
+        if self._coordinator_task is not None:
+            tasks.append(self._coordinator_task)
+        return tasks
+
     @property
     def background_ok(self) -> bool:
         """Whether the coordinator and fixed worker set are all running."""
 
-        if self._outbox_store is None:
-            return True
-        expected = self._dispatch_concurrency + 1
-        tasks = [*self._worker_tasks]
-        if self._coordinator_task is not None:
-            tasks.append(self._coordinator_task)
-        return self._started and len(tasks) == expected and all(not task.done() for task in tasks)
+        return self.background_detail is None
 
     @property
     def background_detail(self) -> str | None:
-        if self.background_ok:
+        if self._outbox_store is None:
             return None
         if not self._started:
             return "webhook dispatcher not started"
-        tasks = [*self._worker_tasks]
-        if self._coordinator_task is not None:
-            tasks.append(self._coordinator_task)
+        tasks = self._background_tasks()
         for task in tasks:
             if task.cancelled():
                 return "webhook background task stopped"
@@ -191,7 +145,9 @@ class HttpWebhookDispatcher:
                     if exception is None
                     else f"webhook background task failed: {type(exception).__name__}"
                 )
-        return "webhook background task set incomplete"
+        if len(tasks) != self._dispatch_concurrency + 1:
+            return "webhook background task set incomplete"
+        return None
 
     async def startup(self) -> None:
         """Start one coordinator and a fixed number of durable workers."""
@@ -244,25 +200,6 @@ class HttpWebhookDispatcher:
             )
             self._track_task(self._coordinator_task)
 
-    def _backoff_delay(self, attempt_index: int) -> float:
-        return self._retry_policy.backoff_delay(attempt_index)
-
-    @staticmethod
-    def _is_retryable_status(status_code: int) -> bool:
-        return is_retryable_status(status_code)
-
-    @staticmethod
-    def _parse_retry_after(
-        response: httpx.Response,
-        *,
-        now: datetime,
-    ) -> tuple[float | None, str]:
-        return parse_retry_after(response, now=now)
-
-    @staticmethod
-    def _as_utc(value: datetime) -> datetime:
-        return as_utc(value)
-
     async def send_once(
         self,
         config: WebhookConfig | WebhookRequestConfig,
@@ -273,8 +210,8 @@ class HttpWebhookDispatcher:
         return await send_webhook_request(
             config,
             payload,
-            acquire_client=self._acquire_client,
-            release_client=self._release_client,
+            acquire_client=self._client_pool.acquire,
+            release_client=self._client_pool.release,
             resolve_url=resolve_public_url,
             now_fn=utc_now,
         )
@@ -295,7 +232,7 @@ class HttpWebhookDispatcher:
         self._stopping = True
         self._wake_event.set()
         deadline = MonotonicDeadline(timeout)
-        unresolved_phases = await self._stop_background_tasks(deadline, timeout=timeout)
+        unresolved_phases = await self._stop_background_tasks(deadline)
         if not await self._client_pool.close(deadline):
             unresolved_phases.append("http_client")
         if unresolved_phases:
@@ -306,8 +243,6 @@ class HttpWebhookDispatcher:
     async def _stop_background_tasks(
         self,
         deadline: MonotonicDeadline,
-        *,
-        timeout: float | None,
     ) -> list[str]:
         unresolved_phases: list[str] = []
         coordinator = self._coordinator_task
@@ -324,10 +259,7 @@ class HttpWebhookDispatcher:
         timed_out = False
         if queue is not None and (queued_at_start or active_at_start):
             try:
-                if timeout is None:
-                    await queue.join()
-                else:
-                    await deadline.run(queue.join())
+                await deadline.run(queue.join())
             except TimeoutError:
                 timed_out = True
 
@@ -392,79 +324,23 @@ class HttpWebhookDispatcher:
         self._queue = None
         return unresolved_phases
 
-    async def _acquire_client(self, logical_hostname: str) -> httpx.AsyncClient:
-        return await self._client_pool.acquire(logical_hostname)
-
-    async def _release_client(
-        self,
-        logical_hostname: str,
-        client: httpx.AsyncClient,
-    ) -> None:
-        await self._client_pool.release(logical_hostname, client)
-
     def _track_task(self, task: asyncio.Task[None]) -> None:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _fetch_exhausted_candidates(
-        self,
-        *,
-        now: datetime,
-    ) -> list[QueuedWebhookDelivery]:
-        assert self._outbox_store is not None
-        created_at_lte = now - timedelta(seconds=self._max_delivery_age_seconds)
-        header_fetcher = getattr(self._outbox_store, "list_exhausted_pending_headers", None)
-        if header_fetcher is not None:
-            return cast(
-                list[QueuedWebhookDelivery],
-                await header_fetcher(
-                    attempts_gte=self._max_delivery_attempts,
-                    created_at_lte=created_at_lte,
-                    limit=self._dispatch_batch_size,
-                    exclude_ids=self._scheduled_ids,
-                ),
-            )
-        return cast(
-            list[QueuedWebhookDelivery],
-            await self._outbox_store.list_exhausted_pending(
-                attempts_gte=self._max_delivery_attempts,
-                created_at_lte=created_at_lte,
-                limit=self._dispatch_batch_size,
-            ),
-        )
-
-    async def _fetch_due_candidates(
-        self,
-        *,
-        now: datetime,
-    ) -> list[QueuedWebhookDelivery]:
-        assert self._outbox_store is not None
-        header_fetcher = getattr(self._outbox_store, "list_due_pending_headers", None)
-        if header_fetcher is not None:
-            return cast(
-                list[QueuedWebhookDelivery],
-                await header_fetcher(
-                    now=now,
-                    limit=self._dispatch_batch_size,
-                    exclude_ids=self._scheduled_ids,
-                ),
-            )
-        return cast(
-            list[QueuedWebhookDelivery],
-            await self._outbox_store.list_due_pending(
-                now=now,
-                limit=self._dispatch_batch_size,
-            ),
-        )
-
     async def _coordinator_loop(self) -> None:
         assert self._outbox_store is not None
+        policy = self._retry_policy
         while not self._stopping:
             self._wake_event.clear()
             try:
                 now = utc_now()
-                policy = self._retry_policy
-                exhausted = await self._fetch_exhausted_candidates(now=now)
+                exhausted = await self._outbox_store.list_exhausted_pending_headers(
+                    attempts_gte=policy.max_attempts,
+                    created_at_lte=now - timedelta(seconds=policy.max_age_seconds),
+                    limit=self._dispatch_batch_size,
+                    exclude_ids=self._scheduled_ids,
+                )
                 exhausted_count = 0
                 for delivery in exhausted:
                     if delivery.delivery_id in self._scheduled_ids:
@@ -475,7 +351,11 @@ class HttpWebhookDispatcher:
                         )
                     )
 
-                due = await self._fetch_due_candidates(now=now)
+                due = await self._outbox_store.list_due_pending_headers(
+                    now=now,
+                    limit=self._dispatch_batch_size,
+                    exclude_ids=self._scheduled_ids,
+                )
                 queued_count = 0
                 queue = self._queue
                 if queue is None:
@@ -505,7 +385,15 @@ class HttpWebhookDispatcher:
 
                 if self._stopping:
                     return
-                if queue.full() or (due and queued_count == 0):
+                if (
+                    queue.full()
+                    or (due and queued_count == 0)
+                    or (
+                        not exhausted_count
+                        and self._scheduled_ids
+                        and queue.qsize() > self._dispatch_concurrency
+                    )
+                ):
                     await self._wait_for_wake(_COORDINATOR_ERROR_RETRY_SECONDS)
                     continue
                 if (
@@ -514,9 +402,6 @@ class HttpWebhookDispatcher:
                     and queue.qsize() <= self._dispatch_concurrency
                 ) or exhausted_count:
                     await asyncio.sleep(0)
-                    continue
-                if self._scheduled_ids and queue.qsize() > self._dispatch_concurrency:
-                    await self._wait_for_wake(_COORDINATOR_ERROR_RETRY_SECONDS)
                     continue
 
                 await self._wait_until_next_outbox_event()
@@ -532,18 +417,13 @@ class HttpWebhookDispatcher:
 
     async def _wait_until_next_outbox_event(self) -> None:
         assert self._outbox_store is not None
-        wakeup_fetcher = getattr(self._outbox_store, "next_pending_wakeup", None)
-        if wakeup_fetcher is not None:
-            next_due, oldest_pending = await wakeup_fetcher(
-                exclude_ids=self._scheduled_ids
-            )
-        else:
-            next_due = await self._outbox_store.next_pending_due_at()
-            oldest_pending = await self._outbox_store.oldest_pending_created_at()
+        next_due, oldest_pending = await self._outbox_store.next_pending_wakeup(
+            exclude_ids=self._scheduled_ids
+        )
         age_deadline = (
             None
             if oldest_pending is None
-            else as_utc(oldest_pending) + timedelta(seconds=self._max_delivery_age_seconds)
+            else as_utc(oldest_pending) + timedelta(seconds=self._retry_policy.max_age_seconds)
         )
         wake_at = min(
             (value for value in (next_due, age_deadline) if value is not None),
@@ -552,10 +432,11 @@ class HttpWebhookDispatcher:
         timeout = (
             None
             if wake_at is None
-            else max(0.0, (as_utc(wake_at) - utc_now()).total_seconds())
+            else max(
+                (as_utc(wake_at) - utc_now()).total_seconds(),
+                _COORDINATOR_MIN_IDLE_DELAY_SECONDS,
+            )
         )
-        if timeout is not None:
-            timeout = max(timeout, _COORDINATOR_MIN_IDLE_DELAY_SECONDS)
         await self._wait_for_wake(timeout)
 
     async def _worker_loop(self, worker_index: int) -> None:
@@ -648,7 +529,6 @@ class HttpWebhookDispatcher:
         except Exception as exc:
             result = WebhookDispatchResult(
                 WebhookDispatchStatus.permanent_failed,
-                1,
                 f"Non-retryable dispatcher failure: {type(exc).__name__}",
                 WebhookDispatchReason.non_retryable_failure,
             )

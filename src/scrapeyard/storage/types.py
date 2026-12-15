@@ -10,6 +10,31 @@ from typing import Any
 from scrapeyard.models.job import Job, JobMetadata, JobStatus
 
 
+class DuplicateJobError(Exception):
+    """Raised when a job name already exists within a project namespace."""
+
+    def __init__(self, project: str, name: str) -> None:
+        self.project = project
+        self.name = name
+        super().__init__(f"Job {name!r} already exists in project {project!r}")
+
+
+class AdmissionCapacityError(RuntimeError):
+    """A new run cannot be accepted; retry the same logical submission later."""
+
+    def __init__(self, reason: str) -> None:
+        from scrapeyard.runtime.metrics import ADMISSION_REJECTIONS
+
+        self.reason = reason
+        ADMISSION_REJECTIONS.labels(reason).inc()
+        super().__init__(f"Scrape admission at capacity ({reason})")
+
+
+def is_duplicate_job_integrity_error(error: str | Exception) -> bool:
+    message = error if isinstance(error, str) else str(error)
+    return "jobs.project, jobs.name" in message
+
+
 class ResultArtifactReadError(RuntimeError):
     """A metadata-backed result artifact is corrupt or exceeds read policy."""
 
@@ -181,8 +206,6 @@ class TerminalWebhookCandidate:
     job_id: str
     run_id: str
     status: JobStatus
-    project: str
-    name: str
     config_yaml: str
     has_config_snapshot: bool
     config_hash: str
@@ -191,11 +214,9 @@ class TerminalWebhookCandidate:
     completed_at: datetime | None
     record_count: int | None
     error_count: int
-    parent_status: JobStatus
-    current_run_id: str | None
     existing_delivery_id: str | None
-    existing_delivery_status: str | None
     existing_delivery_scrubbed_at: datetime | None
+    config_ciphertext: str = ""
 
 
 class TerminalIntentAction(str, Enum):
@@ -331,7 +352,7 @@ class ResultReconciliationReport:
             raise ValueError("Cannot merge reconciliation reports with different modes")
         updates = {
             field_name: getattr(self, field_name) + getattr(page, field_name)
-            for field_name in _RECONCILIATION_COUNT_FIELDS
+            for field_name in RECONCILIATION_COUNT_FIELDS
         }
         updates.update(
             artifact_failures=self.artifact_failures + page.artifact_failures,
@@ -351,6 +372,6 @@ class ResultReconciliationReport:
 
 
 # Every integer counter of the report; merged pages add them.
-_RECONCILIATION_COUNT_FIELDS = tuple(
+RECONCILIATION_COUNT_FIELDS = tuple(
     item.name for item in fields(ResultReconciliationReport) if item.type == "int"
 )

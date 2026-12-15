@@ -8,13 +8,14 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 
 from scrapeyard.common.async_tools import await_cleanup
+from scrapeyard.common.dt import as_utc
 from scrapeyard.config.schema import WebhookConfig
 from scrapeyard.engine.url_guard import (
     ResolvedPublicURL,
@@ -39,15 +40,6 @@ def is_retryable_status(status_code: int) -> bool:
     """5xx and 429 are retryable; other 4xx responses are permanent."""
 
     return status_code >= 500 or status_code == 429
-
-
-def safe_payload_context(payload: dict[str, Any]) -> tuple[object, ...]:
-    return (
-        payload.get("delivery_id"),
-        payload.get("job_id"),
-        payload.get("run_id"),
-        payload.get("event"),
-    )
 
 
 def parse_retry_after(
@@ -75,7 +67,7 @@ def parse_retry_after(
         return None, "malformed"
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None, "timezone_missing"
-    delay = (parsed.astimezone(timezone.utc) - now.astimezone(timezone.utc)).total_seconds()
+    delay = (as_utc(parsed) - as_utc(now)).total_seconds()
     if delay <= 0:
         return None, "past_http_date"
     return delay, "accepted_http_date"
@@ -155,7 +147,6 @@ async def send_webhook_request(
         )
         return WebhookDispatchResult(
             WebhookDispatchStatus.permanent_failed,
-            1,
             "Webhook URL is unsafe or non-public",
             WebhookDispatchReason.unsafe_url,
         )
@@ -163,8 +154,6 @@ async def send_webhook_request(
         URLResolutionError,
         # The total deadline.
         TimeoutError,
-        httpx.TimeoutException,
-        httpx.ConnectError,
         httpx.HTTPError,
     ) as exc:
         elapsed_ms = (time.monotonic() - start) * 1000
@@ -178,7 +167,6 @@ async def send_webhook_request(
         )
         return WebhookDispatchResult(
             WebhookDispatchStatus.retryable_failed,
-            1,
             f"Transport failure: {error_type}",
             WebhookDispatchReason.transport_failure,
         )
@@ -201,7 +189,7 @@ def _classify_response(
             response.status_code,
             elapsed_ms,
         )
-        return WebhookDispatchResult(WebhookDispatchStatus.delivered, 1)
+        return WebhookDispatchResult(WebhookDispatchStatus.delivered)
 
     last_error = f"HTTP {response.status_code}"
     if not is_retryable_status(response.status_code):
@@ -214,22 +202,20 @@ def _classify_response(
         )
         return WebhookDispatchResult(
             WebhookDispatchStatus.permanent_failed,
-            1,
             last_error,
             WebhookDispatchReason.permanent_http_response,
         )
 
     retry_after, retry_after_action = parse_retry_after(response, now=now)
     if retry_after_action != "absent":
-        delivery_id, job_id, run_id, event = safe_payload_context(payload)
         logger.info(
             "Webhook Retry-After evaluated delivery_id=%s job_id=%s "
             "run_id=%s event=%s status_code=%s accepted=%s "
             "reason_code=%s recovery_action=%s",
-            delivery_id,
-            job_id,
-            run_id,
-            event,
+            payload.get("delivery_id"),
+            payload.get("job_id"),
+            payload.get("run_id"),
+            payload.get("event"),
             response.status_code,
             retry_after is not None,
             WebhookDispatchReason.retryable_http_response.value,
@@ -244,7 +230,6 @@ def _classify_response(
     )
     return WebhookDispatchResult(
         WebhookDispatchStatus.retryable_failed,
-        1,
         last_error,
         WebhookDispatchReason.retryable_http_response,
         retry_after,

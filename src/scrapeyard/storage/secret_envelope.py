@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -111,15 +112,15 @@ class EncryptionKeyring:
         return f"{_PREFIX}{self.active_key_id}:{token}"
 
     def reveal(self, value: str, *, purpose: str) -> str:
-        key_id = envelope_key_id(value)
-        if key_id is None:
+        parsed = _parse_envelope(value)
+        if parsed is None:
             return value
+        key_id, token = parsed
         cipher = self._ciphers.get(key_id)
         if cipher is None:
             raise SecretDecryptionError(
                 f"Persisted secret requires unavailable encryption key {key_id!r}"
             )
-        token = value.split(":", 3)[3]
         try:
             combined = base64.b64decode(
                 token.encode("ascii"),
@@ -139,13 +140,18 @@ class EncryptionKeyring:
             ) from exc
 
 
-def envelope_key_id(value: str) -> str | None:
+def _parse_envelope(value: str) -> tuple[str, str] | None:
     if not value.startswith(_PREFIX):
         return None
     parts = value.split(":", 3)
     if len(parts) != 4 or not parts[2] or not parts[3]:
         raise SecretDecryptionError("Persisted secret envelope is malformed")
-    return parts[2]
+    return parts[2], parts[3]
+
+
+def envelope_key_id(value: str) -> str | None:
+    parsed = _parse_envelope(value)
+    return None if parsed is None else parsed[0]
 
 
 def protect_text(plaintext: str, *, purpose: str) -> str:
@@ -231,43 +237,44 @@ async def migrate_persisted_secrets() -> None:
                 prefix_len = len(active_prefix)
                 prefix_params = (prefix_len, active_prefix, prefix_len + 1)
 
-                async for row in _paged_rows(
-                    db,
-                    """SELECT job_id, config_yaml, config_hash FROM jobs
-                       WHERE job_id > ?
-                         AND (
-                             SUBSTR(config_yaml, 1, ?) != ?
-                             OR SUBSTR(config_yaml, ?, 1) = ''
-                             OR config_hash IS NULL
-                             OR LENGTH(config_hash) != 64
-                             OR config_hash GLOB '*[^0-9a-f]*'
-                         )
-                       ORDER BY job_id LIMIT ?""",
-                    filter_params=prefix_params,
-                ):
-                    job_id = str(row[0])
-                    stored = str(row[1])
-                    stored_hash = "" if row[2] is None else str(row[2])
-                    key_id = envelope_key_id(stored)
-                    if (
-                        key_id == keyring.active_key_id
-                        and _SHA256_HEX_RE.fullmatch(stored_hash) is not None
+                for table, id_col in (("jobs", "job_id"), ("queued_run_snapshots", "run_id")):
+                    async for row in _paged_rows(
+                        db,
+                        f"SELECT {id_col}, config_yaml, config_hash FROM {table} "
+                        f"WHERE {id_col} > ? "
+                        "AND ("
+                        "    SUBSTR(config_yaml, 1, ?) != ? "
+                        "    OR SUBSTR(config_yaml, ?, 1) = '' "
+                        "    OR config_hash IS NULL "
+                        "    OR LENGTH(config_hash) != 64 "
+                        "    OR config_hash GLOB '*[^0-9a-f]*'"
+                        ") "
+                        f"ORDER BY {id_col} LIMIT ?",
+                        filter_params=prefix_params,
                     ):
-                        continue
-                    purpose = f"jobs.config_yaml:{job_id}"
-                    plaintext = keyring.reveal(stored, purpose=purpose)
-                    expected_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
-                    protected = (
-                        stored
-                        if key_id == keyring.active_key_id
-                        else keyring.protect(plaintext, purpose=purpose)
-                    )
-                    if protected != stored or stored_hash != expected_hash:
-                        await rewrite(
-                            "UPDATE jobs SET config_yaml = ?, config_hash = ? "
-                            "WHERE job_id = ?",
-                            (protected, expected_hash, job_id),
+                        row_id = str(row[0])
+                        stored = str(row[1])
+                        stored_hash = "" if row[2] is None else str(row[2])
+                        key_id = envelope_key_id(stored)
+                        if (
+                            key_id == keyring.active_key_id
+                            and _SHA256_HEX_RE.fullmatch(stored_hash) is not None
+                        ):
+                            continue
+                        purpose = f"{table}.config_yaml:{row_id}"
+                        plaintext = keyring.reveal(stored, purpose=purpose)
+                        expected_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
+                        protected = (
+                            stored
+                            if key_id == keyring.active_key_id
+                            else keyring.protect(plaintext, purpose=purpose)
                         )
+                        if protected != stored or stored_hash != expected_hash:
+                            await rewrite(
+                                f"UPDATE {table} SET config_yaml = ?, config_hash = ? "
+                                f"WHERE {id_col} = ?",
+                                (protected, expected_hash, row_id),
+                            )
 
                 async for row in _paged_rows(
                     db,
@@ -298,6 +305,7 @@ async def migrate_persisted_secrets() -> None:
                 # with a failure code was written after 018 added both
                 # columns, by a path that stores the snapshot it has; a
                 # missed scheduled fire has none on purpose and stays so.
+                parent_cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
                 async for row in _paged_rows(
                     db,
                     """SELECT job_runs.run_id, job_runs.job_id, jobs.config_yaml,
@@ -310,10 +318,20 @@ async def migrate_persisted_secrets() -> None:
                        ORDER BY job_runs.run_id LIMIT ?""",
                 ):
                     run_id = str(row[0])
-                    run_plaintext = keyring.reveal(
-                        str(row[2]), purpose=f"jobs.config_yaml:{row[1]}"
-                    )
-                    if hashlib.sha256(run_plaintext.encode("utf-8")).hexdigest() != str(row[3]):
+                    job_id = str(row[1])
+                    cached = parent_cache.get(job_id)
+                    if cached is not None:
+                        parent_cache.move_to_end(job_id)
+                        run_plaintext, parent_hash = cached
+                    else:
+                        run_plaintext = keyring.reveal(
+                            str(row[2]), purpose=f"jobs.config_yaml:{job_id}"
+                        )
+                        parent_hash = hashlib.sha256(run_plaintext.encode("utf-8")).hexdigest()
+                        parent_cache[job_id] = (run_plaintext, parent_hash)
+                        if len(parent_cache) > _MIGRATION_PAGE_ROWS:
+                            parent_cache.popitem(last=False)
+                    if parent_hash != str(row[3]):
                         continue
                     await rewrite(
                         "UPDATE job_runs SET config_yaml = ? WHERE run_id = ?",
@@ -324,44 +342,6 @@ async def migrate_persisted_secrets() -> None:
                             run_id,
                         ),
                     )
-
-                async for row in _paged_rows(
-                    db,
-                    """SELECT run_id, config_yaml, config_hash FROM queued_run_snapshots
-                       WHERE run_id > ?
-                         AND (
-                             SUBSTR(config_yaml, 1, ?) != ?
-                             OR SUBSTR(config_yaml, ?, 1) = ''
-                             OR config_hash IS NULL
-                             OR LENGTH(config_hash) != 64
-                             OR config_hash GLOB '*[^0-9a-f]*'
-                         )
-                       ORDER BY run_id LIMIT ?""",
-                    filter_params=prefix_params,
-                ):
-                    run_id = str(row[0])
-                    stored = str(row[1])
-                    stored_hash = "" if row[2] is None else str(row[2])
-                    key_id = envelope_key_id(stored)
-                    if (
-                        key_id == keyring.active_key_id
-                        and _SHA256_HEX_RE.fullmatch(stored_hash) is not None
-                    ):
-                        continue
-                    purpose = f"queued_run_snapshots.config_yaml:{run_id}"
-                    plaintext = keyring.reveal(stored, purpose=purpose)
-                    expected_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
-                    protected = (
-                        stored
-                        if key_id == keyring.active_key_id
-                        else keyring.protect(plaintext, purpose=purpose)
-                    )
-                    if protected != stored or stored_hash != expected_hash:
-                        await rewrite(
-                            """UPDATE queued_run_snapshots
-                               SET config_yaml = ?, config_hash = ? WHERE run_id = ?""",
-                            (protected, expected_hash, run_id),
-                        )
 
                 async for row in _paged_rows(
                     db,
@@ -390,27 +370,17 @@ async def migrate_persisted_secrets() -> None:
                         ("url", row[1]),
                         ("headers_json", row[2]),
                         ("payload_json", row[3]),
+                        ("last_error", row[4]),
                     ):
+                        if raw_value is None:
+                            continue
                         stored = str(raw_value)
                         key_id = envelope_key_id(stored)
                         if key_id == keyring.active_key_id:
                             continue
                         purpose = f"webhook.{column}:{delivery_id}"
                         plaintext = keyring.reveal(stored, purpose=purpose)
-                        updates[column] = keyring.protect(
-                            plaintext,
-                            purpose=purpose,
-                        )
-                    if row[4] is not None:
-                        stored_error = str(row[4])
-                        error_key_id = envelope_key_id(stored_error)
-                        if error_key_id != keyring.active_key_id:
-                            purpose = f"webhook.last_error:{delivery_id}"
-                            plaintext_error = keyring.reveal(stored_error, purpose=purpose)
-                            updates["last_error"] = keyring.protect(
-                                plaintext_error,
-                                purpose=purpose,
-                            )
+                        updates[column] = keyring.protect(plaintext, purpose=purpose)
                     if updates:
                         assignments = ", ".join(f"{column} = ?" for column in updates)
                         await rewrite(

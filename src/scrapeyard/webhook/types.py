@@ -25,7 +25,7 @@ class WebhookRequestConfig:
 
 
 class WebhookDispatchStatus(str, Enum):
-    """Outcome of one dispatcher retry cycle."""
+    """Outcome of one HTTP delivery attempt."""
 
     delivered = "delivered"
     retryable_failed = "retryable_failed"
@@ -47,7 +47,6 @@ class WebhookDispatchResult:
     """Result from attempting to deliver a webhook."""
 
     status: WebhookDispatchStatus
-    attempts: int
     last_error: str | None = None
     reason_code: WebhookDispatchReason | None = None
     retry_after_seconds: float | None = None

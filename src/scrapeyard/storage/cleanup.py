@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from scrapeyard.common.settings import get_settings
 from scrapeyard.common.time import utc_now
@@ -23,12 +23,14 @@ from scrapeyard.runtime.metrics import (
 )
 from scrapeyard.storage.protocols import ErrorStore, JobStore, ResultStore, WebhookOutboxStore
 from scrapeyard.storage.types import (
+    RECONCILIATION_COUNT_FIELDS,
     DeletionFinalizationAction,
     DeletionReservationAction,
     ResultReconciliationReport,
 )
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 _DEFAULT_INTERVAL_HOURS = 6
 _DEFAULT_CYCLE_MAX_ITEMS_PER_PHASE = 10_000
@@ -114,22 +116,6 @@ class _CleanupCycleBudget:
             self.saturated = True
             return False
         return True
-
-
-async def _drain_count_phase(
-    *,
-    phase: str,
-    batch_size: int,
-    cycle: _CleanupCycleBudget,
-    operation: Callable[[int], Awaitable[int]],
-) -> int:
-    total = 0
-    while limit := cycle.next_limit(phase, batch_size):
-        count = await operation(limit)
-        total += count
-        if not cycle.record(phase, count, limit=limit):
-            break
-    return total
 
 
 async def _drain_artifact_reconciliation(
@@ -293,6 +279,104 @@ def _history_failure(failed_phases: list[str], phase: str, exc: Exception) -> No
     )
 
 
+async def _run_count_phase(
+    *,
+    phase: str,
+    failure_phase: str,
+    batch_size: int,
+    cycle: _CleanupCycleBudget,
+    failed_phases: list[str],
+    operation: Callable[[int], Awaitable[int]],
+    error_label: str | None = None,
+    is_history: bool = False,
+    on_complete: Callable[[int], None] | None = None,
+) -> None:
+    try:
+        total = 0
+        while limit := cycle.next_limit(phase, batch_size):
+            count = await operation(limit)
+            total += count
+            if not cycle.record(phase, count, limit=limit):
+                break
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if is_history:
+            _history_failure(failed_phases, failure_phase, exc)
+        else:
+            failed_phases.append(failure_phase)
+            logger.error(
+                "%s failed error_type=%s recovery_action=retry_next_cleanup_pass",
+                error_label,
+                type(exc).__name__,
+            )
+    else:
+        if total:
+            CLEANUP_ITEMS.labels(phase).inc(total)
+        if on_complete is not None:
+            on_complete(total)
+
+
+async def _drain_history_candidates(
+    *,
+    candidate_phase: str,
+    selection_failure_phase: str,
+    error_phase: str,
+    error_metric: str,
+    error_failure_phase: str,
+    finalize_failure_phase: str,
+    candidate_batch_size: int,
+    error_batch_size: int,
+    cycle: _CleanupCycleBudget,
+    failed_phases: list[str],
+    select_batch: Callable[[int], Awaitable[Sequence[_T]]],
+    delete_errors: Callable[[_T, int], Awaitable[tuple[int, bool]]],
+    finalize_item: Callable[[_T], Awaitable[bool]],
+    before_errors: Callable[[_T], Awaitable[bool]] | None = None,
+) -> None:
+    while limit := cycle.next_limit(candidate_phase, candidate_batch_size):
+        try:
+            candidates = await select_batch(limit)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _history_failure(failed_phases, selection_failure_phase, exc)
+            break
+        selection_full = cycle.record(candidate_phase, len(candidates), limit=limit)
+        retry_pending = False
+        made_progress = False
+        for item in candidates:
+            try:
+                error_limit = cycle.next_limit(error_phase, error_batch_size)
+                if not error_limit:
+                    retry_pending = True
+                    break
+                if before_errors is not None and not await before_errors(item):
+                    continue
+                errors_deleted, errors_remain = await delete_errors(item, error_limit)
+                cycle.record(error_phase, errors_deleted, limit=error_limit)
+                if errors_deleted:
+                    made_progress = True
+                    CLEANUP_ITEMS.labels(error_metric).inc(errors_deleted)
+                if errors_remain:
+                    retry_pending = True
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _history_failure(failed_phases, error_failure_phase, exc)
+                continue
+            try:
+                if await finalize_item(item):
+                    made_progress = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _history_failure(failed_phases, finalize_failure_phase, exc)
+        if not selection_full and not (retry_pending and made_progress):
+            break
+
+
 async def _cleanup_durable_history(
     *,
     job_store: JobStore,
@@ -304,265 +388,114 @@ async def _cleanup_durable_history(
     """Drain retry-safe history batches within per-phase cycle budgets."""
 
     failed_phases: list[str] = []
-    tombstone_before = observed_at - timedelta(
-        days=policy.webhook_tombstone_retention_days
+    tombstone_before = observed_at - timedelta(days=policy.webhook_tombstone_retention_days)
+    errors_before = observed_at - timedelta(days=policy.error_retention_days)
+    adhoc_before = observed_at - timedelta(days=policy.adhoc_job_retention_days)
+    scheduled_before = observed_at - timedelta(days=policy.scheduled_run_retention_days)
+
+    await _run_count_phase(
+        phase="expired_errors",
+        failure_phase="error_retention",
+        batch_size=policy.error_batch_size,
+        cycle=cycle,
+        failed_phases=failed_phases,
+        operation=lambda limit: error_store.delete_expired_errors(errors_before, limit=limit),
+        is_history=True,
     )
-    try:
-        errors_deleted = await _drain_count_phase(
-            phase="expired_errors",
-            batch_size=policy.error_batch_size,
-            cycle=cycle,
-            operation=lambda limit: error_store.delete_expired_errors(
-                observed_at - timedelta(days=policy.error_retention_days),
-                limit=limit,
-            ),
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        _history_failure(failed_phases, "error_retention", exc)
-    else:
-        if errors_deleted:
-            CLEANUP_ITEMS.labels("expired_errors").inc(errors_deleted)
 
-    while adhoc_limit := cycle.next_limit(
-        "adhoc_candidates",
-        policy.adhoc_job_batch_size,
-    ):
-        try:
-            adhoc_jobs = await job_store.list_adhoc_jobs_for_retention(
-                observed_at - timedelta(days=policy.adhoc_job_retention_days),
-                idempotency_observed_at=observed_at,
-                tombstone_expired_before=tombstone_before,
-                limit=adhoc_limit,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            _history_failure(failed_phases, "adhoc_selection", exc)
-            break
-        selection_full = cycle.record(
-            "adhoc_candidates",
-            len(adhoc_jobs),
-            limit=adhoc_limit,
+    async def reserve_adhoc(job_id: str) -> bool:
+        reservation = await job_store.reserve_job_deletion(
+            job_id, delete_results=False, requested_at=observed_at
         )
-        retry_pending = False
-        made_progress = False
-        for job_id in adhoc_jobs:
-            try:
-                reservation = await job_store.reserve_job_deletion(
-                    job_id,
-                    delete_results=False,
-                    requested_at=observed_at,
-                )
-                if reservation.action not in {
-                    DeletionReservationAction.created,
-                    DeletionReservationAction.resumed,
-                }:
-                    continue
-                error_limit = cycle.next_limit(
-                    "adhoc_job_errors",
-                    policy.error_batch_size,
-                )
-                if not error_limit:
-                    retry_pending = True
-                    continue
-                errors_deleted, errors_remain = (
-                    await error_store.delete_errors_for_job_batch(
-                        job_id,
-                        limit=error_limit,
-                    )
-                )
-                cycle.record(
-                    "adhoc_job_errors",
-                    errors_deleted,
-                    limit=error_limit,
-                )
-                if errors_deleted:
-                    made_progress = True
-                    CLEANUP_ITEMS.labels("job_errors").inc(errors_deleted)
-                if errors_remain:
-                    retry_pending = True
-                    continue
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                _history_failure(failed_phases, "adhoc_errors", exc)
-                continue
-            try:
-                finalized = await job_store.finalize_job_deletion(
-                    job_id,
-                    delete_results=False,
-                    preserve_idempotency_after=observed_at,
-                )
-                if (
-                    finalized.action
-                    is DeletionFinalizationAction.unexpired_idempotency_conflict
-                ):
-                    logger.info(
-                        "Ad-hoc history deletion deferred for live idempotency reservation "
-                        "job_id=%s recovery_action=retry_after_idempotency_expiry",
-                        job_id,
-                    )
-                    continue
-                if finalized.action not in {
-                    DeletionFinalizationAction.deleted,
-                    DeletionFinalizationAction.missing,
-                }:
-                    raise RuntimeError(
-                        f"Ad-hoc history finalization returned {finalized.action.value}"
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                _history_failure(failed_phases, "adhoc_finalization", exc)
-            else:
-                made_progress = True
-                if finalized.action is DeletionFinalizationAction.deleted:
-                    CLEANUP_ITEMS.labels("adhoc_jobs").inc()
-        if not selection_full and not (retry_pending and made_progress):
-            break
+        return reservation.action in {
+            DeletionReservationAction.created,
+            DeletionReservationAction.resumed,
+        }
 
-    while scheduled_limit := cycle.next_limit(
-        "scheduled_candidates",
-        policy.scheduled_run_batch_size,
-    ):
-        try:
-            scheduled_runs = await job_store.list_scheduled_runs_for_retention(
-                observed_at - timedelta(days=policy.scheduled_run_retention_days),
-                tombstone_expired_before=tombstone_before,
-                max_runs_per_job=policy.scheduled_run_retention_count,
-                limit=scheduled_limit,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            _history_failure(failed_phases, "scheduled_selection", exc)
-            break
-        selection_full = cycle.record(
-            "scheduled_candidates",
-            len(scheduled_runs),
-            limit=scheduled_limit,
+    async def finalize_adhoc(job_id: str) -> bool:
+        finalized = await job_store.finalize_job_deletion(
+            job_id,
+            delete_results=False,
+            preserve_idempotency_after=observed_at,
         )
-        retry_pending = False
-        made_progress = False
-        for job_id, run_id in scheduled_runs:
-            try:
-                error_limit = cycle.next_limit(
-                    "scheduled_run_errors",
-                    policy.error_batch_size,
-                )
-                if not error_limit:
-                    retry_pending = True
-                    continue
-                errors_deleted, errors_remain = (
-                    await error_store.delete_errors_for_run_batch(
-                        run_id,
-                        limit=error_limit,
-                    )
-                )
-                cycle.record(
-                    "scheduled_run_errors",
-                    errors_deleted,
-                    limit=error_limit,
-                )
-                if errors_deleted:
-                    made_progress = True
-                    CLEANUP_ITEMS.labels("run_errors").inc(errors_deleted)
-                if errors_remain:
-                    retry_pending = True
-                    continue
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                _history_failure(failed_phases, "scheduled_errors", exc)
-                continue
-            try:
-                pruned = await job_store.prune_scheduled_run_for_retention(
-                    job_id,
-                    run_id,
-                    expired_before=(
-                        observed_at
-                        - timedelta(days=policy.scheduled_run_retention_days)
-                    ),
-                    tombstone_expired_before=tombstone_before,
-                    max_runs_per_job=policy.scheduled_run_retention_count,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                _history_failure(failed_phases, "scheduled_pruning", exc)
-            else:
-                made_progress = made_progress or pruned.pruned
-                if pruned.pruned:
-                    CLEANUP_ITEMS.labels("scheduled_runs").inc()
-                    if pruned.webhook_tombstones_deleted:
-                        CLEANUP_ITEMS.labels("webhook_tombstones").inc(
-                            pruned.webhook_tombstones_deleted
-                        )
-        if not selection_full and not (retry_pending and made_progress):
-            break
+        if finalized.action is DeletionFinalizationAction.unexpired_idempotency_conflict:
+            logger.info(
+                "Ad-hoc history deletion deferred for live idempotency reservation "
+                "job_id=%s recovery_action=retry_after_idempotency_expiry",
+                job_id,
+            )
+            return False
+        if finalized.action not in {
+            DeletionFinalizationAction.deleted,
+            DeletionFinalizationAction.missing,
+        }:
+            raise RuntimeError(f"Ad-hoc history finalization returned {finalized.action.value}")
+        if finalized.action is DeletionFinalizationAction.deleted:
+            CLEANUP_ITEMS.labels("adhoc_jobs").inc()
+        return True
+
+    await _drain_history_candidates(
+        candidate_phase="adhoc_candidates",
+        selection_failure_phase="adhoc_selection",
+        error_phase="adhoc_job_errors",
+        error_metric="job_errors",
+        error_failure_phase="adhoc_errors",
+        finalize_failure_phase="adhoc_finalization",
+        candidate_batch_size=policy.adhoc_job_batch_size,
+        error_batch_size=policy.error_batch_size,
+        cycle=cycle,
+        failed_phases=failed_phases,
+        select_batch=lambda limit: job_store.list_adhoc_jobs_for_retention(
+            adhoc_before,
+            idempotency_observed_at=observed_at,
+            tombstone_expired_before=tombstone_before,
+            limit=limit,
+        ),
+        before_errors=reserve_adhoc,
+        delete_errors=lambda job_id, limit: error_store.delete_errors_for_job_batch(
+            job_id, limit=limit
+        ),
+        finalize_item=finalize_adhoc,
+    )
+
+    async def prune_scheduled(item: tuple[str, str]) -> bool:
+        job_id, run_id = item
+        pruned = await job_store.prune_scheduled_run_for_retention(
+            job_id,
+            run_id,
+            expired_before=scheduled_before,
+            tombstone_expired_before=tombstone_before,
+            max_runs_per_job=policy.scheduled_run_retention_count,
+        )
+        if pruned.pruned:
+            CLEANUP_ITEMS.labels("scheduled_runs").inc()
+            if pruned.webhook_tombstones_deleted:
+                CLEANUP_ITEMS.labels("webhook_tombstones").inc(pruned.webhook_tombstones_deleted)
+        return pruned.pruned
+
+    await _drain_history_candidates(
+        candidate_phase="scheduled_candidates",
+        selection_failure_phase="scheduled_selection",
+        error_phase="scheduled_run_errors",
+        error_metric="run_errors",
+        error_failure_phase="scheduled_errors",
+        finalize_failure_phase="scheduled_pruning",
+        candidate_batch_size=policy.scheduled_run_batch_size,
+        error_batch_size=policy.error_batch_size,
+        cycle=cycle,
+        failed_phases=failed_phases,
+        select_batch=lambda limit: job_store.list_scheduled_runs_for_retention(
+            scheduled_before,
+            tombstone_expired_before=tombstone_before,
+            max_runs_per_job=policy.scheduled_run_retention_count,
+            limit=limit,
+        ),
+        delete_errors=lambda item, limit: error_store.delete_errors_for_run_batch(
+            item[1], limit=limit
+        ),
+        finalize_item=prune_scheduled,
+    )
     return failed_phases
-
-
-async def _cleanup_expired_results(
-    result_store: ResultStore,
-    config: CleanupConfig,
-    cycle: _CleanupCycleBudget,
-    failed_phases: list[str],
-) -> None:
-    try:
-        deleted = await _drain_count_phase(
-            phase="expired_results",
-            batch_size=config.result_cleanup_batch_size,
-            cycle=cycle,
-            operation=lambda limit: result_store.delete_expired(
-                config.retention_days,
-                limit=limit,
-            ),
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        failed_phases.append("expired_result_retention")
-        logger.error(
-            "Expired result cleanup failed error_type=%s recovery_action=retry_next_cleanup_pass",
-            type(exc).__name__,
-        )
-    else:
-        if deleted:
-            CLEANUP_ITEMS.labels("expired_results").inc(deleted)
-            logger.info("Cleanup removed %d expired result(s)", deleted)
-
-
-async def _cleanup_excess_results(
-    result_store: ResultStore,
-    config: CleanupConfig,
-    cycle: _CleanupCycleBudget,
-    failed_phases: list[str],
-) -> None:
-    try:
-        pruned = await _drain_count_phase(
-            phase="excess_results",
-            batch_size=config.result_cleanup_batch_size,
-            cycle=cycle,
-            operation=lambda limit: result_store.prune_excess_per_job(
-                config.max_results_per_job,
-                limit=limit,
-            ),
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        failed_phases.append("per_job_result_retention")
-        logger.error(
-            "Per-job result cleanup failed error_type=%s recovery_action=retry_next_cleanup_pass",
-            type(exc).__name__,
-        )
-    else:
-        if pruned:
-            CLEANUP_ITEMS.labels("excess_results").inc(pruned)
-            logger.info("Cleanup pruned %d excess result(s) across jobs", pruned)
 
 
 async def _cleanup_artifact_reconciliation(
@@ -627,58 +560,27 @@ def _record_artifact_reconciliation_report(
             "retry_failures_next_cleanup_pass",
             len(reconciliation.operation_failures),
         )
-    if reconciliation.directories_removed:
-        CLEANUP_ITEMS.labels("artifact_directories").inc(reconciliation.directories_removed)
-    if reconciliation.files_removed:
-        CLEANUP_ITEMS.labels("artifact_files").inc(reconciliation.files_removed)
-    if reconciliation.metadata_rows_inspected:
-        CLEANUP_ITEMS.labels("artifact_metadata_inspected").inc(
-            reconciliation.metadata_rows_inspected
-        )
-    if reconciliation.filesystem_entries_inspected:
-        CLEANUP_ITEMS.labels("artifact_filesystem_inspected").inc(
-            reconciliation.filesystem_entries_inspected
-        )
+    for label, count in (
+        ("artifact_directories", reconciliation.directories_removed),
+        ("artifact_files", reconciliation.files_removed),
+        ("artifact_metadata_inspected", reconciliation.metadata_rows_inspected),
+        ("artifact_filesystem_inspected", reconciliation.filesystem_entries_inspected),
+    ):
+        if count:
+            CLEANUP_ITEMS.labels(label).inc(count)
     if reconciliation.removed_bytes:
         CLEANUP_BYTES.inc(reconciliation.removed_bytes)
+    counts_summary = " ".join(
+        f"{field_name}={getattr(reconciliation, field_name)}"
+        for field_name in RECONCILIATION_COUNT_FIELDS
+    )
     logger.info(
-        "Result artifact reconciliation complete dry_run=%s "
-        "metadata_rows_inspected=%s valid_artifacts=%s "
-        "missing_result_files=%s corrupt_result_files=%s "
-        "unreadable_result_files=%s unsafe_metadata_paths=%s "
-        "filesystem_entries_inspected=%s "
-        "filesystem_run_directories_inspected=%s malformed_entries_ignored=%s "
-        "orphan_candidates=%s "
-        "recent_candidates_skipped=%s active_run_candidates_skipped=%s "
-        "metadata_race_candidates_skipped=%s "
-        "active_run_race_candidates_skipped=%s "
-        "stale_temporary_candidates=%s directories_would_remove=%s "
-        "files_would_remove=%s directories_removed=%s files_removed=%s "
-        "removed_bytes=%s failure_count=%s artifact_error_types=%s "
-        "operation_error_types=%s metadata_scan_exhausted=%s "
-        "filesystem_scan_exhausted=%s has_more=%s "
+        "Result artifact reconciliation complete dry_run=%s %s "
+        "failure_count=%s artifact_error_types=%s operation_error_types=%s "
+        "metadata_scan_exhausted=%s filesystem_scan_exhausted=%s has_more=%s "
         "recovery_action=retry_failures_next_cleanup_pass",
         reconciliation.dry_run,
-        reconciliation.metadata_rows_inspected,
-        reconciliation.valid_artifacts,
-        reconciliation.missing_result_files,
-        reconciliation.corrupt_result_files,
-        reconciliation.unreadable_result_files,
-        reconciliation.unsafe_metadata_paths,
-        reconciliation.filesystem_entries_inspected,
-        reconciliation.filesystem_run_directories_inspected,
-        reconciliation.malformed_entries_ignored,
-        reconciliation.orphan_candidates,
-        reconciliation.recent_candidates_skipped,
-        reconciliation.active_run_candidates_skipped,
-        reconciliation.metadata_race_candidates_skipped,
-        reconciliation.active_run_race_candidates_skipped,
-        reconciliation.stale_temporary_candidates,
-        reconciliation.directories_would_remove,
-        reconciliation.files_would_remove,
-        reconciliation.directories_removed,
-        reconciliation.files_removed,
-        reconciliation.removed_bytes,
+        counts_summary,
         reconciliation.failure_count,
         ",".join(
             sorted(
@@ -698,42 +600,6 @@ def _record_artifact_reconciliation_report(
     )
 
 
-async def _cleanup_idempotency_records(
-    job_store: JobStore,
-    config: CleanupConfig,
-    observed_at: datetime,
-    cycle: _CleanupCycleBudget,
-    failed_phases: list[str],
-) -> None:
-    try:
-        idempotency_deleted = await _drain_count_phase(
-            phase="idempotency_records",
-            batch_size=config.idempotency_cleanup_batch_size,
-            cycle=cycle,
-            operation=lambda limit: job_store.delete_expired_idempotency_records(
-                observed_at,
-                limit=limit,
-            ),
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        failed_phases.append("idempotency_retention")
-        logger.error(
-            "Idempotency retention cleanup failed error_type=%s "
-            "recovery_action=retry_next_cleanup_pass",
-            type(exc).__name__,
-        )
-    else:
-        if idempotency_deleted:
-            CLEANUP_ITEMS.labels("idempotency_records").inc(idempotency_deleted)
-        logger.info(
-            "Idempotency retention cleanup complete deleted_count=%s batch_limit=%s",
-            idempotency_deleted,
-            config.idempotency_cleanup_batch_size,
-        )
-
-
 async def _cleanup_webhook_retention(
     webhook_outbox_store: WebhookOutboxStore,
     config: CleanupConfig,
@@ -747,53 +613,40 @@ async def _cleanup_webhook_retention(
     ):
         raise ValueError("Webhook retention windows are required for outbox cleanup")
 
+    delivered_before = observed_at - timedelta(days=config.webhook_delivered_retention_days)
+    failed_before = observed_at - timedelta(days=config.webhook_failed_retention_days)
     delivered_scrubbed = 0
     failed_scrubbed = 0
-    try:
-        while webhook_limit := cycle.next_limit(
-            "webhook_secrets",
-            config.webhook_cleanup_batch_size,
-        ):
-            summary = await webhook_outbox_store.scrub_terminal_deliveries(
-                delivered_before=(
-                    observed_at - timedelta(days=config.webhook_delivered_retention_days)
-                ),
-                failed_before=(
-                    observed_at - timedelta(days=config.webhook_failed_retention_days)
-                ),
-                scrubbed_at=observed_at,
-                limit=webhook_limit,
-            )
-            scrubbed = summary.delivered_scrubbed + summary.failed_scrubbed
-            delivered_scrubbed += summary.delivered_scrubbed
-            failed_scrubbed += summary.failed_scrubbed
-            if not cycle.record(
-                "webhook_secrets",
-                scrubbed,
-                limit=webhook_limit,
-            ):
-                break
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        failed_phases.append("webhook_retention")
-        logger.error(
-            "Webhook retention cleanup failed error_type=%s "
-            "recovery_action=retry_next_cleanup_pass",
-            type(exc).__name__,
+
+    async def scrub_batch(limit: int) -> int:
+        nonlocal delivered_scrubbed, failed_scrubbed
+        summary = await webhook_outbox_store.scrub_terminal_deliveries(
+            delivered_before=delivered_before,
+            failed_before=failed_before,
+            scrubbed_at=observed_at,
+            limit=limit,
         )
-    else:
-        logger.info(
+        delivered_scrubbed += summary.delivered_scrubbed
+        failed_scrubbed += summary.failed_scrubbed
+        return summary.delivered_scrubbed + summary.failed_scrubbed
+
+    await _run_count_phase(
+        phase="webhook_secrets",
+        failure_phase="webhook_retention",
+        batch_size=config.webhook_cleanup_batch_size,
+        cycle=cycle,
+        failed_phases=failed_phases,
+        operation=scrub_batch,
+        error_label="Webhook retention cleanup",
+        on_complete=lambda _total: logger.info(
             "Webhook retention cleanup complete delivered_scrubbed_count=%s "
             "failed_scrubbed_count=%s batch_limit=%s "
             "recovery_action=retain_terminal_tombstones",
             delivered_scrubbed,
             failed_scrubbed,
             config.webhook_cleanup_batch_size,
-        )
-        scrubbed = delivered_scrubbed + failed_scrubbed
-        if scrubbed:
-            CLEANUP_ITEMS.labels("webhook_secrets").inc(scrubbed)
+        ),
+    )
 
 
 async def run_cleanup(
@@ -812,8 +665,34 @@ async def run_cleanup(
         clock=time.monotonic,
     )
     failed_phases: list[str] = []
-    await _cleanup_expired_results(result_store, config, cycle, failed_phases)
-    await _cleanup_excess_results(result_store, config, cycle, failed_phases)
+    await _run_count_phase(
+        phase="expired_results",
+        failure_phase="expired_result_retention",
+        batch_size=config.result_cleanup_batch_size,
+        cycle=cycle,
+        failed_phases=failed_phases,
+        operation=lambda limit: result_store.delete_expired(config.retention_days, limit=limit),
+        error_label="Expired result cleanup",
+        on_complete=lambda deleted: (
+            logger.info("Cleanup removed %d expired result(s)", deleted) if deleted else None
+        ),
+    )
+    await _run_count_phase(
+        phase="excess_results",
+        failure_phase="per_job_result_retention",
+        batch_size=config.result_cleanup_batch_size,
+        cycle=cycle,
+        failed_phases=failed_phases,
+        operation=lambda limit: result_store.prune_excess_per_job(
+            config.max_results_per_job, limit=limit
+        ),
+        error_label="Per-job result cleanup",
+        on_complete=lambda pruned: (
+            logger.info("Cleanup pruned %d excess result(s) across jobs", pruned)
+            if pruned
+            else None
+        ),
+    )
     await _cleanup_artifact_reconciliation(
         result_store,
         config,
@@ -824,12 +703,21 @@ async def run_cleanup(
 
     observed_at = now or utc_now()
     if job_store is not None:
-        await _cleanup_idempotency_records(
-            job_store,
-            config,
-            observed_at,
-            cycle,
-            failed_phases,
+        await _run_count_phase(
+            phase="idempotency_records",
+            failure_phase="idempotency_retention",
+            batch_size=config.idempotency_cleanup_batch_size,
+            cycle=cycle,
+            failed_phases=failed_phases,
+            operation=lambda limit: job_store.delete_expired_idempotency_records(
+                observed_at, limit=limit
+            ),
+            error_label="Idempotency retention cleanup",
+            on_complete=lambda deleted: logger.info(
+                "Idempotency retention cleanup complete deleted_count=%s batch_limit=%s",
+                deleted,
+                config.idempotency_cleanup_batch_size,
+            ),
         )
 
     if webhook_outbox_store is not None:
