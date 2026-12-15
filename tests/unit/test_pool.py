@@ -809,6 +809,9 @@ async def test_stop_during_a_run_fails_the_run_before_returning_within_grace(
 
     pool = _make_pool(max_concurrent=1, max_browsers=1, task_handler=_task_handler)
     grace_seconds = 2.0
+    # Leave generous cancellation reserve (1.9s) and a short drain window (0.1s)
+    # so SQLite failure finalization never flakes under parallel xdist load.
+    monkeypatch.setattr("scrapeyard.queue.pool._CANCELLATION_RESERVE_FRACTION", 0.95)
     with (
         patch("scrapeyard.queue.worker.load_config", return_value=make_config_mock()),
         patch("scrapeyard.queue.worker.scrape_target", side_effect=_scrape_until_cancelled),
