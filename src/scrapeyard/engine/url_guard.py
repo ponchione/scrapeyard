@@ -10,7 +10,17 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
-from urllib.parse import ParseResult, quote, quote_plus, unquote_plus, urlparse, urlunparse
+from urllib.parse import (
+    ParseResult,
+    SplitResult,
+    quote,
+    quote_plus,
+    unquote_plus,
+    urlparse,
+    urlsplit,
+    urlunparse,
+    urlunsplit,
+)
 
 import idna
 import yaml
@@ -65,6 +75,7 @@ _URL_IN_TEXT_RE = re.compile(
 _UNSAFE_URL_CHARS_RE = re.compile(r"[\\\s\x00-\x1f\x7f]")
 _URL_AUTHORITY_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)([^/?#]*)(.*)$", re.IGNORECASE)
 _QUERY_SEPARATOR_RE = re.compile(r"([&;])")
+_DEFAULT_SCHEME_PORTS = frozenset({("http", 80), ("https", 443)})
 
 _REDACTED_VALUE = "<redacted>"
 _ACTIVE_DEPLOYMENT_SECRETS: ContextVar[tuple[str, ...]] = ContextVar(
@@ -186,7 +197,8 @@ def canonical_url_origin(url: str) -> tuple[str, str, int] | None:
             host = canonical_hostname(raw_host)
         except UnsafeURLError:
             return None
-        literal = _folded_ip(host)
+        if not raw_host.isascii():
+            literal = _folded_ip(host)
     if literal is not None:
         host = str(literal)
     port = (
@@ -197,24 +209,27 @@ def canonical_url_origin(url: str) -> tuple[str, str, int] | None:
     return scheme, host, port
 
 
-_ASCII_DIGITS = frozenset("0123456789")
+_OCTAL_DIGITS = frozenset("01234567")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def _ipv4_number(part: str) -> int | None:
     """WHATWG URL's IPv4 number parser: decimal, ``0`` octal or ``0x`` hex."""
     if not part:
         return None
-    radix = 10
-    if len(part) >= 2 and part[:2] in ("0x", "0X"):
-        part, radix = part[2:], 16
-    elif len(part) >= 2 and part[0] == "0":
-        part, radix = part[1:], 8
-    if not part:
-        return 0  # "0x" and "0" read as zero.
-    digits = "0123456789abcdefABCDEF"[: radix if radix != 16 else 22]
-    if any(char not in digits for char in part):
+    if len(part) >= 2 and part[0] == "0":
+        if part[1] in ("x", "X"):
+            part, radix, digits = part[2:], 16, _HEX_DIGITS
+        else:
+            part, radix, digits = part[1:], 8, _OCTAL_DIGITS
+        if not part:
+            return 0  # "0x" and "0" read as zero.
+        if any(char not in digits for char in part):
+            return None
+        return int(part, radix)
+    if not (part.isascii() and part.isdigit()):
         return None
-    return int(part, radix)
+    return int(part)
 
 
 def _host_parts(host: str) -> list[str]:
@@ -227,7 +242,7 @@ def _host_parts(host: str) -> list[str]:
 def _ends_in_a_number(host: str) -> bool:
     """Whether a browser must read *host* as IPv4 (WHATWG "ends in a number")."""
     last = _host_parts(host)[-1]
-    if last and set(last) <= _ASCII_DIGITS:
+    if last and last.isascii() and last.isdigit():
         return True
     return _ipv4_number(last) is not None
 
@@ -240,94 +255,97 @@ def _legacy_ipv4_address(host: str) -> ipaddress.IPv4Address | None:
     an empty hex part, so ``0x7f.0x.0x.1`` passed as a name a browser
     requests as 127.0.0.1.
     """
-    if not host or not _ends_in_a_number(host):
+    if not host:
         return None
     parts = _host_parts(host)
     if len(parts) > 4:
         return None
-    numbers = [_ipv4_number(part) for part in parts]
-    if any(number is None for number in numbers):
+    last_value = _ipv4_number(parts[-1])
+    if last_value is None or last_value >= 256 ** (5 - len(parts)):
         return None
-    values = [number for number in numbers if number is not None]
-    if any(value > 255 for value in values[:-1]) or values[-1] >= 256 ** (5 - len(values)):
-        return None
-    address = values[-1]
-    for index, value in enumerate(values[:-1]):
-        address += value * 256 ** (3 - index)
+    address = last_value
+    for index in range(len(parts) - 1):
+        value = _ipv4_number(parts[index])
+        if value is None or value > 255:
+            return None
+        address += value << (8 * (3 - index))
     return ipaddress.IPv4Address(address)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return _legacy_ipv4_address(host)
 
 
 def _folded_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """The one address every spelling of an IP host names, or None for a name."""
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        return _legacy_ipv4_address(host)
+    literal = _parse_ip_literal(host)
     if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped is not None:
         return literal.ipv4_mapped
     return literal
+
+
+def _parse_url_syntax(
+    url: str,
+    allowed_schemes: tuple[str, ...],
+    *,
+    label: str = "URL",
+    scheme_error: str | None = None,
+    missing_host_error: str | None = None,
+) -> tuple[ParseResult, str, int | None]:
+    """Validate URL lexical syntax, scheme, hostname, and port."""
+    if _UNSAFE_URL_CHARS_RE.search(url) is not None:
+        if "\\" in url:
+            raise UnsafeURLError(f"{label} must not contain backslashes")
+        if any(char.isspace() for char in url):
+            raise UnsafeURLError(f"{label} must not contain whitespace")
+        raise UnsafeURLError(f"{label} must not contain control characters")
+
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise UnsafeURLError(f"{label} is malformed") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        raise UnsafeURLError(scheme_error or f"{label} scheme {scheme!r} is not allowed")
+
+    host = parsed.hostname
+    if not host or not host.strip("."):
+        raise UnsafeURLError(missing_host_error or f"{label} has no hostname")
+    if "%" in host:
+        raise UnsafeURLError(f"{label} hostname must not contain percent escapes")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UnsafeURLError(f"{label} port is invalid") from exc
+    return parsed, host, port
 
 
 def _parse_public_url(
     url: str,
     *,
     allowed_schemes: tuple[str, ...] = ("http", "https"),
-) -> tuple[ParseResult, str | None, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
-    if _UNSAFE_URL_CHARS_RE.search(url) is not None:
-        if "\\" in url:
-            raise UnsafeURLError("URL must not contain backslashes")
-        if any(char.isspace() for char in url):
-            raise UnsafeURLError("URL must not contain whitespace")
-        raise UnsafeURLError("URL must not contain control characters")
-
-    try:
-        parsed = urlparse(url)
-    except ValueError as exc:
-        raise UnsafeURLError("URL is malformed") from exc
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in allowed_schemes:
-        raise UnsafeURLError(f"URL scheme {scheme!r} is not allowed")
-
-    host = parsed.hostname
-    if not host or not host.strip("."):
-        raise UnsafeURLError("URL has no hostname")
-    if "%" in host:
-        raise UnsafeURLError("URL hostname must not contain percent escapes")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise UnsafeURLError("URL port is invalid") from exc
+) -> tuple[ParseResult, int | None, str | None, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
+    parsed, host, port = _parse_url_syntax(url, allowed_schemes)
 
     ip_host = host.rstrip(".")
-    literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None
-    try:
-        literal = ipaddress.ip_address(ip_host)
-    except ValueError:
-        literal = None
+    literal = _parse_ip_literal(ip_host)
     if literal is not None:
         if ip_is_blocked(literal):
             raise UnsafeURLError(f"URL points at non-public IP {literal}")
-        return parsed, None, literal
-
-    legacy_ipv4 = _legacy_ipv4_address(ip_host)
-    if legacy_ipv4 is not None:
-        if ip_is_blocked(legacy_ipv4):
-            raise UnsafeURLError(f"URL points at non-public IP {legacy_ipv4}")
-        return parsed, None, legacy_ipv4
+        return parsed, port, None, literal
 
     canonical = _idna2003_hostname(host)
     if _hostname_is_blocked(canonical):
         raise UnsafeURLError(f"Hostname {canonical!r} is blocked")
 
-    try:
-        literal = ipaddress.ip_address(canonical)
-    except ValueError:
-        literal = None
-    if literal is None:
-        literal = _legacy_ipv4_address(canonical)
-    if literal is not None and ip_is_blocked(literal):
-        raise UnsafeURLError(f"URL points at non-public IP {literal}")
-    if literal is None and _ends_in_a_number(canonical.rstrip(".")):
+    if not host.isascii():
+        literal = _parse_ip_literal(canonical)
+        if literal is not None and ip_is_blocked(literal):
+            raise UnsafeURLError(f"URL points at non-public IP {literal}")
+    if literal is None and _ends_in_a_number(canonical):
         # A browser refuses such a host, or reads it as an address this
         # parser does not; either way it is no DNS name.
         raise UnsafeURLError("URL hostname ends in a number but is not an IPv4 address")
@@ -338,8 +356,43 @@ def _parse_public_url(
     # derived from the URL refuses it.
     _require_one_reading(host, canonical)
     if literal is not None:
-        return parsed, None, literal
-    return parsed, canonical, None
+        return parsed, port, None, literal
+    return parsed, port, canonical, None
+
+
+def _resolve_public_addresses(
+    host: str,
+    port: int | None,
+    *,
+    allow_unresolved: bool,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve *host* via DNS and ensure every resolved address is public."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except UnicodeError as exc:
+        raise UnsafeURLError("URL hostname is invalid") from exc
+    except socket.gaierror as exc:
+        if not allow_unresolved:
+            raise URLResolutionError(f"Hostname {host!r} could not be resolved") from exc
+        return []
+
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    seen: set[str] = set()
+    for *_head, sockaddr in infos:
+        ip_str = str(sockaddr[0])
+        if ip_str in seen:
+            continue
+        seen.add(ip_str)
+        try:
+            address = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if ip_is_blocked(address):
+            raise UnsafeURLError(
+                f"Hostname {host!r} resolves to non-public address {address}"
+            )
+        addresses.append(address)
+    return addresses
 
 
 def public_dns_hostname(
@@ -356,7 +409,7 @@ def public_dns_hostname(
     resolves, which is also the key of a run's cached verdicts.
     """
 
-    _parsed, dns_host, _literal = _parse_public_url(url, allowed_schemes=allowed_schemes)
+    _parsed, _port, dns_host, _literal = _parse_public_url(url, allowed_schemes=allowed_schemes)
     return dns_host
 
 
@@ -382,28 +435,7 @@ def assert_public_url(
     host = public_dns_hostname(url, allowed_schemes=allowed_schemes)
     if host is None or not resolve_dns:
         return
-
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except UnicodeError as exc:
-        raise UnsafeURLError("URL hostname is invalid") from exc
-    except socket.gaierror as exc:
-        if not allow_unresolved:
-            raise URLResolutionError(f"Hostname {host!r} could not be resolved") from exc
-        return
-
-    seen: set[str] = set()
-    for *_head, sockaddr in infos:
-        ip_str = str(sockaddr[0])
-        if ip_str in seen:
-            continue
-        seen.add(ip_str)
-        try:
-            addr = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if ip_is_blocked(addr):
-            raise UnsafeURLError(f"Hostname {host!r} resolves to non-public address {ip_str}")
+    _resolve_public_addresses(host, None, allow_unresolved=allow_unresolved)
 
 
 def resolve_public_url(url: str) -> ResolvedPublicURL:
@@ -413,31 +445,11 @@ def resolve_public_url(url: str) -> ResolvedPublicURL:
     socket destination uses the address validated here. This closes the DNS
     rebinding window for direct HTTP clients.
     """
-    parsed, dns_host, literal = _parse_public_url(url)
+    parsed, port, dns_host, literal = _parse_public_url(url)
 
     if literal is None:
         assert dns_host is not None
-        try:
-            infos = socket.getaddrinfo(dns_host, parsed.port, type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
-            raise URLResolutionError(f"Hostname {dns_host!r} could not be resolved") from exc
-        except UnicodeError as exc:
-            raise UnsafeURLError("URL hostname is invalid") from exc
-        addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-        seen: set[str] = set()
-        for *_head, sockaddr in infos:
-            try:
-                address = ipaddress.ip_address(str(sockaddr[0]))
-            except ValueError:
-                continue
-            if str(address) in seen:
-                continue
-            seen.add(str(address))
-            if ip_is_blocked(address):
-                raise UnsafeURLError(
-                    f"Hostname {dns_host!r} resolves to non-public address {address}"
-                )
-            addresses.append(address)
+        addresses = _resolve_public_addresses(dns_host, port, allow_unresolved=False)
         if not addresses:
             raise URLResolutionError(f"Hostname {dns_host!r} resolved to no usable address")
         literal = addresses[0]
@@ -450,9 +462,9 @@ def resolve_public_url(url: str) -> ResolvedPublicURL:
         )
 
     ip_authority = f"[{literal}]" if isinstance(literal, ipaddress.IPv6Address) else str(literal)
-    if parsed.port is not None:
-        ip_authority = f"{ip_authority}:{parsed.port}"
-        host_authority = f"{host_authority}:{parsed.port}"
+    if port is not None:
+        ip_authority = f"{ip_authority}:{port}"
+        host_authority = f"{host_authority}:{port}"
     userinfo = ""
     if "@" in parsed.netloc:
         userinfo = f"{parsed.netloc.rsplit('@', 1)[0]}@"
@@ -543,6 +555,17 @@ def redact_deployment_secret_values(
     return _redact_value_variants(value, variants)
 
 
+def _unique_redacted_key(redacted_key: Any, existing: Mapping[Any, Any]) -> Any:
+    if redacted_key not in existing:
+        return redacted_key
+    suffix = 2
+    candidate = f"{redacted_key}#{suffix}"
+    while candidate in existing:
+        suffix += 1
+        candidate = f"{redacted_key}#{suffix}"
+    return candidate
+
+
 def _redact_value_variants(value: Any, variants: tuple[str, ...]) -> tuple[Any, int]:
     if isinstance(value, Mapping):
         redacted: dict[Any, Any] = {}
@@ -552,28 +575,19 @@ def _redact_value_variants(value: Any, variants: tuple[str, ...]) -> tuple[Any, 
             if isinstance(key, str):
                 redacted_key, key_count = _redact_variants(key, variants)
                 redaction_count += key_count
-                if redacted_key in redacted:
-                    base_key = redacted_key
-                    suffix = 2
-                    while redacted_key in redacted:
-                        redacted_key = f"{base_key}#{suffix}"
-                        suffix += 1
+                redacted_key = _unique_redacted_key(redacted_key, redacted)
             redacted_item, item_count = _redact_value_variants(item, variants)
             redacted[redacted_key] = redacted_item
             redaction_count += item_count
         return redacted, redaction_count
-    if isinstance(value, list):
-        redacted_list_items = [_redact_value_variants(item, variants) for item in value]
-        return (
-            [item for item, _count in redacted_list_items],
-            sum(count for _item, count in redacted_list_items),
-        )
-    if isinstance(value, tuple):
-        redacted_tuple_items = tuple(_redact_value_variants(item, variants) for item in value)
-        return (
-            tuple(item for item, _count in redacted_tuple_items),
-            sum(count for _item, count in redacted_tuple_items),
-        )
+    if isinstance(value, list | tuple):
+        items: list[Any] = []
+        redaction_count = 0
+        for item in value:
+            redacted_item, item_count = _redact_value_variants(item, variants)
+            items.append(redacted_item)
+            redaction_count += item_count
+        return (tuple(items) if isinstance(value, tuple) else items), redaction_count
     if isinstance(value, str):
         return _redact_variants(value, variants)
     return value, 0
@@ -590,6 +604,8 @@ def redact_userinfo_in_text(text: str, *, _secrets_redacted: bool = False) -> st
     """
 
     redacted = text if _secrets_redacted else redact_deployment_secrets(text)
+    if "://" not in redacted:
+        return redacted
     return _URL_IN_TEXT_RE.sub(
         lambda match: match.group(1)
         + redact_userinfo_in_url(match.group(2), _secrets_redacted=True),
@@ -597,12 +613,19 @@ def redact_userinfo_in_text(text: str, *, _secrets_redacted: bool = False) -> st
     )
 
 
-def _is_sensitive_key(key: str) -> bool:
+def _normalize_key(key: str) -> tuple[str, str]:
     lowered = key.lower()
-    normalized = lowered.replace("-", "").replace("_", "")
+    return lowered, lowered.replace("-", "").replace("_", "")
+
+
+def _is_sensitive_parts(lowered: str, normalized: str) -> bool:
     return normalized in _SENSITIVE_EXACT_KEYS or any(
         part in lowered for part in _SENSITIVE_KEY_PARTS
     )
+
+
+def _is_sensitive_key(key: str) -> bool:
+    return _is_sensitive_parts(*_normalize_key(key))
 
 
 def redact_sensitive_mapping(
@@ -642,16 +665,10 @@ def _redact_mapping_key(
     existing: dict[Any, Any],
     variants: tuple[str, ...],
 ) -> Any:
-    redacted_key: Any = key
     if isinstance(key, str):
         redacted_key = _redact_variants(key, variants)[0] if variants else key
-        if redacted_key in existing:
-            base_key = redacted_key
-            suffix = 2
-            while redacted_key in existing:
-                redacted_key = f"{base_key}#{suffix}"
-                suffix += 1
-    return redacted_key
+        return _unique_redacted_key(redacted_key, existing)
+    return key
 
 
 def _redact_sensitive_mapping(
@@ -667,9 +684,10 @@ def _redact_sensitive_mapping(
         redacted: dict[Any, Any] = {}
         for key, item in value.items():
             redacted_key = _redact_mapping_key(key, redacted, variants)
-            if _is_sensitive_key(str(key)):
+            lowered, normalized = _normalize_key(key if isinstance(key, str) else str(key))
+            if _is_sensitive_parts(lowered, normalized):
                 redacted[redacted_key] = _REDACTED_VALUE
-            elif _is_secret_container_key(str(key)) and isinstance(item, Mapping):
+            elif normalized in _SECRET_CONTAINER_KEYS and isinstance(item, Mapping):
                 if variants:
                     container_redacted: dict[Any, Any] = {}
                     for inner_key in item:
@@ -688,10 +706,10 @@ def _redact_sensitive_mapping(
                     max_depth=max_depth,
                 )
         return redacted
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         if depth >= max_depth:
             return _REDACTED_VALUE
-        return [
+        items = [
             _redact_sensitive_mapping(
                 item,
                 variants=variants,
@@ -700,18 +718,7 @@ def _redact_sensitive_mapping(
             )
             for item in value
         ]
-    if isinstance(value, tuple):
-        if depth >= max_depth:
-            return _REDACTED_VALUE
-        return tuple(
-            _redact_sensitive_mapping(
-                item,
-                variants=variants,
-                depth=depth + 1,
-                max_depth=max_depth,
-            )
-            for item in value
-        )
+        return tuple(items) if isinstance(value, tuple) else items
     if isinstance(value, str):
         redacted_text = _redact_variants(value, variants)[0] if variants else value
         return redact_userinfo_in_text(redacted_text, _secrets_redacted=True)
@@ -818,12 +825,6 @@ def _redact_path_params(path: str) -> str:
     return "/".join(segments)
 
 
-def _redact_fragment(fragment: str) -> str:
-    if not fragment:
-        return fragment
-    return _REDACTED_VALUE
-
-
 def _strip_userinfo_fallback(url: str) -> str:
     match = _URL_AUTHORITY_RE.match(url)
     if match is None:
@@ -841,7 +842,8 @@ def _redact_malformed_url(url: str) -> str:
     head, query_separator, query = before_fragment.partition("?")
     if query_separator:
         before_fragment = f"{head}?{_redact_query(query)}"
-    return f"{before_fragment}{fragment_separator}{_redact_fragment(fragment)}"
+    redacted_fragment = _REDACTED_VALUE if fragment else fragment
+    return f"{before_fragment}{fragment_separator}{redacted_fragment}"
 
 
 def redact_userinfo_in_url(url: str, *, _secrets_redacted: bool = False) -> str:
@@ -857,7 +859,7 @@ def redact_userinfo_in_url(url: str, *, _secrets_redacted: bool = False) -> str:
     redacted_path = _redact_path_params(parsed.path)
     redacted_params = _redact_query(parsed.params)
     redacted_query = _redact_query(parsed.query)
-    redacted_fragment = _redact_fragment(parsed.fragment)
+    redacted_fragment = _REDACTED_VALUE if parsed.fragment else parsed.fragment
     if (
         not parsed.username
         and not parsed.password
@@ -890,15 +892,15 @@ def redact_userinfo_in_url(url: str, *, _secrets_redacted: bool = False) -> str:
     )
 
 
-def url_host_label(url: str) -> str:
-    """Return the canonical hostname[:non-default-port] URL identity.
-
-    Hostnames are normalized to their lowercase ASCII IDNA form. Equivalent
-    explicit default ports share an identity, while non-default ports remain
-    separate origins for rate limiting and circuit isolation.
-    """
+def _split_url(url: str) -> SplitResult:
     try:
-        parsed = urlparse(url)
+        return urlsplit(url)
+    except ValueError as exc:
+        raise UnsafeURLError("URL is malformed") from exc
+
+
+def _parsed_host_label(parsed: SplitResult) -> str:
+    try:
         raw_host = parsed.hostname
     except ValueError as exc:
         raise UnsafeURLError("URL is malformed") from exc
@@ -919,6 +921,28 @@ def url_host_label(url: str) -> str:
     except ValueError:
         port = None
     scheme = parsed.scheme.lower()
-    if port is None or (scheme, port) in {("http", 80), ("https", 443)}:
+    if port is None or (scheme, port) in _DEFAULT_SCHEME_PORTS:
         return host
     return f"{host}:{port}"
+
+
+def url_host_label(url: str) -> str:
+    """Return the canonical hostname[:non-default-port] URL identity.
+
+    Hostnames are normalized to their lowercase ASCII IDNA form. Equivalent
+    explicit default ports share an identity, while non-default ports remain
+    separate origins for rate limiting and circuit isolation.
+    """
+    return _parsed_host_label(_split_url(url))
+
+
+def canonical_url_key(url: str) -> str:
+    """Return a normalized scheme/host/path/query identity with fragments stripped."""
+    parsed = _split_url(url)
+    return urlunsplit((
+        parsed.scheme.lower(),
+        _parsed_host_label(parsed),
+        parsed.path or "/",
+        parsed.query,
+        "",
+    ))

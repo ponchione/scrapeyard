@@ -131,11 +131,12 @@ class _ZstdDecoder:
         if not data:
             return
         self._seen_data = True
-        for start in range(0, len(data), _ZSTD_SLICE_BYTES):
+        view = memoryview(data)
+        for start in range(0, len(view), _ZSTD_SLICE_BYTES):
             if self._decompressor.eof:
                 self._decompressor = self._factory.decompressobj()
             try:
-                piece = self._decompressor.decompress(data[start:start + _ZSTD_SLICE_BYTES])
+                piece = self._decompressor.decompress(view[start : start + _ZSTD_SLICE_BYTES])
             except _zstandard.ZstdError as exc:
                 raise httpx.DecodingError(str(exc)) from exc
             if piece:

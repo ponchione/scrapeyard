@@ -29,8 +29,8 @@ from scrapeyard.config.schema import PageCacheMode
 from scrapeyard.engine.scrape_models import ScrapeStop
 from scrapeyard.engine.url_guard import (
     active_deployment_secrets,
+    canonical_url_key,
     redact_userinfo_in_url,
-    url_host_label,
 )
 from scrapeyard.models.job import ErrorType
 
@@ -53,7 +53,7 @@ class PageCacheMiss(ScrapeStop):
         self.click_index = click_index
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CachedPage:
     html: str
     final_url: str
@@ -66,17 +66,10 @@ class CachedPage:
 
 def canonical_cache_url(url: str) -> str:
     """Scheme/host/path/query identity of a page; fragments never select content."""
-    parsed = urlsplit(url)
-    return urlunsplit((
-        parsed.scheme.lower(),
-        url_host_label(url),
-        parsed.path or "/",
-        parsed.query,
-        "",
-    ))
+    return canonical_url_key(url)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PageCache:
     """Page cache for one project within ``SCRAPEYARD_PAGE_CACHE_DIR``."""
 
@@ -138,7 +131,7 @@ class PageCache:
         }
         if click_pagination is not None:
             meta["click_pagination"] = click_pagination
-        if _holds_a_secret([html, *_strings(meta)]):
+        if _holds_a_secret([*_strings(meta), html]):
             return False
         html_path, meta_path = self._paths(url, fetcher, click_index)
         html_path.parent.mkdir(parents=True, exist_ok=True)

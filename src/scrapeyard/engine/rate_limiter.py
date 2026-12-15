@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import logging
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 from arq.connections import ArqRedis
 from redis.exceptions import NoScriptError
@@ -16,6 +16,30 @@ from scrapeyard.runtime.metrics import observe_rate_limit_state, observe_rate_li
 
 logger = logging.getLogger(__name__)
 _DEFAULT_LOCAL_RETENTION_SECONDS = 3600.0
+
+
+async def _await_redis(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+class _RedisLuaScript:
+    """Cached Redis Lua script runner with transparent NOSCRIPT reload."""
+
+    __slots__ = ("_redis", "_script", "_sha")
+
+    def __init__(self, redis: ArqRedis, script: str) -> None:
+        self._redis = redis
+        self._script = script
+        self._sha: str | None = None
+
+    async def call(self, numkeys: int, *args: str) -> Any:
+        while True:
+            if self._sha is None:
+                self._sha = await _await_redis(self._redis.script_load(self._script))
+            try:
+                return await _await_redis(self._redis.evalsha(self._sha, numkeys, *args))
+            except NoScriptError:
+                self._sha = None
 
 
 class DomainRateLimiter(Protocol):
@@ -66,11 +90,27 @@ class LocalDomainRateLimiter:
                     )
                     observe_rate_limit_wait("domain", wait)
                     await asyncio.sleep(wait)
+            self._last_request.pop(domain, None)
             self._last_request[domain] = time.monotonic()
         finally:
             domain_lock.release()
             self._domain_users[domain] -= 1
             await await_cleanup(self._notify_state_waiters())
+
+    def _drop_domain(self, domain: str) -> None:
+        self._last_request.pop(domain, None)
+        self._locks.pop(domain, None)
+        self._domain_users.pop(domain, None)
+
+    def _find_idle_eviction_candidate(self) -> str | None:
+        for name in self._last_request:
+            lock = self._locks.get(name)
+            if (lock is None or not lock.locked()) and self._domain_users.get(name, 0) == 0:
+                return name
+        for name, candidate in self._locks.items():
+            if not candidate.locked() and self._domain_users.get(name, 0) == 0:
+                return name
+        return None
 
     async def _acquire_domain_lock(self, domain: str) -> asyncio.Lock:
         while True:
@@ -87,20 +127,12 @@ class LocalDomainRateLimiter:
                         return lock
                 else:
                     if len(self._locks) >= self._max_domains:
-                        idle = [
-                            (self._last_request.get(name, float("-inf")), name, candidate)
-                            for name, candidate in self._locks.items()
-                            if not candidate.locked()
-                            and self._domain_users.get(name, 0) == 0
-                        ]
-                        if not idle:
+                        evicted = self._find_idle_eviction_candidate()
+                        if evicted is None:
                             observe_rate_limit_state("domain", "saturated")
                             await self._state_condition.wait()
                             continue
-                        _last_request, evicted, _candidate = min(idle)
-                        self._last_request.pop(evicted, None)
-                        self._locks.pop(evicted, None)
-                        self._domain_users.pop(evicted, None)
+                        self._drop_domain(evicted)
                         observe_rate_limit_state("domain", "evicted")
                     lock = asyncio.Lock()
                     self._locks[domain] = lock
@@ -121,25 +153,23 @@ class LocalDomainRateLimiter:
             return
         self._last_prune_at = now
         cutoff = now - self._retention_seconds
-        for domain, last_request in list(self._last_request.items()):
+        expired: list[str] = []
+        for domain, last_request in self._last_request.items():
+            if last_request > cutoff:
+                break
             lock = self._locks.get(domain)
-            if (
-                last_request <= cutoff
-                and (lock is None or not lock.locked())
-                and self._domain_users.get(domain, 0) == 0
-            ):
-                self._last_request.pop(domain, None)
-                self._locks.pop(domain, None)
-                self._domain_users.pop(domain, None)
-                observe_rate_limit_state("domain", "expired")
+            if (lock is None or not lock.locked()) and self._domain_users.get(domain, 0) == 0:
+                expired.append(domain)
+        for domain in expired:
+            self._drop_domain(domain)
+            observe_rate_limit_state("domain", "expired")
         for domain, lock in list(self._locks.items()):
             if (
                 domain not in self._last_request
                 and not lock.locked()
                 and self._domain_users.get(domain, 0) == 0
             ):
-                self._locks.pop(domain, None)
-                self._domain_users.pop(domain, None)
+                self._drop_domain(domain)
                 observe_rate_limit_state("domain", "expired")
 
 
@@ -203,32 +233,16 @@ return {0, remaining_ms}
 """
 
     def __init__(self, redis: ArqRedis) -> None:
-        self._redis = redis
-        self._script_sha: str | None = None
-
-    async def _ensure_script(self) -> str:
-        """Load the Lua script into Redis (cached after first call)."""
-        if self._script_sha is None:
-            self._script_sha = await self._redis.script_load(self._LUA_ACQUIRE)
-        return self._script_sha
+        self._script = _RedisLuaScript(redis, self._LUA_ACQUIRE)
 
     async def acquire(self, domain: str, min_interval: float) -> None:
         if min_interval <= 0:
             return
         key = f"scrapeyard:rate:{domain}"
         ttl = max(int(min_interval) + 1, 2)
-        sha = await self._ensure_script()
 
         while True:
-            try:
-                eval_result = self._redis.evalsha(
-                    sha, 1, key, str(min_interval), str(ttl),
-                )
-                result = await eval_result if inspect.isawaitable(eval_result) else eval_result
-            except NoScriptError:
-                self._script_sha = None
-                sha = await self._ensure_script()
-                continue
+            result = await self._script.call(1, key, str(min_interval), str(ttl))
             acquired = int(result[0])
             if acquired:
                 return

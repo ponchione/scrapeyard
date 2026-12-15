@@ -37,7 +37,8 @@ def glob_matches(parts: tuple[str, ...], text: str) -> bool:
     ):
         return False
     position, end = len(first), len(text) - len(last)
-    for part in parts[1:-1]:
+    for idx in range(1, len(parts) - 1):
+        part = parts[idx]
         index = text.find(part, position, end)
         if index < 0:
             return False
@@ -45,7 +46,7 @@ def glob_matches(parts: tuple[str, ...], text: str) -> bool:
     return True
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SubrequestFilter:
     """Decide which browser subrequests of one target are aborted before sending."""
 

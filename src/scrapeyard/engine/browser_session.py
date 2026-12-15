@@ -9,14 +9,14 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
 from contextvars import copy_context
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import httpx
 from camoufox.async_api import AsyncCamoufox
 from scrapling import PlayWrightFetcher
 from scrapling.engines.camo import CamoufoxEngine
 from scrapling.engines.pw import PlaywrightEngine
-from scrapling.engines.toolbelt.custom import Response, StatusText
+from scrapling.engines.toolbelt.custom import StatusText
 
 from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.common.budgets import BudgetExceeded, RunBudget
@@ -31,11 +31,14 @@ from scrapeyard.engine.scrape_models import (
     ClickPaginationSpec,
     ClickSnapshot,
     ScrapeStop,
+    build_html_response,
+    utf8_byte_length,
 )
 from scrapeyard.engine.url_guard import UnsafeURLError, URLResolutionError, assert_public_url
 from scrapeyard.engine.url_verdicts import assert_public_url_in_run
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 # In-page check interval while waiting for a clicked page to render different items.
 _CLICK_CHANGE_POLL_MS = 50
@@ -151,30 +154,24 @@ def _chain_root(request: Any) -> Any:
 class _ReleasedRoute:
     """Apply the run budget and asset cache at the existing guard's continue boundary."""
 
-    def __init__(
-        self,
-        route: Any,
-        reserve: Callable[[Any], Awaitable[None]],
-        on_abort: Callable[[Any], None],
-        cached: Callable[[Any], CachedAsset | None],
-    ) -> None:
+    __slots__ = ("_route", "_state", "request")
+
+    def __init__(self, route: Any, state: _FetchState) -> None:
         self._route = route
-        self._reserve = reserve
-        self._on_abort = on_abort
-        self._cached = cached
+        self._state = state
         self.request = route.request
 
     async def abort(self, *args: Any, **kwargs: Any) -> None:
-        self._on_abort(self.request)
+        self._state.observe_abort(self.request)
         await self._route.abort(*args, **kwargs)
 
     async def continue_(self, **kwargs: Any) -> None:
-        asset = self._cached(self.request)
+        asset = self._state.cached_asset(self.request)
         if asset is not None:
             # Every guard admitted the request; answer it without the network.
             await self._route.fulfill(status=asset.status, headers=asset.headers, body=asset.body)
             return
-        await self._reserve(self.request)
+        await self._state.reserve(self.request)
         await self._route.continue_(**kwargs)
 
 
@@ -283,6 +280,12 @@ class _FetchState:
         self.page: Any = None
         self._page_close_lock = asyncio.Lock()
         self._closed_pages: set[int] = set()
+        self._listeners: tuple[tuple[str, Callable[[Any], None]], ...] = (
+            ("request", self.observe_request),
+            ("response", self.observe_response),
+            ("requestfinished", self.observe_finished),
+            ("requestfailed", self.release_chain),
+        )
 
     async def reserve(self, request: Any) -> None:
         if self.budget is not None:
@@ -322,19 +325,17 @@ class _FetchState:
             if self.traffic is not None:
                 self.traffic.request(request.url, self.site, request.resource_type)
 
-    def observe_failed(self, request: Any) -> None:
-        self.release_chain(request)
-
     def _record_received(self, request: Any, sized: asyncio.Future[int]) -> None:
         self.sizing.discard(sized)
         if self.traffic is not None and not sized.cancelled() and sized.exception() is None:
             self.traffic.received(request.url, self.site, sized.result(), request.resource_type)
 
     def observe_response(self, response: Any) -> None:
+        if response.request in self.served:
+            self.served.discard(response.request)
+            return
         if response.status not in _REDIRECT_STATUSES:
             self.release_chain(response.request)
-        if response.request in self.served:
-            return
         if self.assets is not None and self.assets.wants(self.site, response):
             stored = asyncio.ensure_future(self.assets.store(self.site, response))
             self.storing.add(stored)
@@ -365,16 +366,12 @@ class _FetchState:
             self._closed_pages.add(page_id)
 
     def attach_listeners(self) -> None:
-        self.context.on("request", self.observe_request)
-        self.context.on("response", self.observe_response)
-        self.context.on("requestfinished", self.observe_finished)
-        self.context.on("requestfailed", self.observe_failed)
+        for event, handler in self._listeners:
+            self.context.on(event, handler)
 
     def detach_listeners(self) -> None:
-        self.context.remove_listener("request", self.observe_request)
-        self.context.remove_listener("response", self.observe_response)
-        self.context.remove_listener("requestfinished", self.observe_finished)
-        self.context.remove_listener("requestfailed", self.observe_failed)
+        for event, handler in self._listeners:
+            self.context.remove_listener(event, handler)
 
     async def settle_background_tasks(self) -> None:
         if self.sizing or self.storing:
@@ -510,7 +507,7 @@ class BrowserSession:
         }""", budget.remaining_fetched_bytes)
         content = captured["html"]
         await budget.consume_fetched_bytes(
-            len(content.encode("utf-8")) if content is not None else captured["bytes"],
+            utf8_byte_length(content) if content is not None else captured["bytes"],
         )
         assert content is not None
         return cast(str, content)
@@ -524,22 +521,35 @@ class BrowserSession:
         final_response: Any,
         *,
         history: list[Any],
+        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Scrapling Response arguments for the current page, other than its HTML."""
+        if cached_headers is None:
+            cookies, headers, request_headers = await asyncio.gather(
+                context.cookies(),
+                first_response.all_headers(),
+                first_response.request.all_headers(),
+            )
+        else:
+            cookies = await context.cookies()
+            headers, request_headers = cached_headers
+            headers = dict(headers)
+            request_headers = dict(request_headers)
         return {
             "url": page.url,
             "status": final_response.status,
             "reason": final_response.status_text or StatusText.get(final_response.status),
             "encoding": "",
-            "cookies": {cookie["name"]: cookie["value"] for cookie in await context.cookies()},
-            "headers": await first_response.all_headers(),
-            "request_headers": await first_response.request.all_headers(),
+            "cookies": {cookie["name"]: cookie["value"] for cookie in cookies},
+            "headers": headers,
+            "request_headers": request_headers,
             "history": history,
             **engine.adaptor_arguments,
         }
 
-    async def _snapshot_response(
+    async def _capture_snapshot(
         self,
+        builder: Callable[[str, dict[str, Any]], _T],
         page: Any,
         context: Any,
         engine: Any,
@@ -548,46 +558,39 @@ class BrowserSession:
         budget: RunBudget | None,
         *,
         history: list[Any],
-    ) -> Response:
+        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
+    ) -> _T:
         content = await self._capture_html(page, budget)
         response_kwargs = await self._response_kwargs(
-            page, context, engine, first_response, final_response, history=history,
+            page,
+            context,
+            engine,
+            first_response,
+            final_response,
+            history=history,
+            cached_headers=cached_headers,
         )
-        # Parsing takes about 14 ms per MiB; off the event loop, as basic pages are.
+        # Parsing and compression are CPU-bound; keep them off the event loop.
         return await run_thread_work(
-            _html_response, content, response_kwargs, run_budget=budget,
-        )
-
-    async def _click_snapshot(
-        self,
-        page: Any,
-        context: Any,
-        engine: Any,
-        first_response: Any,
-        final_response: Any,
-        budget: RunBudget | None,
-    ) -> ClickSnapshot:
-        content = await self._capture_html(page, budget)
-        response_kwargs = await self._response_kwargs(
-            page, context, engine, first_response, final_response, history=[],
-        )
-        # Compress off the event loop; extraction parses the page later, in a thread.
-        return await run_thread_work(
-            ClickSnapshot.capture, content, response_kwargs, run_budget=budget,
+            builder, content, response_kwargs, run_budget=budget,
         )
 
     @staticmethod
     def _locator_query(query: str, selector_type: str) -> str:
         return f"xpath={query}" if selector_type == "xpath" else query
 
-    async def _next_is_available(self, page: Any, spec: ClickPaginationSpec) -> bool:
+    async def _next_control(self, page: Any, spec: ClickPaginationSpec) -> Any | None:
         candidates = page.locator(self._locator_query(spec.next_query, spec.next_type))
         if await candidates.count() == 0:
-            return False
+            return None
         control = candidates.first
-        if not await control.is_visible() or not await control.is_enabled():
-            return False
-        return bool(await control.get_attribute("aria-disabled") != "true")
+        if (
+            not await control.is_visible()
+            or not await control.is_enabled()
+            or await control.get_attribute("aria-disabled") == "true"
+        ):
+            return None
+        return control
 
     @staticmethod
     async def _item_fingerprint(page: Any, spec: ClickPaginationSpec) -> tuple[int, str]:
@@ -647,6 +650,8 @@ class BrowserSession:
         that keeps changing, or cannot be observed, waits the full time, as it
         did before.
         """
+        if wait_ms <= 0:
+            return
         if wait_ms <= _CLICK_SETTLE_QUIET_MS:
             await page.wait_for_timeout(wait_ms)
             return
@@ -707,6 +712,7 @@ class BrowserSession:
         spec: ClickPaginationSpec,
         *,
         allow_unresolved_dns: bool = True,
+        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
     ) -> ClickPaginationResult:
         # Page requests in flight, so the post-click wait can tell when the
         # rendered page is still loading content.
@@ -733,6 +739,7 @@ class BrowserSession:
                 spec,
                 in_flight,
                 allow_unresolved_dns=allow_unresolved_dns,
+                cached_headers=cached_headers,
             )
         finally:
             for event, listener in listeners:
@@ -750,6 +757,7 @@ class BrowserSession:
         in_flight: set[Any],
         *,
         allow_unresolved_dns: bool = True,
+        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
     ) -> ClickPaginationResult:
         pages: list[ClickSnapshot] = []
         previous = await self._item_fingerprint(page, spec)
@@ -759,7 +767,8 @@ class BrowserSession:
         for _ in range(spec.max_pages - 1):
             if budget is not None:
                 budget.check_deadline()
-            if not await self._next_is_available(page, spec):
+            control = await self._next_control(page, spec)
+            if control is None:
                 return ClickPaginationResult(pages=pages, stop_reason="exhausted")
             try:
                 # Each clicked page is a top-level page for the domain guard.
@@ -769,7 +778,6 @@ class BrowserSession:
                     pages=pages, stop_reason=stop.pagination_stop_reason, stop_detail=str(stop),
                 )
             try:
-                control = page.locator(self._locator_query(spec.next_query, spec.next_type)).first
                 await self._activate_control(control, timeout_ms)
                 changed = await self._wait_for_changed_items(
                     page, spec, previous, timeout_ms, budget,
@@ -805,12 +813,28 @@ class BrowserSession:
                 return ClickPaginationResult(pages=pages, stop_reason="repeated_page")
             seen.add(current)
             previous = current
+            if cached_headers is None:
+                headers, request_headers = await asyncio.gather(
+                    first_response.all_headers(),
+                    first_response.request.all_headers(),
+                )
+                cached_headers = (headers, request_headers)
             pages.append(
-                await self._click_snapshot(
-                    page, context, engine, first_response, final_response, budget,
+                await self._capture_snapshot(
+                    ClickSnapshot.capture,
+                    page,
+                    context,
+                    engine,
+                    first_response,
+                    final_response,
+                    budget,
+                    history=[],
+                    cached_headers=cached_headers,
                 )
             )
-        stop_reason = "max_pages" if await self._next_is_available(page, spec) else "exhausted"
+        stop_reason = (
+            "max_pages" if await self._next_control(page, spec) is not None else "exhausted"
+        )
         return ClickPaginationResult(pages=pages, stop_reason=stop_reason)
 
     def _build_engine(
@@ -836,12 +860,7 @@ class BrowserSession:
             self.routed_requests += 1
             try:
                 wrapped = (
-                    _ReleasedRoute(
-                        route,
-                        state.reserve,
-                        state.observe_abort,
-                        state.cached_asset,
-                    )
+                    _ReleasedRoute(route, state)
                     if state.budget is not None or state.assets is not None
                     else route
                 )
@@ -919,7 +938,8 @@ class BrowserSession:
                     await page.wait_for_load_state("networkidle")
             except Exception:
                 logger.info("Optional browser selector wait did not complete")
-        await page.wait_for_timeout(engine.wait)
+        if engine.wait and engine.wait > 0:
+            await page.wait_for_timeout(engine.wait)
         if state.route_error is not None:
             raise state.route_error
         final_response = final_response or first_response
@@ -939,7 +959,8 @@ class BrowserSession:
         *,
         allow_unresolved_dns: bool = True,
     ) -> Any:
-        response = await self._snapshot_response(
+        response = await self._capture_snapshot(
+            build_html_response,
             page,
             state.context,
             engine,
@@ -958,6 +979,7 @@ class BrowserSession:
                 state.budget,
                 click_spec,
                 allow_unresolved_dns=allow_unresolved_dns,
+                cached_headers=(response.headers, response.request_headers),
             )
             if state.route_error is not None:
                 raise state.route_error
@@ -1059,7 +1081,3 @@ class BrowserSession:
             raise
         finally:
             await self._teardown_fetch(state, guard, fetch_error)
-
-
-def _html_response(html: str, response_kwargs: dict[str, Any]) -> Response:
-    return Response(text=html, body=b"", **response_kwargs)

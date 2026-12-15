@@ -184,7 +184,7 @@ def extract_selectors_strict(
             key_size = (
                 serialized_key_sizes[name]
                 if serialized_key_sizes is not None and name in serialized_key_sizes
-                else _json_string_serialized_size(name)
+                else _json_key_serialized_size(name)
             )
             reserve_output_bytes(key_size + 1 + int(bool(result)))
         result[name] = extract_selector_value_strict(
@@ -222,17 +222,23 @@ def extract_selector_value_strict(
         adaptive_save=adaptive_save,
         adaptive_relocate=adaptive_relocate,
     )
+    if not elements:
+        return None
     transforms = _transform_pipeline(transform_str, transform_cache) if transform_str else []
     texts: list[str] = []
     for element in elements:
-        text = _element_text(element)
-        transformed = apply_transforms(text, transforms) if transforms else text
+        text = element_text_content(element)
+        if transforms:
+            transformed = apply_transforms(text, transforms)
+        else:
+            checked_selector_value_size(text)
+            transformed = text
         if reserve_output_bytes is not None:
             reserve_output_bytes(_json_string_serialized_size(transformed))
         texts.append(transformed)
     if reserve_output_bytes is not None and len(texts) > 1:
         reserve_output_bytes(len(texts) + 1)
-    return _collapse_selector_values(texts)
+    return texts[0] if len(texts) == 1 else texts
 
 
 def _transform_pipeline(
@@ -253,12 +259,15 @@ def _json_string_serialized_size(value: str) -> int:
     return len(encode_basestring_ascii(value))
 
 
-def _collapse_selector_values(texts: list[str]) -> Any:
-    if not texts:
-        return None
-    if len(texts) == 1:
-        return texts[0]
-    return texts
+@lru_cache(maxsize=512)
+def _cached_json_string_size(value: str) -> int:
+    return len(encode_basestring_ascii(value))
+
+
+def _json_key_serialized_size(name: str) -> int:
+    if len(name) <= 128:
+        return _cached_json_string_size(name)
+    return _json_string_serialized_size(name)
 
 
 def _unpack_selector(selector: SelectorValue) -> tuple[str, SelectorType, str | None]:
@@ -484,10 +493,3 @@ def _select_elements(
             field_name=field_name,
             original_exception=exc,
         ) from exc
-
-
-def _element_text(element: object) -> str:
-    """Extract text from a Scrapling element."""
-    text = element_text_content(element)
-    checked_selector_value_size(text)
-    return text

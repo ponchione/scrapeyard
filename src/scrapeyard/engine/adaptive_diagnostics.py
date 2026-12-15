@@ -33,13 +33,3 @@ def log_adaptive_selector_gap(target: TargetConfig, data: list[dict[str, Any]]) 
             redact_userinfo_in_url(target.url),
             ",".join(missing),
         )
-
-
-def has_extracted_value(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, list | tuple | set):
-        return any(has_extracted_value(item) for item in value)
-    return True

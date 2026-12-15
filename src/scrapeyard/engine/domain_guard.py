@@ -8,7 +8,7 @@ State is shared across workers and runs through Redis when available.
 
 from __future__ import annotations
 
-import inspect
+import heapq
 import re
 import time
 from collections import OrderedDict
@@ -20,8 +20,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
 from arq.connections import ArqRedis
-from redis.exceptions import NoScriptError
 
+from scrapeyard.engine.rate_limiter import _await_redis, _RedisLuaScript
 from scrapeyard.engine.scrape_models import ScrapeStop
 from scrapeyard.engine.url_guard import canonical_url_origin, url_host_label
 from scrapeyard.models.job import ErrorType
@@ -84,7 +84,7 @@ class DomainCooldownActive(ScrapeStop):
         self.remaining_seconds = remaining_seconds
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DomainGuardStatus:
     host: str
     day: str
@@ -140,19 +140,22 @@ class LocalDomainGuard:
         self._max_domains = max_domains
         self._pages: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._cooldowns: dict[str, float] = {}
+        self._cooldown_heap: list[tuple[float, str]] = []
         self._last_day: str | None = None
 
     def _prune_stale_days(self, today: str) -> None:
         if self._last_day == today:
             return
         self._last_day = today
-        for key in [key for key in self._pages if key[1] != today]:
-            self._pages.pop(key, None)
+        self._pages.clear()
 
     def _prune_expired_cooldowns(self, now: float) -> None:
-        for host, until in list(self._cooldowns.items()):
-            if until <= now:
-                self._cooldowns.pop(host, None)
+        heap = self._cooldown_heap
+        cooldowns = self._cooldowns
+        while heap and heap[0][0] <= now:
+            until, host = heapq.heappop(heap)
+            if cooldowns.get(host) == until:
+                del cooldowns[host]
 
     async def consume_page(self, host: str, limit: int) -> int:
         today = self._day()
@@ -186,10 +189,16 @@ class LocalDomainGuard:
         now = self._clock()
         if host not in self._cooldowns and len(self._cooldowns) >= self._max_domains:
             self._prune_expired_cooldowns(now)
-            while len(self._cooldowns) >= self._max_domains:
-                soonest = min(self._cooldowns, key=self._cooldowns.__getitem__)
-                self._cooldowns.pop(soonest, None)
-        self._cooldowns[host] = now + seconds
+            while len(self._cooldowns) >= self._max_domains and self._cooldown_heap:
+                until, soonest = heapq.heappop(self._cooldown_heap)
+                if self._cooldowns.get(soonest) == until:
+                    del self._cooldowns[soonest]
+        until = now + seconds
+        self._cooldowns[host] = until
+        heapq.heappush(self._cooldown_heap, (until, host))
+        if len(self._cooldown_heap) > max(64, 2 * len(self._cooldowns)):
+            self._cooldown_heap = [(exp, name) for name, exp in self._cooldowns.items()]
+            heapq.heapify(self._cooldown_heap)
 
     async def status(self, host: str) -> DomainGuardStatus:
         day = self._day()
@@ -203,8 +212,8 @@ class LocalDomainGuard:
 
     async def clear(self, host: str) -> None:
         self._cooldowns.pop(host, None)
-        for key in [key for key in self._pages if key[0] == host]:
-            self._pages.pop(key, None)
+        if self._last_day is not None:
+            self._pages.pop((host, self._last_day), None)
 
 
 class RedisDomainGuard:
@@ -228,7 +237,7 @@ return {1, count}
     def __init__(self, redis: ArqRedis, *, day: Callable[[], str] = utc_day) -> None:
         self._redis = redis
         self._day = day
-        self._script_sha: str | None = None
+        self._consume_script = _RedisLuaScript(redis, self._LUA_CONSUME)
 
     @staticmethod
     def _pages_key(host: str, day: str) -> str:
@@ -238,38 +247,26 @@ return {1, count}
     def _cooldown_key(host: str) -> str:
         return f"scrapeyard:domain:cooldown:{host}"
 
-    async def _call(self, value: Any) -> Any:
-        return await value if inspect.isawaitable(value) else value
-
     async def consume_page(self, host: str, limit: int) -> int:
         key = self._pages_key(host, self._day())
-        while True:
-            if self._script_sha is None:
-                self._script_sha = await self._redis.script_load(self._LUA_CONSUME)
-            try:
-                result = await self._call(
-                    self._redis.evalsha(
-                        self._script_sha, 1, key, str(max(limit, 0)), str(_DAY_KEY_TTL_SECONDS),
-                    )
-                )
-            except NoScriptError:
-                self._script_sha = None
-                continue
-            if not int(result[0]):
-                raise DomainDailyLimitReached(host, limit)
-            return int(result[1])
+        result = await self._consume_script.call(
+            1, key, str(max(limit, 0)), str(_DAY_KEY_TTL_SECONDS),
+        )
+        if not int(result[0]):
+            raise DomainDailyLimitReached(host, limit)
+        return int(result[1])
 
     async def cooldown_remaining(self, host: str) -> float:
-        remaining_ms = int(await self._call(self._redis.pttl(self._cooldown_key(host))))
+        remaining_ms = int(await _await_redis(self._redis.pttl(self._cooldown_key(host))))
         return remaining_ms / 1000.0 if remaining_ms > 0 else 0.0
 
     async def start_cooldown(self, host: str, seconds: int) -> None:
         if seconds > 0:
-            await self._call(self._redis.set(self._cooldown_key(host), "1", ex=seconds))
+            await _await_redis(self._redis.set(self._cooldown_key(host), "1", ex=seconds))
 
     async def status(self, host: str) -> DomainGuardStatus:
         day = self._day()
-        raw = await self._call(self._redis.get(self._pages_key(host, day)))
+        raw = await _await_redis(self._redis.get(self._pages_key(host, day)))
         return DomainGuardStatus(
             host=host,
             day=day,
@@ -278,12 +275,12 @@ return {1, count}
         )
 
     async def clear(self, host: str) -> None:
-        await self._call(
+        await _await_redis(
             self._redis.delete(self._cooldown_key(host), self._pages_key(host, self._day()))
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class DomainGuardUsage:
     """Per-run record of guard outcomes, reported in ``run_budget``."""
 
@@ -303,7 +300,7 @@ class DomainGuardUsage:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class RunDomainPolicy:
     """Guard settings and outcomes for one run."""
 
