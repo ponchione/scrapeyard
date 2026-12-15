@@ -205,50 +205,49 @@ sudo scrapeyard-health --dry-run
 
 ### On the first production host
 
-State on 2026-11-25, after 20:03 UTC. Three things can run different code,
+State on 2026-12-15, after 10:58 UTC. Three things can run different code,
 so each is named:
 
-- **Deployed release:** `3c076c0` (`main` after pull requests #71 and #72,
-  WO-S2 and WO-S3), promoted 2026-11-25 20:03 UTC over `69678f0` (WO-S1 and
-  the pull request #70 image refresh, promoted earlier the same day at 12:43
-  UTC) by hand via `scrapeyard-release promote` from rehearsal run
-  45682058526 and linked from `/srv/scrapeyard-releases/current`
-  ([DEPLOYMENT.md](DEPLOYMENT.md#retained-release-artifacts-and-rollback)).
-  Application image `sha256:05f34e57a784…` (`python:3.14.8-slim-bookworm`,
-  archive SHA-256 `cf9ff24c1fc0…`); Redis `redis:7.4.12-bookworm`
-  (`sha256:7631cf0694bd…`) and egress probe `python:3.12.16-slim-bookworm`
-  (`sha256:f4a31709c79e…`) unchanged from `69678f0`. Promoted by hand because
-  pull request #71 added forward-only migration
-  `sql/026_drop_redundant_jobs_project_index.sql`, which `scrapeyard-deploy`
-  refuses (`69678f0` rejects unknown migration `026`, so returning to
-  `69678f0` requires restoring the coordinated pre-promotion backup). The
-  rehearsal rolled back to `57f5439` (`3c076c0~1`, which shares migration
-  `026`), not `69678f0`. The pre-promotion backup is
-  `scrapeyard-backup-20261125T200040Z.tar.zst.age` (59.2 MB, SHA-256
-  `8df97fadfd3d…`, application down 42.5 s), uploaded to the store. After
-  promotion, migration `026` was recorded in `jobs.db.schema_migrations` with
-  `idx_jobs_project` dropped, the host check passed 10 of 10 including the
-  public path and healthchecks.io (`HTTP 200`), authenticated `/health/ready`
-  returned `200`, Redis held its 14 keys, and three witnessed completed jobs
-  and their results read back byte for byte with `200`. Both `3c076c0` and
-  `69678f0` are in the R2 store.
-- **Installed host scripts:** `/usr/local/sbin/scrapeyard-backup`,
-  `scrapeyard-release` and `scrapeyard-health` are byte for byte
-  `security/backup.sh`, `security/manage-release.sh` and
-  `security/health-check.py` of release `7bccba5`, which is also `main` at
-  that commit. Since 2026-10-21 22:26 UTC `scrapeyard-backup` and
-  `scrapeyard-health` are those of `main` at `f0507c6` (pull request #56,
-  bounded maintenance and the 180 s window); the copies before are
-  `/root/scrapeyard-backup.before-bounds` and
-  `/root/scrapeyard-health.before-bounds`. Its first run passed 10 of 10 and
-  pinged healthchecks.io (`HTTP 200`). `/usr/local/sbin/scrapeyard-deploy`
-  and `scrapeyard-release-upload` are `security/deploy-release.sh` and
-  `security/upload-release-r2.sh` of `main`; `scrapeyard-deploy` at
-  `f0507c6`, `scrapeyard-release-upload` at `7f1f3e6`. `scrapeyard-health` was installed by hand from `main` before
-  the release existed; the copy from before `--edge-url` and `--expires` is
-  `/root/scrapeyard-health.before-edge`.
-  `/etc/scrapeyard/backup-upload` is `security/backup-upload-r2.sh` and
-  `/usr/local/sbin/scrapeyard-release-upload` is `security/upload-release-r2.sh`
+- **Deployed release:** `c5d1ae0` (`main` after pull requests #75, #74, and
+  #76: Dec 2026 CVE refresh, repo-wide bug/security/performance/accuracy
+  fixes, and dead-code/module consolidation), promoted 2026-12-15 02:38 UTC
+  over `3c076c0` by the guarded deployment (`scripts/deploy_production.sh` /
+  `scrapeyard-deploy`) from rehearsal run 49441119776 and linked from
+  `/srv/scrapeyard-releases/current`
+  ([DEPLOYMENT.md](DEPLOYMENT.md#guarded-deployment)). Application image
+  `sha256:478fa4c793d8…` (`python:3.14.8-slim-bookworm`,
+  `DEBIAN_SNAPSHOT=20261214T204653Z`, `filelock 4.6.0`, archive SHA-256
+  `f1245f56c56b…`); egress probe updated to `python:3.12.16-alpine3.25`
+  (`sha256:12ac3d9505bf…`); Redis `redis:7.4.12-bookworm`
+  (`sha256:7631cf0694bd…`) unchanged from `3c076c0`. SQLite schema migrations
+  (`sql/001`–`026`) and the `syenc:v1` secret envelope format are unchanged,
+  so `3c076c0` remains the immediate host rollback; the rehearsal rolled back
+  to `7f84005` (`c5d1ae0~1`) because pre-#75 revisions fail the Dec 2026
+  vulnerability scan. The pre-promotion backup is
+  `scrapeyard-backup-20261215T023612Z.tar.zst.age` (75.9 MB, SHA-256
+  `686b5baf2bef…`, application down 40.7 s), uploaded to the R2 store. After
+  promotion, the host check passed 10 of 10 including the public path and
+  healthchecks.io (`HTTP 200`), authenticated `/health/ready` returned `200`,
+  result artifact reconciliation validated all 742 live artifacts (`0`
+  failures), AppArmor `scrapeyard-chromium` enforced on
+  `/usr/local/bin/python3.14`, Redis held 13 keys at promotion (15 keys after
+  the 04:40 UTC scheduled backup, 75.3 MB, down 41.6 s, uploaded), and both
+  `c5d1ae0` and rollback `3c076c0` are in the R2 store. Unused old Docker
+  images (24.49 GB) were pruned before promotion, and seven pre-`3c076c0`
+  retained release directories were removed at 2026-12-15 10:58 UTC (leaving
+  `c5d1ae0` and `3c076c0` on disk, 50.8 GiB / 71% free).
+- **Installed host scripts:** on 2026-12-15 02:21 UTC, before promoting
+  `c5d1ae0`, `/usr/local/sbin/scrapeyard-deploy`, `scrapeyard-release`,
+  `scrapeyard-backup`, and `scrapeyard-release-upload` were updated byte for
+  byte to `security/deploy-release.sh`, `security/manage-release.sh`,
+  `security/backup.sh`, and `security/upload-release-r2.sh` of `main` at
+  `deec5fb` (pull request #74, unchanged at `c5d1ae0`); the previous copies
+  are saved as `/root/scrapeyard-*.before-c5d1ae0`. `/usr/local/sbin/scrapeyard-health`
+  remains `security/health-check.py` of `main` at `f0507c6` (pull request #56;
+  functionally identical at `c5d1ae0`; earlier copies are
+  `/root/scrapeyard-health.before-bounds` and
+  `/root/scrapeyard-health.before-edge`). `/etc/scrapeyard/backup-upload`
+  remains `security/backup-upload-r2.sh`
   ([DEPLOYMENT.md](DEPLOYMENT.md#the-first-production-hosts-store)).
 - **Host runtime and tunnel (pull request #58):** since 2026-11-02 about
   14:03 UTC, Docker 29.9.2, containerd.io 2.4.2 (runc 1.5.2) and Compose
