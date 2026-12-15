@@ -38,11 +38,14 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 TRIVY_CACHE="$(docker volume create)"
 trap 'docker volume rm --force "$TRIVY_CACHE" >/dev/null 2>&1 || true' EXIT
 
+# Generate the CycloneDX SBOM concurrently while Trivy warms its DB on tiny
+# dependency images and inspects repo config, then scan the app image itself.
 docker run --rm \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v "$OUTPUT_DIR:/out" \
   "$SYFT_IMAGE" \
-  "docker:$IMAGE" -o cyclonedx-json=/out/sbom.cdx.json
+  "docker:$IMAGE" -o cyclonedx-json=/out/sbom.cdx.json &
+syft_pid=$!
 
 # scan_vulnerabilities IMAGE REPORT [EXCEPTIONS]
 scan_vulnerabilities() {
@@ -70,11 +73,11 @@ scan_vulnerabilities() {
     "$image"
 }
 
-scan_vulnerabilities "$IMAGE" vulnerabilities.json
+scan_status=0
 index=0
 for image in "${DEPENDENCY_IMAGES[@]}"; do
   index=$((index + 1))
-  scan_vulnerabilities "$image" "vulnerabilities-dependency-$index.json" "$DEPENDENCY_EXCEPTIONS"
+  scan_vulnerabilities "$image" "vulnerabilities-dependency-$index.json" "$DEPENDENCY_EXCEPTIONS" || scan_status=1
 done
 
 docker run --rm \
@@ -87,7 +90,14 @@ docker run --rm \
   --format json \
   --output /out/configuration.json \
   --exit-code 1 \
-  /workspace
+  /workspace || scan_status=1
+
+scan_vulnerabilities "$IMAGE" vulnerabilities.json || scan_status=1
+
+wait "$syft_pid" || scan_status=1
+if [[ "$scan_status" -ne 0 ]]; then
+  exit "$scan_status"
+fi
 
 python3 - "$OUTPUT_DIR/sbom.cdx.json" <<'PY'
 import json

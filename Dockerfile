@@ -18,6 +18,10 @@ COPY scripts/check_packaging_toolchain.py scripts/check_packaging_toolchain.py
 RUN python scripts/check_packaging_toolchain.py
 COPY pyproject.toml poetry.lock ./
 RUN poetry export --only main -f requirements.txt -o requirements.txt
+COPY README.md ./
+COPY src/ src/
+COPY sql/ sql/
+RUN poetry build --format wheel --output /build/dist
 
 # Runtime inputs are immutable or explicitly recorded in OCI labels/SBOM.
 FROM ${PYTHON_IMAGE} AS runtime
@@ -105,6 +109,19 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
         libgtk-3-0 \
         unzip \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libbrotli1)" ge 1.0.9-2+deb12u1 \
+    # Overlap external archive downloads with pip and Playwright browser installs.
+    && { curl --fail --silent --show-error --location --retry 3 \
+            --output /tmp/node.tar.gz \
+            "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" & \
+        node_pid=$!; \
+        curl --fail --silent --show-error --location --retry 3 \
+            --output /tmp/camoufox.zip \
+            "https://github.com/daijro/camoufox/releases/download/v${CAMOUFOX_BROWSER_VERSION}-${CAMOUFOX_BROWSER_RELEASE}/camoufox-${CAMOUFOX_BROWSER_VERSION}-${CAMOUFOX_BROWSER_RELEASE}-lin.x86_64.zip" & \
+        camoufox_pid=$!; \
+        curl --fail --silent --show-error --location --retry 3 \
+            --output /tmp/ublock-origin.xpi \
+            "https://addons.mozilla.org/firefox/downloads/file/${UBO_FILE_ID}/ublock_origin-${UBO_VERSION}.xpi" & \
+        ubo_pid=$!; } \
     && pip install --no-cache-dir --upgrade "pip==${PIP_VERSION}" \
     && pip install --no-cache-dir --only-binary=:all: -r requirements.txt \
     # indexed-zstd 1.7.2 (fpgen, Camoufox's fingerprints) grafts AlmaLinux
@@ -122,9 +139,7 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     && mkdir -p \
         /data/db /data/results /data/adaptive /data/logs \
         "${PLAYWRIGHT_BROWSERS_PATH}" "${XDG_CACHE_HOME}/camoufox" \
-    && curl --fail --location --retry 3 \
-        --output /tmp/node.tar.gz \
-        "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
+    && wait "${node_pid}" \
     && echo "${NODE_SHA256}  /tmp/node.tar.gz" | sha256sum --check --strict \
     && mkdir -p "$(dirname "${PLAYWRIGHT_NODEJS_PATH}")" \
     && tar -xzf /tmp/node.tar.gz --no-same-owner --strip-components=2 \
@@ -140,16 +155,12 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     done \
     && python -m playwright install --with-deps --no-shell chromium \
     && python -m rebrowser_playwright install --no-shell chromium \
-    && curl --fail --location --retry 3 \
-        --output /tmp/camoufox.zip \
-        "https://github.com/daijro/camoufox/releases/download/v${CAMOUFOX_BROWSER_VERSION}-${CAMOUFOX_BROWSER_RELEASE}/camoufox-${CAMOUFOX_BROWSER_VERSION}-${CAMOUFOX_BROWSER_RELEASE}-lin.x86_64.zip" \
+    && wait "${camoufox_pid}" \
     && echo "${CAMOUFOX_BROWSER_SHA256}  /tmp/camoufox.zip" | sha256sum --check --strict \
     && camoufox_relative="browsers/official/${CAMOUFOX_BROWSER_VERSION}-${CAMOUFOX_BROWSER_RELEASE}" \
     && mkdir -p "${XDG_CACHE_HOME}/camoufox/${camoufox_relative}" \
     && unzip -q /tmp/camoufox.zip -d "${XDG_CACHE_HOME}/camoufox/${camoufox_relative}" \
-    && curl --fail --location --retry 3 \
-        --output /tmp/ublock-origin.xpi \
-        "https://addons.mozilla.org/firefox/downloads/file/${UBO_FILE_ID}/ublock_origin-${UBO_VERSION}.xpi" \
+    && wait "${ubo_pid}" \
     && echo "${UBO_SHA256}  /tmp/ublock-origin.xpi" | sha256sum --check --strict \
     && mkdir -p "${XDG_CACHE_HOME}/camoufox/addons/UBO" \
     && unzip -q /tmp/ublock-origin.xpi -d "${XDG_CACHE_HOME}/camoufox/addons/UBO" \
@@ -180,13 +191,13 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
         > /usr/share/scrapeyard-os-packages.txt \
     && rm -rf /var/lib/apt/lists/*
 
-COPY src/ src/
 COPY sql/ sql/
-COPY pyproject.toml README.md ./
+COPY --from=builder /build/dist/*.whl /tmp/
 COPY scripts/container-entrypoint.sh /usr/local/bin/scrapeyard-entrypoint
 # Nothing at runtime installs packages, so pip leaves the image after the last
 # install instead of shipping as attack surface and scanner noise.
-RUN pip install --no-cache-dir --no-deps . && \
+RUN pip install --no-cache-dir --no-deps --no-index /tmp/*.whl && \
+    rm -f /tmp/*.whl && \
     python -c 'import importlib.metadata as m, scrapeyard; assert scrapeyard.__version__ == m.version("scrapeyard")' && \
     python -m pip uninstall --yes pip && \
     ! python -c 'import pip' 2>/dev/null && \

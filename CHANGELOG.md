@@ -13,6 +13,32 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
 
 ## Unreleased
 
+### CI & Release Infrastructure
+- **CI, security, and release-rehearsal workflow optimizations:** Profiled all
+  six GitHub Actions workflows and implemented targeted latency, caching, and
+  reliability improvements without weakening any security, supply-chain, browser
+  smoke, recovery, or deployment rehearsal guarantees:
+  - Fixed a `release-rehearsal.yml` re-run failure by dropping `github.run_attempt`
+    from intermediate release artifact names (`release-${{ matrix.role }}` with
+    `overwrite: true`) and parallelizing `zstd -T0` archive compression plus
+    concurrent unpack, checksum, and `release_artifact.py verify` checks.
+  - Hardened `scripts/install_container_runtime.sh` against transient
+    `docker.service` restart failures by writing `daemon.json` before package
+    install, adding a `systemctl reset-failed` and sequential restart retry path,
+    and scoping `apt-get update` to Docker's repository list first with
+    automatic full-update fallback on install failure.
+  - Parallelized `syft` SBOM generation with `trivy` vulnerability and config
+    scans in `scripts/run_container_security_scan.sh`, and parallelized `redis`
+    and `egress-probe` image pulls in `container-security.yml` and
+    `scripts/release_artifact.py` (alongside `hashlib.file_digest` for manifest
+    inventory hashing).
+  - Prebuilt the application wheel in `Dockerfile`'s `builder` stage,
+    overlapped Node/Camoufox/uBlock Origin downloads with `pip` and Playwright
+    installs in `runtime`, unified `ci.yml` Python 3.14 dependency caches,
+    combined workflow `pip install` calls (`--no-shell` Chromium in `quality`),
+    and removed `pathlib` and `site` startup overhead from
+    `test_egress_policy_installer.py` shims.
+
 ### Internal refactoring & cleanup
 - **Wide dead-code removal & consolidation:** Removed verified zero-reference
   dead code, redundant protocol shims, and duplicate unit tests across storage,
