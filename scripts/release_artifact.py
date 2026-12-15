@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,10 +35,8 @@ def inventory(directory: Path) -> dict[str, dict[str, str | int]]:
             raise ValueError(f"release contains a link or special file: {relative}")
         if relative == "manifest.json":
             continue
-        digest = hashlib.sha256()
         with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
+            digest = hashlib.file_digest(stream, "sha256")
         files[relative] = {"sha256": digest.hexdigest(), "mode": stat.S_IMODE(mode)}
     return files
 
@@ -246,9 +245,22 @@ def create(directory: Path, revision: str) -> None:
             )
         )
         images = {"scrapeyard": image}
-        for name in ("redis", "egress-probe"):
-            reference = production["services"][name]["image"]
-            subprocess.run(["docker", "pull", "--quiet", reference], cwd=source, check=True)
+        dependency_refs = {
+            name: production["services"][name]["image"] for name in ("redis", "egress-probe")
+        }
+        with ThreadPoolExecutor(max_workers=len(dependency_refs)) as pool:
+            pulls = {
+                name: pool.submit(
+                    subprocess.run,
+                    ["docker", "pull", "--quiet", reference],
+                    cwd=source,
+                    check=True,
+                )
+                for name, reference in dependency_refs.items()
+            }
+            for future in pulls.values():
+                future.result()
+        for name, reference in dependency_refs.items():
             images[name] = run(
                 "docker", "image", "inspect", "--format", "{{.Id}}", reference, cwd=source
             )

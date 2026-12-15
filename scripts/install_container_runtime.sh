@@ -119,22 +119,69 @@ expect() {
   [[ "$found" == "$pinned" ]] || fail "$what is ${found:-missing}, not the pinned $pinned"
 }
 
+USED_SCOPED_APT_UPDATE=0
+
+update_apt_lists() {
+  local scope="${1:-auto}"
+  local docker_source="" only_parts="" abs_source=""
+  USED_SCOPED_APT_UPDATE=0
+  if [[ "$scope" == "docker" && -d "$APT_DIR/sources.list.d" ]]; then
+    docker_source="$(grep -rlsF "${REPOSITORY#https://}" "$APT_DIR/sources.list.d" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$docker_source" ]]; then
+      only_parts="$(mktemp -d)"
+      abs_source="$(cd "$(dirname "$docker_source")" && printf '%s/%s\n' "$PWD" "$(basename "$docker_source")")"
+      ln -s "$abs_source" "$only_parts/$(basename "$docker_source")"
+      if apt-get update -q -o Acquire::Retries=3 \
+        -o "Dir::Etc::sourcelist=/dev/null" \
+        -o "Dir::Etc::sourceparts=$only_parts" \
+        -o APT::Get::List-Cleanup=0; then
+        rm -rf -- "$only_parts"
+        USED_SCOPED_APT_UPDATE=1
+        return 0
+      fi
+      rm -rf -- "$only_parts"
+    fi
+  fi
+  apt-get update -q -o Acquire::Retries=3
+}
+
+resolve_pinned_packages() {
+  engine_package="$(package_version docker-ce "$DOCKER_VERSION")"
+  client_package="$(package_version docker-ce-cli "$DOCKER_VERSION")"
+  containerd_package="$(package_version containerd.io "$CONTAINERD_VERSION" "$CONTAINERD_PACKAGE_REVISION")"
+  compose_package="$(package_version docker-compose-plugin "$COMPOSE_VERSION")"
+}
+
+install_pinned_packages() {
+  # A runner carries a newer or an older Docker, and the image may hold it.
+  apt-get install -y -q --no-install-recommends --allow-downgrades --allow-change-held-packages \
+    -o Acquire::Retries=3 -o Dpkg::Options::=--force-confold \
+    "docker-ce=$engine_package" "docker-ce-cli=$client_package" \
+    "containerd.io=$containerd_package" "docker-compose-plugin=$compose_package"
+}
+
+restart_container_runtime() {
+  if systemctl restart containerd docker; then
+    return 0
+  fi
+  # Package postinst restarts containerd/docker just before this script runs;
+  # back-to-back restarts can trip StartLimitBurst or a socket handoff race.
+  sleep 2
+  systemctl reset-failed containerd.service docker.service >/dev/null 2>&1 || true
+  if systemctl restart containerd && systemctl restart docker; then
+    return 0
+  fi
+  systemctl status containerd.service docker.service --no-pager >&2 || true
+  journalctl -u containerd.service -u docker.service -n 50 --no-pager >&2 || true
+  fail "failed to restart containerd and docker"
+}
+
 export DEBIAN_FRONTEND=noninteractive
 add_repository
-apt-get update -q -o Acquire::Retries=3
-engine_package="$(package_version docker-ce "$DOCKER_VERSION")"
-client_package="$(package_version docker-ce-cli "$DOCKER_VERSION")"
-containerd_package="$(package_version containerd.io "$CONTAINERD_VERSION" "$CONTAINERD_PACKAGE_REVISION")"
-compose_package="$(package_version docker-compose-plugin "$COMPOSE_VERSION")"
-# A runner carries a newer or an older Docker, and the image may hold it.
-apt-get install -y -q --no-install-recommends --allow-downgrades --allow-change-held-packages \
-  -o Acquire::Retries=3 -o Dpkg::Options::=--force-confold \
-  "docker-ce=$engine_package" "docker-ce-cli=$client_package" \
-  "containerd.io=$containerd_package" "docker-compose-plugin=$compose_package"
 # A release names its images by identifier, and an image has another
 # identifier under containerd's image store than under Docker's classic one.
 # A host keeps the classic store; a new installation of Docker 29 would
-# choose the other, so say it and do not leave it to the runner image.
+# choose the other, so write daemon.json before package install and postinst.
 python3 - "$DOCKER_DIR/daemon.json" <<'PY'
 import json
 import pathlib
@@ -146,7 +193,18 @@ settings.setdefault("features", {})["containerd-snapshotter"] = False
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(settings, indent=2) + "\n")
 PY
-systemctl restart containerd docker
+update_apt_lists docker
+resolve_pinned_packages
+if [[ "$USED_SCOPED_APT_UPDATE" == "1" ]]; then
+  if ! install_pinned_packages; then
+    update_apt_lists full
+    resolve_pinned_packages
+    install_pinned_packages
+  fi
+else
+  install_pinned_packages
+fi
+restart_container_runtime
 for _ in $(seq 1 60); do
   docker version --format '{{.Server.Version}}' > /dev/null 2>&1 && break
   sleep 1

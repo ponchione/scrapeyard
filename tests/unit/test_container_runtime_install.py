@@ -92,11 +92,16 @@ def _pins() -> dict[str, str]:
 
 
 def _run(
-    tmp_path: Path, *, offered: dict[str, tuple[str, ...]] | None = None, **overrides: str
+    tmp_path: Path,
+    *,
+    offered: dict[str, tuple[str, ...]] | None = None,
+    shim_overrides: dict[str, str] | None = None,
+    **overrides: str,
 ) -> tuple[subprocess.CompletedProcess[str], str, Path]:
     shims = tmp_path / "shims"
     shims.mkdir()
-    for name, body in _SHIMS.items():
+    scripts = {**_SHIMS, **(shim_overrides or {})}
+    for name, body in scripts.items():
         shim = shims / name
         shim.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
         shim.chmod(0o755)
@@ -288,3 +293,48 @@ def test_installer_refuses_to_run_without_root(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "run as root" in result.stderr
     assert log == ""
+
+
+def test_installer_retries_systemctl_after_initial_restart_failure(tmp_path: Path) -> None:
+    systemctl_shim = """
+echo "systemctl $*" >> "$SHIM_LOG"
+if [ "$*" = "restart containerd docker" ]; then
+  echo "Job for docker.service failed." >&2
+  exit 1
+fi
+"""
+    result, log, _ = _run(tmp_path, shim_overrides={"systemctl": systemctl_shim})
+
+    assert result.returncode == 0, result.stderr
+    lines = log.splitlines()
+    assert "systemctl restart containerd docker" in lines
+    assert "systemctl reset-failed containerd.service docker.service" in lines
+    assert "systemctl restart containerd" in lines
+    assert "systemctl restart docker" in lines
+    assert (
+        lines.index("systemctl reset-failed containerd.service docker.service")
+        < lines.index("systemctl restart containerd")
+        < lines.index("systemctl restart docker")
+    )
+
+
+def test_installer_falls_back_to_full_apt_update_when_scoped_install_fails(
+    tmp_path: Path,
+) -> None:
+    apt_get_shim = """
+echo "apt-get $*" >> "$SHIM_LOG"
+if [ "${1:-}" = "install" ] && [ ! -f "$SHIM_DIR/install-failed-once" ]; then
+  : > "$SHIM_DIR/install-failed-once"
+  exit 100
+fi
+"""
+    result, log, _ = _run(tmp_path, shim_overrides={"apt-get": apt_get_shim})
+
+    assert result.returncode == 0, result.stderr
+    apt_lines = [line for line in log.splitlines() if line.startswith("apt-get ")]
+    assert len(apt_lines) == 4
+    assert "Dir::Etc::sourcelist=/dev/null" in apt_lines[0]
+    assert apt_lines[1].startswith("apt-get install ")
+    assert apt_lines[2].startswith("apt-get update ")
+    assert "Dir::Etc::sourcelist=" not in apt_lines[2]
+    assert apt_lines[3].startswith("apt-get install ")

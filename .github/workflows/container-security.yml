@@ -45,7 +45,14 @@ jobs:
         run: |
           mapfile -t dependencies < <(docker compose -f docker-compose.yml config --images redis egress-probe)
           test "${#dependencies[@]}" -eq 2
-          for image in "${dependencies[@]}"; do docker pull --quiet "$image"; done
+          pull_pids=()
+          for image in "${dependencies[@]}"; do
+            docker pull --quiet "$image" &
+            pull_pids+=("$!")
+          done
+          for pid in "${pull_pids[@]}"; do
+            wait "$pid"
+          done
           ./scripts/run_container_security_scan.sh scrapeyard:security-scan "${dependencies[@]}"
       - name: Upload bounded security reports
         if: always()
