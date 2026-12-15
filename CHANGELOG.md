@@ -50,10 +50,12 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
   `prune()` in `security/backup.sh` to retain both the newest `KEEP` archives
   and the newest archive of each of the last `KEEP` distinct UTC days, and
   moved pruning after `$UPLOAD_HOOK` succeeds.
-- **Documentation and consumer contract:** Extracted the Eyebox consumer
-  contract to `docs/EYEBOX_CONTRACT.md`, refreshed `docs/DEPLOYMENT.md`,
-  `docs/MONITORING.md`, and `docs/SECRET_STORAGE.md`, and pruned resolved and
-  deferred items from `TECH_DEBT.md`.
+- **Documentation, operational closeout, and `TECH_DEBT.md` removal:**
+  Extracted the Eyebox consumer contract to `docs/EYEBOX_CONTRACT.md`, refreshed
+  `docs/DEPLOYMENT.md`, `docs/MONITORING.md`, and `docs/SECRET_STORAGE.md`,
+  tracked Eyebox production's Cloudflare Access token expiry (`TD-19`), synced
+  off-workstation SOPS recovery for `/etc/scrapeyard/deploy.env` and audited R2
+  `releases/` (`TD-21`), and deleted `TECH_DEBT.md`.
 
 ### CI & Release Infrastructure
 - **CI, container verification, and release-rehearsal structural optimizations (Phase 2):**
