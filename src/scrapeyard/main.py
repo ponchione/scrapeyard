@@ -20,7 +20,7 @@ from starlette.requests import ClientDisconnect
 from scrapeyard import __version__
 from scrapeyard.api.auth import AuthScope, authorize_request, parse_api_credentials
 from scrapeyard.api.dependencies import (
-    RuntimeServices,
+    RuntimeServices as RuntimeServices,
     build_runtime_services,
     close_webhook_dispatcher,
     get_error_store,
@@ -65,6 +65,7 @@ from scrapeyard.queue.reconciliation import (
     start_queued_reconciliation_loop,
 )
 from scrapeyard.queue.running_reconciliation import (
+    recover_stale_running_batch,
     start_running_reconciliation_loop,
 )
 from scrapeyard.queue.terminal_reconciliation import (
@@ -123,29 +124,34 @@ _THREAD_QUIESCE_POLL_SECONDS = 0.05
 _END_PROCESS_MARGIN_SECONDS = 10.0
 _metrics_refresh_lock = asyncio.Lock()
 _metrics_refreshed_at = float("-inf")
-_readiness_probe_executor = ThreadPoolExecutor(
-    max_workers=4,
-    thread_name_prefix="scrapeyard-readiness",
+_readiness_probe_executor: ThreadPoolExecutor | None = None
+_result_storage_probe: SingleFlightSyncProbe[ProbeResult] | None = None
+_disk_probe: SingleFlightSyncProbe[ProbeResult] | None = None
+_metrics_disk_probe: SingleFlightSyncProbe[Any] | None = None
+_metrics_memory_probe: SingleFlightSyncProbe[float] | None = None
+_BACKGROUND_TASK_ATTRS: tuple[tuple[str, str], ...] = (
+    ("cleanup", "cleanup_task"),
+    ("queued_reconciliation", "queued_reconciliation_task"),
+    ("running_reconciliation", "running_reconciliation_task"),
 )
-_readiness_probe_executor_closed = False
-_result_storage_probe: SingleFlightSyncProbe[ProbeResult] = SingleFlightSyncProbe(
-    _readiness_probe_executor
+_BACKGROUND_SERVICE_ATTRS: tuple[tuple[str, str], ...] = (
+    ("worker", "worker_pool"),
+    ("scheduler", "scheduler"),
+    ("cleanup", "cleanup_monitor"),
+    ("webhook", "webhook_dispatcher"),
+    ("queued_reconciliation", "queued_reconciliation_monitor"),
+    ("running_reconciliation", "running_reconciliation_monitor"),
 )
-_disk_probe: SingleFlightSyncProbe[ProbeResult] = SingleFlightSyncProbe(
-    _readiness_probe_executor
-)
-_metrics_disk_probe: SingleFlightSyncProbe[Any] = SingleFlightSyncProbe(
-    _readiness_probe_executor
-)
-_metrics_memory_probe: SingleFlightSyncProbe[float] = SingleFlightSyncProbe(
-    _readiness_probe_executor
-)
+
+
+def _task_is_live(task: Any) -> bool:
+    return task is not None and callable(getattr(task, "done", None)) and not task.done()
 
 
 def _ensure_readiness_probe_executor() -> ThreadPoolExecutor:
-    global _readiness_probe_executor, _readiness_probe_executor_closed
-    global _result_storage_probe, _disk_probe, _metrics_disk_probe, _metrics_memory_probe
-    if _readiness_probe_executor_closed:
+    global _readiness_probe_executor, _result_storage_probe, _disk_probe
+    global _metrics_disk_probe, _metrics_memory_probe
+    if _readiness_probe_executor is None:
         _readiness_probe_executor = ThreadPoolExecutor(
             max_workers=4,
             thread_name_prefix="scrapeyard-readiness",
@@ -154,44 +160,32 @@ def _ensure_readiness_probe_executor() -> ThreadPoolExecutor:
         _disk_probe = SingleFlightSyncProbe(_readiness_probe_executor)
         _metrics_disk_probe = SingleFlightSyncProbe(_readiness_probe_executor)
         _metrics_memory_probe = SingleFlightSyncProbe(_readiness_probe_executor)
-        _readiness_probe_executor_closed = False
     return _readiness_probe_executor
 
 
 def _shutdown_readiness_probe_executor() -> None:
-    global _readiness_probe_executor_closed
-    if _readiness_probe_executor_closed:
+    global _readiness_probe_executor, _result_storage_probe, _disk_probe
+    global _metrics_disk_probe, _metrics_memory_probe
+    if _readiness_probe_executor is None:
         return
     _readiness_probe_executor.shutdown(wait=False, cancel_futures=True)
-    _readiness_probe_executor_closed = True
+    _readiness_probe_executor = None
+    _result_storage_probe = None
+    _disk_probe = None
+    _metrics_disk_probe = None
+    _metrics_memory_probe = None
 
 
 async def _recover_stale_running_jobs() -> None:
     """Fail stale running jobs/runs before workers and scheduler start."""
     settings = get_settings()
-    recovered_at = utc_now()
-    cutoff = recovered_at - timedelta(
-        seconds=settings.workers_running_heartbeat_timeout_seconds
+    await recover_stale_running_batch(
+        job_store=get_job_store(),
+        heartbeat_timeout_seconds=settings.workers_running_heartbeat_timeout_seconds,
+        batch_size=settings.workers_running_reconciliation_batch_size,
+        recovered_at=utc_now(),
+        log=logger,
     )
-    recoveries = await get_job_store().recover_stale_running_jobs(
-        cutoff,
-        recovered_at,
-        limit=settings.workers_running_reconciliation_batch_size,
-    )
-    for recovery in recoveries:
-        logger.warning(
-            "Recovered running state job_id=%s run_id=%s last_heartbeat=%s "
-            "timeout_seconds=%s recovery_action=%s",
-            recovery.job_id,
-            recovery.run_id,
-            (
-                recovery.last_heartbeat_at.isoformat()
-                if recovery.last_heartbeat_at is not None
-                else None
-            ),
-            settings.workers_running_heartbeat_timeout_seconds,
-            recovery.action,
-        )
 
 
 def _ensure_runtime_directories() -> None:
@@ -215,19 +209,16 @@ def _end_process_after_worker_loss(error: BaseException | None) -> None:
     )
 
 
-def _assign_runtime_services(app: FastAPI, services: RuntimeServices) -> None:
+async def _startup_runtime_services(app: FastAPI) -> None:
+    settings = get_settings()
+    job_store = get_job_store()
+    services = build_runtime_services()
     app.state.worker_pool = services.worker_pool
     app.state.scheduler = services.scheduler
     app.state.webhook_dispatcher = services.webhook_dispatcher
     app.state.webhook_outbox_store = services.webhook_outbox_store
-
-
-async def _startup_runtime_services(app: FastAPI) -> None:
-    settings = get_settings()
-    services = build_runtime_services()
-    _assign_runtime_services(app, services)
     await reconcile_terminal_webhook_intents(
-        job_store=get_job_store(),
+        job_store=job_store,
         result_store=services.result_store,
     )
     await services.webhook_dispatcher.startup()
@@ -249,17 +240,15 @@ async def _startup_runtime_services(app: FastAPI) -> None:
         interval_seconds=settings.workers_queued_reconciliation_interval_seconds,
     )
     app.state.queued_reconciliation = await reconcile_stale_queued_jobs(
-        job_store=get_job_store(),
+        job_store=job_store,
         worker_pool=services.worker_pool,
-        queued_claim_timeout_seconds=(
-            settings.workers_queued_claim_timeout_seconds
-        ),
+        queued_claim_timeout_seconds=settings.workers_queued_claim_timeout_seconds,
         batch_size=settings.workers_queued_reconciliation_batch_size,
     )
     queued_monitor.record_success()
     app.state.queued_reconciliation_monitor = queued_monitor
     app.state.running_reconciliation_task = start_running_reconciliation_loop(
-        job_store=get_job_store(),
+        job_store=job_store,
         result_store=services.result_store,
         heartbeat_timeout_seconds=settings.workers_running_heartbeat_timeout_seconds,
         interval_seconds=settings.workers_running_reconciliation_interval_seconds,
@@ -268,14 +257,10 @@ async def _startup_runtime_services(app: FastAPI) -> None:
         monitor=running_monitor,
     )
     app.state.queued_reconciliation_task = start_queued_reconciliation_loop(
-        job_store=get_job_store(),
+        job_store=job_store,
         worker_pool=services.worker_pool,
-        queued_claim_timeout_seconds=(
-            settings.workers_queued_claim_timeout_seconds
-        ),
-        interval_seconds=(
-            settings.workers_queued_reconciliation_interval_seconds
-        ),
+        queued_claim_timeout_seconds=settings.workers_queued_claim_timeout_seconds,
+        interval_seconds=settings.workers_queued_reconciliation_interval_seconds,
         batch_size=settings.workers_queued_reconciliation_batch_size,
         monitor=queued_monitor,
     )
@@ -288,8 +273,8 @@ async def _startup_runtime_services(app: FastAPI) -> None:
     app.state.cleanup_task = start_cleanup_loop(
         services.result_store,
         services.webhook_outbox_store,
-        interval_hours=get_settings().storage_cleanup_interval_seconds / 3600,
-        job_store=get_job_store(),
+        interval_hours=settings.storage_cleanup_interval_seconds / 3600,
+        job_store=job_store,
         error_store=get_error_store(),
         monitor=cleanup_monitor,
     )
@@ -322,8 +307,7 @@ async def _shutdown_runtime_services(
     failures: list[tuple[str, Exception]] = []
 
     def remaining() -> float:
-        value = deadline.remaining
-        return 0.0 if value is None else value
+        return deadline.remaining or 0.0
 
     def record_failure(phase: str, exc: Exception) -> None:
         failures.append((phase, exc))
@@ -338,16 +322,8 @@ async def _shutdown_runtime_services(
         )
         raise error from (failures[0][1] if failures else None)
 
-    background_tasks = (
-        ("cleanup", getattr(app.state, "cleanup_task", None)),
-        (
-            "queued_reconciliation",
-            getattr(app.state, "queued_reconciliation_task", None),
-        ),
-        (
-            "running_reconciliation",
-            getattr(app.state, "running_reconciliation_task", None),
-        ),
+    background_tasks = tuple(
+        (phase, getattr(app.state, attr, None)) for phase, attr in _BACKGROUND_TASK_ATTRS
     )
     for phase, task in background_tasks:
         if task is None:
@@ -357,8 +333,6 @@ async def _shutdown_runtime_services(
             await deadline.run(task)
         except AwaitableCancelled:
             pass
-        except TimeoutError as exc:
-            record_failure(phase, exc)
         except Exception as exc:
             record_failure(phase, exc)
     scheduler = getattr(app.state, "scheduler", None)
@@ -374,13 +348,7 @@ async def _shutdown_runtime_services(
         except Exception as exc:
             record_failure("worker", exc)
 
-    live_owned_phases = [
-        phase
-        for phase, task in background_tasks
-        if task is not None
-        and callable(getattr(task, "done", None))
-        and not task.done()
-    ]
+    live_owned_phases = [phase for phase, task in background_tasks if _task_is_live(task)]
     if worker_pool is not None and bool(
         getattr(worker_pool, "shutdown_pending", False)
     ):
@@ -448,26 +416,11 @@ def _runtime_shutdown_pending(app: FastAPI) -> bool:
 
     if bool(getattr(app.state, "shutdown_pending", False)):
         return True
-    worker_pool = getattr(app.state, "worker_pool", None)
-    if bool(getattr(worker_pool, "shutdown_pending", False)):
-        return True
-    webhook_dispatcher = getattr(app.state, "webhook_dispatcher", None)
-    if bool(getattr(webhook_dispatcher, "shutdown_pending", False)):
-        return True
-    for name in (
-        "cleanup_task",
-        "queued_reconciliation_task",
-        "running_reconciliation_task",
-        "database_close_task",
-    ):
-        task = getattr(app.state, name, None)
-        if (
-            task is not None
-            and callable(getattr(task, "done", None))
-            and not task.done()
-        ):
+    for attr in ("worker_pool", "webhook_dispatcher"):
+        if bool(getattr(getattr(app.state, attr, None), "shutdown_pending", False)):
             return True
-    return False
+    task_attrs = (*(attr for _phase, attr in _BACKGROUND_TASK_ATTRS), "database_close_task")
+    return any(_task_is_live(getattr(app.state, attr, None)) for attr in task_attrs)
 
 
 @asynccontextmanager
@@ -774,26 +727,8 @@ async def _queue_depth_readiness_probe(
 
 def _background_probes() -> dict[str, ProbeResult]:
     return {
-        "worker": probe_background_service(
-            "worker", getattr(app.state, "worker_pool", None)
-        ),
-        "scheduler": probe_background_service(
-            "scheduler", getattr(app.state, "scheduler", None)
-        ),
-        "cleanup": probe_background_service(
-            "cleanup", getattr(app.state, "cleanup_monitor", None)
-        ),
-        "webhook": probe_background_service(
-            "webhook", getattr(app.state, "webhook_dispatcher", None)
-        ),
-        "queued_reconciliation": probe_background_service(
-            "queued_reconciliation",
-            getattr(app.state, "queued_reconciliation_monitor", None),
-        ),
-        "running_reconciliation": probe_background_service(
-            "running_reconciliation",
-            getattr(app.state, "running_reconciliation_monitor", None),
-        ),
+        name: probe_background_service(name, getattr(app.state, attr, None))
+        for name, attr in _BACKGROUND_SERVICE_ATTRS
     }
 
 
@@ -813,30 +748,31 @@ async def health(
     uptime = _health.uptime
     timeout = settings.health_probe_timeout_seconds
     sqlite_names = ("jobs.db", "errors.db", "results_meta.db")
-    project_summary_task = asyncio.create_task(
+    _ensure_readiness_probe_executor()
+    assert _result_storage_probe is not None and _disk_probe is not None
+    (
+        (projects, project_summary_probe),
+        redis_probe,
+        (queue_depths, queue_depth_probe),
+        sqlite_results,
+        artifact_probe,
+        disk_probe,
+    ) = await asyncio.gather(
         _project_summary_readiness_probe(
             enabled=settings.health_include_projects,
             timeout=timeout,
-        )
-    )
-    redis_task = asyncio.create_task(
-        _timed_async_probe("redis", probe_redis(pool), timeout)
-    )
-    queue_depth_task = asyncio.create_task(_queue_depth_readiness_probe(pool, timeout))
-    sqlite_tasks = [
-        asyncio.create_task(_timed_async_probe(name, probe_sqlite(name), timeout))
-        for name in sqlite_names
-    ]
-    _ensure_readiness_probe_executor()
-    artifact_task = asyncio.create_task(
+        ),
+        _timed_async_probe("redis", probe_redis(pool), timeout),
+        _queue_depth_readiness_probe(pool, timeout),
+        asyncio.gather(
+            *(_timed_async_probe(name, probe_sqlite(name), timeout) for name in sqlite_names)
+        ),
         _timed_sync_probe(
             "result storage",
             lambda: probe_result_storage(settings.storage_results_dir),
             timeout,
             _result_storage_probe,
-        )
-    )
-    disk_task = asyncio.create_task(
+        ),
         _timed_sync_probe(
             "disk",
             lambda: probe_disk(
@@ -845,29 +781,15 @@ async def health(
             ),
             timeout,
             _disk_probe,
-        )
-    )
-    await asyncio.gather(
-        project_summary_task,
-        redis_task,
-        queue_depth_task,
-        *sqlite_tasks,
-        artifact_task,
-        disk_task,
+        ),
     )
 
-    projects, project_summary_probe = project_summary_task.result()
-    redis_probe = redis_task.result()
-    queue_depths, queue_depth_probe = queue_depth_task.result()
     if not queue_depth_probe.ok:
         redis_probe = queue_depth_probe
-    sqlite_results = [task.result() for task in sqlite_tasks]
     sqlite_probe = ProbeResult(
         all(result.ok for result in sqlite_results),
         next((result.detail for result in sqlite_results if not result.ok), None),
     )
-    artifact_probe = artifact_task.result()
-    disk_probe = disk_task.result()
     if allowed_projects is not None:
         projects = {
             project: summary
@@ -876,27 +798,18 @@ async def health(
         }
     background_probes = _background_probes()
 
-    dependencies = {
-        "redis": {"ok": redis_probe.ok, "detail": redis_probe.detail},
-        "sqlite": {"ok": sqlite_probe.ok, "detail": sqlite_probe.detail},
-        "sqlite_jobs": {"ok": sqlite_results[0].ok, "detail": sqlite_results[0].detail},
-        "sqlite_errors": {"ok": sqlite_results[1].ok, "detail": sqlite_results[1].detail},
-        "sqlite_results": {"ok": sqlite_results[2].ok, "detail": sqlite_results[2].detail},
-        "result_storage": {"ok": artifact_probe.ok, "detail": artifact_probe.detail},
-        "disk": {"ok": disk_probe.ok, "detail": disk_probe.detail},
-        "project_summary": {
-            "ok": project_summary_probe.ok,
-            "detail": project_summary_probe.detail,
-        },
+    dep_probes = {
+        "redis": redis_probe,
+        "sqlite": sqlite_probe,
+        "sqlite_jobs": sqlite_results[0],
+        "sqlite_errors": sqlite_results[1],
+        "sqlite_results": sqlite_results[2],
+        "result_storage": artifact_probe,
+        "disk": disk_probe,
+        "project_summary": project_summary_probe,
     }
-
-    all_ok = (
-        redis_probe.ok
-        and sqlite_probe.ok
-        and artifact_probe.ok
-        and disk_probe.ok
-        and project_summary_probe.ok
-        and all(probe.ok for probe in background_probes.values())
+    all_ok = all(probe.ok for probe in dep_probes.values()) and all(
+        probe.ok for probe in background_probes.values()
     )
     if not all_ok:
         status = "unhealthy"
@@ -915,7 +828,10 @@ async def health(
             "active_browsers": pool.active_browsers,
             "queue_depths": queue_depths,
         },
-        "dependencies": dependencies,
+        "dependencies": {
+            name: {"ok": probe.ok, "detail": probe.detail}
+            for name, probe in dep_probes.items()
+        },
         "background_tasks": {
             name: {"ok": probe.ok, "detail": probe.detail}
             for name, probe in background_probes.items()
@@ -948,6 +864,61 @@ async def readiness(request: Request) -> JSONResponse:
 
     caller = authorize_request(request, AuthScope.health_detail)
     return await health(allowed_projects=caller.projects)
+
+
+async def _refresh_cleanup_backlog(
+    outbox: Any,
+    *,
+    settings: Any,
+    timeout: float,
+) -> None:
+    if outbox is None or not callable(getattr(outbox, "summarize_cleanup_backlog", None)):
+        return
+    observed_at = utc_now()
+    try:
+        backlog_groups = await asyncio.wait_for(
+            asyncio.gather(
+                get_result_store().summarize_cleanup_backlog(
+                    expired_before=observed_at - timedelta(days=settings.storage_retention_days),
+                    max_results_per_job=settings.storage_max_results_per_job,
+                ),
+                get_job_store().summarize_cleanup_backlog(
+                    observed_at=observed_at,
+                    adhoc_expired_before=(
+                        observed_at - timedelta(days=settings.history_adhoc_job_retention_days)
+                    ),
+                    scheduled_expired_before=(
+                        observed_at - timedelta(days=settings.history_scheduled_run_retention_days)
+                    ),
+                    tombstone_expired_before=(
+                        observed_at
+                        - timedelta(days=settings.history_webhook_tombstone_retention_days)
+                    ),
+                    max_scheduled_runs_per_job=settings.history_scheduled_run_retention_count,
+                ),
+                get_error_store().summarize_cleanup_backlog(
+                    expired_before=observed_at - timedelta(days=settings.history_error_retention_days),
+                ),
+                outbox.summarize_cleanup_backlog(
+                    delivered_before=(
+                        observed_at - timedelta(days=settings.webhook_delivered_retention_days)
+                    ),
+                    failed_before=(
+                        observed_at - timedelta(days=settings.webhook_failed_retention_days)
+                    ),
+                ),
+            ),
+            timeout=timeout,
+        )
+    except Exception:
+        METRICS_REFRESH_FAILURES.labels("cleanup_backlog").inc()
+    else:
+        snapshots = {
+            category: snapshot
+            for group in backlog_groups
+            for category, snapshot in group.items()
+        }
+        set_cleanup_backlog(snapshots, observed_at=observed_at)
 
 
 async def _refresh_metrics() -> None:
@@ -996,80 +967,8 @@ async def _refresh_metrics() -> None:
                 WEBHOOK_BACKLOG.labels("failed").set(summary.failed)
                 WEBHOOK_OLDEST_AGE.set(summary.oldest_pending_age_seconds or 0.0)
 
-        async def _probe_cleanup_backlog() -> None:
-            if outbox is None or not callable(
-                getattr(outbox, "summarize_cleanup_backlog", None)
-            ):
-                return
-            observed_at = utc_now()
-            tombstone_before = observed_at - timedelta(
-                days=settings.history_webhook_tombstone_retention_days
-            )
-            try:
-                backlog_groups = await asyncio.wait_for(
-                    asyncio.gather(
-                        get_result_store().summarize_cleanup_backlog(
-                            expired_before=(
-                                observed_at
-                                - timedelta(days=settings.storage_retention_days)
-                            ),
-                            max_results_per_job=(
-                                settings.storage_max_results_per_job
-                            ),
-                        ),
-                        get_job_store().summarize_cleanup_backlog(
-                            observed_at=observed_at,
-                            adhoc_expired_before=(
-                                observed_at
-                                - timedelta(
-                                    days=settings.history_adhoc_job_retention_days
-                                )
-                            ),
-                            scheduled_expired_before=(
-                                observed_at
-                                - timedelta(
-                                    days=settings.history_scheduled_run_retention_days
-                                )
-                            ),
-                            tombstone_expired_before=tombstone_before,
-                            max_scheduled_runs_per_job=(
-                                settings.history_scheduled_run_retention_count
-                            ),
-                        ),
-                        get_error_store().summarize_cleanup_backlog(
-                            expired_before=(
-                                observed_at
-                                - timedelta(days=settings.history_error_retention_days)
-                            ),
-                        ),
-                        outbox.summarize_cleanup_backlog(
-                            delivered_before=(
-                                observed_at
-                                - timedelta(
-                                    days=settings.webhook_delivered_retention_days
-                                )
-                            ),
-                            failed_before=(
-                                observed_at
-                                - timedelta(
-                                    days=settings.webhook_failed_retention_days
-                                )
-                            ),
-                        ),
-                    ),
-                    timeout=timeout,
-                )
-            except Exception:
-                METRICS_REFRESH_FAILURES.labels("cleanup_backlog").inc()
-            else:
-                snapshots = {
-                    category: snapshot
-                    for group in backlog_groups
-                    for category, snapshot in group.items()
-                }
-                set_cleanup_backlog(snapshots, observed_at=observed_at)
-
         async def _probe_disk() -> None:
+            assert _metrics_disk_probe is not None
             probe = asyncio.wrap_future(
                 _metrics_disk_probe.submit(
                     lambda: shutil.disk_usage(settings.storage_results_dir)
@@ -1086,6 +985,7 @@ async def _refresh_metrics() -> None:
         # The worker samples memory only when it could start work, so a full
         # worker would otherwise leave the headroom gauge stale.
         async def _probe_memory() -> None:
+            assert _metrics_memory_probe is not None
             probe = asyncio.wrap_future(
                 _metrics_memory_probe.submit(
                     lambda: memory_headroom_mb(settings.workers_memory_limit_mb)
@@ -1100,7 +1000,7 @@ async def _refresh_metrics() -> None:
         await asyncio.gather(
             _probe_queue(),
             _probe_webhook(),
-            _probe_cleanup_backlog(),
+            _refresh_cleanup_backlog(outbox, settings=settings, timeout=timeout),
             _probe_disk(),
             _probe_memory(),
         )

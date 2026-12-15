@@ -28,39 +28,29 @@ class BackgroundLoopMonitor:
         if failure_grace_count < 0:
             raise ValueError("failure_grace_count must not be negative")
         self.name = name
-        self.interval_seconds = interval_seconds
         self._grace_seconds = interval_seconds * grace_cycles
         self._failure_grace_count = failure_grace_count
         self._clock = clock
-        self._started_at = self._now()
+        self._started_at = clock()
         self._last_success_at: float | None = None
-        self._last_failure_at: float | None = None
         self._last_failure_type: str | None = None
         self._consecutive_failures = 0
         self._task: asyncio.Task[None] | None = None
-
-    def _now(self) -> float:
-        return self._clock()
 
     @property
     def consecutive_failures(self) -> int:
         return self._consecutive_failures
 
-    @property
-    def last_failure_at(self) -> float | None:
-        return self._last_failure_at
-
     def bind(self, task: asyncio.Task[None]) -> None:
         self._task = task
 
     def record_success(self) -> None:
-        self._last_success_at = self._now()
+        self._last_success_at = self._clock()
         self._consecutive_failures = 0
         RECONCILIATION_PASSES.labels(self.name, "success").inc()
         mark_last_success(self.name)
 
     def record_failure(self, exc: BaseException) -> None:
-        self._last_failure_at = self._now()
         self._last_failure_type = type(exc).__name__
         self._consecutive_failures += 1
         RECONCILIATION_PASSES.labels(self.name, "failure").inc()
@@ -75,7 +65,7 @@ class BackgroundLoopMonitor:
         last_healthy = (
             self._started_at if self._last_success_at is None else self._last_success_at
         )
-        return self._now() - last_healthy <= self._grace_seconds
+        return self._clock() - last_healthy <= self._grace_seconds
 
     @property
     def background_detail(self) -> str | None:

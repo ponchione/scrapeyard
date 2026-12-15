@@ -13,6 +13,17 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
 
 ## Unreleased
 
+### Internal refactoring & cleanup
+- **Wide dead-code removal & consolidation:** Removed verified zero-reference
+  dead code, redundant protocol shims, and duplicate unit tests across storage,
+  webhooks, queue, engine, runtime, API, and common utilities — consolidating
+  `job_crud`/`job_retention`/`job_terminal_reconciliation` into
+  `job_lifecycle`/`job_maintenance`, merging `result_queries` into
+  `result_store`, removing unused `queue/delivery.py` and `engine/adaptive.py`
+  wrappers, and streamlining protocol/model surfaces — while preserving all
+  PR #74 bug/security/performance fixes, PR #75 security updates, SQLite schema
+  compatibility, and frozen Eyebox contracts.
+
 ### Bug fixes, performance, accuracy, and cleanup
 - **Engine, transforms & extraction:** Fixed an infinite-loop DoS in regex flag
   parsing (`_collect_global_flags`), colon-syntax regex quotes (`extract:([^"]+)`),

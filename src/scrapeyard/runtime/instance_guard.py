@@ -69,7 +69,7 @@ def instance_lock_path(db_dir: str) -> Path:
     return Path(db_dir) / INSTANCE_LOCK_NAME
 
 
-def _worker_count(value: str, source: str) -> int:
+def _worker_count(value: str, source: str) -> None:
     try:
         count = int(value.strip())
     except ValueError as exc:
@@ -82,7 +82,6 @@ def _worker_count(value: str, source: str) -> int:
             "Scrapeyard supports exactly one. Use SCRAPEYARD_WORKERS_MAX_CONCURRENT "
             "to change scrape concurrency, not Uvicorn/Gunicorn workers."
         )
-    return count
 
 
 def _validate_worker_arguments(arguments: Sequence[str], source: str) -> None:
@@ -152,12 +151,13 @@ class SingleInstanceLock:
             document = json.loads(raw)
         except json.JSONDecodeError:
             return "owner metadata unreadable"
-        pid = document.get("pid", "unknown") if isinstance(document, dict) else "unknown"
-        host = document.get("hostname", "unknown") if isinstance(document, dict) else "unknown"
-        acquired = (
-            document.get("acquired_at", "unknown") if isinstance(document, dict) else "unknown"
+        if not isinstance(document, dict):
+            return "pid=unknown host=unknown acquired_at=unknown"
+        return (
+            f"pid={document.get('pid', 'unknown')} "
+            f"host={document.get('hostname', 'unknown')} "
+            f"acquired_at={document.get('acquired_at', 'unknown')}"
         )
-        return f"pid={pid} host={host} acquired_at={acquired}"
 
     def acquire(self) -> None:
         """Acquire without waiting; an active peer is a fatal configuration error."""

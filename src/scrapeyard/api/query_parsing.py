@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from scrapeyard.api.response_utils import raise_json_error
-from scrapeyard.common.dt import parse_dt
+from scrapeyard.common.dt import as_utc, parse_dt
 from scrapeyard.models.job import ErrorFilters, ErrorType
 
 
@@ -38,6 +38,4 @@ def _parse_since(value: str | None) -> datetime | None:
         return None
     parsed = parse_dt(value)
     assert parsed is not None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return as_utc(parsed)

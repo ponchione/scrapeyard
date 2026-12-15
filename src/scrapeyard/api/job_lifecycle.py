@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable
+from enum import Enum
 
 from scrapeyard.common.time import utc_now
 from scrapeyard.queue.cancellation import (
@@ -21,11 +22,40 @@ from scrapeyard.storage.types import (
 
 logger = logging.getLogger(__name__)
 
-_ACTIVE_QUEUE_STATES = {
-    QueueDeliveryState.queued,
-    QueueDeliveryState.deferred,
-    QueueDeliveryState.in_progress,
+_ACTIVE_QUEUE_STATES = frozenset(
+    {
+        QueueDeliveryState.queued,
+        QueueDeliveryState.deferred,
+        QueueDeliveryState.in_progress,
+    }
+)
+_RESERVATION_CONFLICT_MESSAGES: dict[DeletionReservationAction, str] = {
+    DeletionReservationAction.active_conflict: (
+        "Queued or running jobs cannot be deleted; cancel the job first."
+    ),
+    DeletionReservationAction.policy_conflict: (
+        "Deletion is already reserved with a different delete_results policy; "
+        "retry with the original policy."
+    ),
+    DeletionReservationAction.pending_webhook_conflict: (
+        "A webhook delivery is pending or in flight; retry deletion after it is terminal."
+    ),
 }
+_FINALIZATION_CONFLICT_MESSAGES: dict[DeletionFinalizationAction, str] = {
+    DeletionFinalizationAction.pending_webhook_conflict: (
+        "A webhook delivery became pending during deletion; retry after it is terminal."
+    ),
+    DeletionFinalizationAction.policy_conflict: (
+        "The persisted deletion policy does not match this request."
+    ),
+    DeletionFinalizationAction.not_reserved: (
+        "The job no longer owns a deletion reservation; retry the request."
+    ),
+}
+
+
+def _enum_value(value: Enum | None) -> str | None:
+    return None if value is None else str(value.value)
 
 
 class JobLifecycleRequestError(RuntimeError):
@@ -66,13 +96,14 @@ async def cancel_current_job(
             "Cancellation could not be persisted; retry the request.",
         ) from exc
 
+    prior_status = _enum_value(outcome.prior_status)
     logger.info(
         "Job cancellation CAS outcome job_id=%s run_id=%s prior_status=%s "
         "resulting_status=%s cancellation_action=%s",
         job_id,
         outcome.run_id,
-        None if outcome.prior_status is None else outcome.prior_status.value,
-        None if outcome.resulting_status is None else outcome.resulting_status.value,
+        prior_status,
+        _enum_value(outcome.resulting_status),
         outcome.action.value,
     )
     if outcome.action is CancellationAction.run_conflict:
@@ -80,7 +111,7 @@ async def cancel_current_job(
     if outcome.action is CancellationAction.missing:
         raise JobLifecycleRequestError(404, f"Job {job_id!r} not found")
     if outcome.action is CancellationAction.conflict:
-        status = outcome.prior_status.value if outcome.prior_status is not None else "unknown"
+        status = prior_status or "unknown"
         if status == "deleting":
             message = "Job deletion is already in progress and cannot be cancelled."
         else:
@@ -97,7 +128,7 @@ async def cancel_current_job(
         "resulting_status=cancelled queue_outcome=%s cancellation_phase=quiescence",
         job_id,
         outcome.run_id,
-        None if outcome.prior_status is None else outcome.prior_status.value,
+        prior_status,
         queue_result.outcome.value,
     )
     if queue_result.outcome is QueueCancellationOutcome.unavailable:
@@ -149,7 +180,7 @@ async def delete_reserved_job(
         "resulting_status=%s delete_results=%s deletion_action=%s",
         job_id,
         reservation.run_id,
-        None if reservation.prior_status is None else reservation.prior_status.value,
+        _enum_value(reservation.prior_status),
         (
             None
             if reservation.action is DeletionReservationAction.missing
@@ -160,17 +191,6 @@ async def delete_reserved_job(
     )
     if reservation.action is DeletionReservationAction.missing:
         return
-    if reservation.action is DeletionReservationAction.active_conflict:
-        raise JobLifecycleRequestError(
-            409,
-            "Queued or running jobs cannot be deleted; cancel the job first.",
-        )
-    if reservation.action is DeletionReservationAction.policy_conflict:
-        raise JobLifecycleRequestError(
-            409,
-            "Deletion is already reserved with a different delete_results policy; "
-            "retry with the original policy.",
-        )
     if reservation.action is DeletionReservationAction.pending_webhook_conflict:
         logger.info(
             "Deletion rejected by pending webhook job_id=%s run_id=%s "
@@ -178,10 +198,8 @@ async def delete_reserved_job(
             job_id,
             reservation.run_id,
         )
-        raise JobLifecycleRequestError(
-            409,
-            "A webhook delivery is pending or in flight; retry deletion after it is terminal.",
-        )
+    if (conflict_message := _RESERVATION_CONFLICT_MESSAGES.get(reservation.action)) is not None:
+        raise JobLifecycleRequestError(409, conflict_message)
 
     scheduler.remove_job(job_id)
     if reservation.run_id is not None:
@@ -247,21 +265,8 @@ async def delete_reserved_job(
             "retry with the same delete_results policy.",
         ) from exc
 
-    if finalized.action is DeletionFinalizationAction.pending_webhook_conflict:
-        raise JobLifecycleRequestError(
-            409,
-            "A webhook delivery became pending during deletion; retry after it is terminal.",
-        )
-    if finalized.action is DeletionFinalizationAction.policy_conflict:
-        raise JobLifecycleRequestError(
-            409,
-            "The persisted deletion policy does not match this request.",
-        )
-    if finalized.action is DeletionFinalizationAction.not_reserved:
-        raise JobLifecycleRequestError(
-            409,
-            "The job no longer owns a deletion reservation; retry the request.",
-        )
+    if (conflict_message := _FINALIZATION_CONFLICT_MESSAGES.get(finalized.action)) is not None:
+        raise JobLifecycleRequestError(409, conflict_message)
     logger.info(
         "Job deletion completed job_id=%s delete_results=%s "
         "deletion_phase=complete deletion_action=%s",

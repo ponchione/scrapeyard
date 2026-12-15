@@ -212,7 +212,6 @@ class HealthCache:
         self._projects_cache: ProjectSummary = {}
         self._projects_cache_refreshed_at: float = float("-inf")
         self._cache_ttl = cache_ttl_seconds
-        self._projects_refresh_lock = asyncio.Lock()
         self._projects_refresh_task: asyncio.Task[ProjectSummary] | None = None
 
     def mark_started(self) -> None:
@@ -247,22 +246,17 @@ class HealthCache:
             task.exception()
 
     async def project_summary(self, *, timeout: float | None = None) -> ProjectSummary:
-        now = time.monotonic()
-        if now - self._projects_cache_refreshed_at < self._cache_ttl:
+        if time.monotonic() - self._projects_cache_refreshed_at < self._cache_ttl:
             return self._projects_cache
 
-        async with self._projects_refresh_lock:
-            now = time.monotonic()
-            if now - self._projects_cache_refreshed_at < self._cache_ttl:
-                return self._projects_cache
-            refresh = self._projects_refresh_task
-            if refresh is None or refresh.done():
-                refresh = asyncio.create_task(
-                    self._refresh_project_summary(timeout),
-                    name="scrapeyard-health-project-summary",
-                )
-                self._projects_refresh_task = refresh
-                refresh.add_done_callback(self._refresh_finished)
+        refresh = self._projects_refresh_task
+        if refresh is None or refresh.done():
+            refresh = asyncio.create_task(
+                self._refresh_project_summary(timeout),
+                name="scrapeyard-health-project-summary",
+            )
+            self._projects_refresh_task = refresh
+            refresh.add_done_callback(self._refresh_finished)
 
         if timeout is None:
             return await shield(refresh)

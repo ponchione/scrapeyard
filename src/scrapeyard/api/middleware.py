@@ -241,6 +241,16 @@ class RateLimitMiddleware:
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
+def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def _from_itself(scope: Scope) -> bool:
     """Whether the connection came from inside this container.
 
@@ -252,21 +262,12 @@ def _from_itself(scope: Scope) -> bool:
     server, client = scope.get("server"), scope.get("client")
     if not server:
         return False
-    try:
-        local = ipaddress.ip_address(server[0])
-    except ValueError:
+    local = _parse_ip(server[0])
+    if local is None:
         return False
-    if isinstance(local, ipaddress.IPv6Address) and local.ipv4_mapped is not None:
-        local = local.ipv4_mapped
     if local.is_loopback:
         return True
-    try:
-        peer = ipaddress.ip_address(client[0]) if client else None
-    except ValueError:
-        return False
-    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
-        peer = peer.ipv4_mapped
-    return peer == local
+    return bool(client and _parse_ip(client[0]) == local)
 
 
 class HostHeaderMiddleware:
@@ -342,20 +343,15 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        content_lengths = _header_values(scope.get("headers", []), b"content-length")
-        if len(content_lengths) > 1:
+        try:
+            content_length = _header_value(scope.get("headers", []), b"content-length")
+            declared = None if content_length is None else _parse_content_length(content_length)
+        except ValueError:
             await _reject(scope, send, 400, "Invalid Content-Length")
             return
-        if content_lengths:
-            content_length = content_lengths[0]
-            try:
-                declared = _parse_content_length(content_length)
-            except ValueError:
-                await _reject(scope, send, 400, "Invalid Content-Length")
-                return
-            if declared > self.max_bytes:
-                await _reject(scope, send, 413, "Request body too large")
-                return
+        if declared is not None and declared > self.max_bytes:
+            await _reject(scope, send, 413, "Request body too large")
+            return
 
         consumed = 0
 
