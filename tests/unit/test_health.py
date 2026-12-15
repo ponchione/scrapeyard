@@ -92,20 +92,6 @@ async def test_public_liveness_is_minimal_and_does_not_run_probes(monkeypatch, p
 
 
 @pytest.mark.asyncio
-async def test_health_returns_200_when_probes_pass(monkeypatch):
-    _all_probes_ok(monkeypatch)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/health/ready")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "ok"
-    assert data["dependencies"]["redis"]["ok"] is True
-    assert data["dependencies"]["sqlite"]["ok"] is True
-    assert data["dependencies"]["disk"]["ok"] is True
-
-
-@pytest.mark.asyncio
 async def test_health_returns_503_when_redis_unreachable(monkeypatch):
     _all_probes_ok(monkeypatch)
 
@@ -218,22 +204,16 @@ async def test_health_response_shape(monkeypatch):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/health/ready")
+    assert response.status_code == 200
     data = response.json()
-    assert "status" in data
-    assert "uptime_seconds" in data
+    assert data["status"] == "ok"
     assert isinstance(data["uptime_seconds"], int | float)
-    assert "workers" in data
     workers = data["workers"]
-    assert "max_concurrent" in workers
-    assert "active_tasks" in workers
-    assert "max_browsers" in workers
-    assert "active_browsers" in workers
+    assert {"max_concurrent", "active_tasks", "max_browsers", "active_browsers"} <= set(workers)
     assert workers["queue_depths"] == {"high": 2, "normal": 3, "low": 5}
-    assert "projects" in data
     assert isinstance(data["projects"], dict)
-    assert "dependencies" in data
     for key in ("redis", "sqlite", "disk"):
-        assert key in data["dependencies"]
+        assert data["dependencies"][key]["ok"] is True
 
 
 @pytest.mark.asyncio

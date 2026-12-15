@@ -28,7 +28,7 @@ class _ClientCacheEntry:
     client: httpx.AsyncClient
     last_used_at: float
     in_flight: int = 0
-    expiry_task: asyncio.Task[None] | None = None
+    expiry_handle: asyncio.TimerHandle | None = None
 
 
 class WebhookClientPool:
@@ -49,23 +49,11 @@ class WebhookClientPool:
             lambda: httpx.AsyncClient(trust_env=False)
         )
         self._clients: dict[str, _ClientCacheEntry] = {}
-        self._lock = asyncio.Lock()
-        self._condition = asyncio.Condition(self._lock)
+        self._condition = asyncio.Condition()
         self._max_size = max_size
         self._idle_ttl_seconds = idle_ttl_seconds
+        self._expiry_tasks: set[asyncio.Task[None]] = set()
         self._close_task: asyncio.Task[None] | None = None
-
-    @property
-    def entries(self) -> dict[str, _ClientCacheEntry]:
-        return self._clients
-
-    @property
-    def size(self) -> int:
-        return len(self._clients)
-
-    @property
-    def close_task(self) -> asyncio.Task[None] | None:
-        return self._close_task
 
     @property
     def close_pending(self) -> bool:
@@ -83,37 +71,36 @@ class WebhookClientPool:
                     now = time.monotonic()
                     entry = self._clients.get(logical_hostname)
                     if entry is not None:
-                        if entry.expiry_task is not None:
-                            entry.expiry_task.cancel()
-                            entry.expiry_task = None
+                        if entry.expiry_handle is not None:
+                            entry.expiry_handle.cancel()
+                            entry.expiry_handle = None
                         entry.in_flight += 1
                         entry.last_used_at = now
                         client = entry.client
                         break
 
                     if len(self._clients) >= self._max_size:
-                        idle = [
-                            (candidate.last_used_at, hostname, candidate)
-                            for hostname, candidate in self._clients.items()
-                            if candidate.in_flight == 0
-                        ]
-                        if not idle:
+                        eviction = min(
+                            (
+                                (candidate.last_used_at, hostname, candidate)
+                                for hostname, candidate in self._clients.items()
+                                if candidate.in_flight == 0
+                            ),
+                            default=None,
+                        )
+                        if eviction is None:
                             await self._condition.wait()
                             continue
-                        _last_used, evicted_hostname, evicted = min(idle)
+                        _last_used, evicted_hostname, evicted = eviction
                         self._clients.pop(evicted_hostname, None)
-                        if evicted.expiry_task is not None:
-                            evicted.expiry_task.cancel()
+                        if evicted.expiry_handle is not None:
+                            evicted.expiry_handle.cancel()
+                            evicted.expiry_handle = None
                         evicted_client = evicted.client
 
                     try:
                         created_client = self._client_factory()
-                        if created_client is evicted_client:
-                            raise RuntimeError(
-                                "Webhook client_factory must return a distinct client "
-                                "for each logical hostname"
-                            )
-                        if any(
+                        if created_client is evicted_client or any(
                             created_client is existing.client
                             for existing in self._clients.values()
                         ):
@@ -173,11 +160,30 @@ class WebhookClientPool:
             entry.in_flight = max(0, entry.in_flight - 1)
             entry.last_used_at = time.monotonic()
             if entry.in_flight == 0:
-                entry.expiry_task = asyncio.create_task(
-                    self._expire_idle_client(logical_hostname, entry),
-                    name="scrapeyard-webhook-client-expiry",
+                if entry.expiry_handle is not None:
+                    entry.expiry_handle.cancel()
+                entry.expiry_handle = asyncio.get_running_loop().call_later(
+                    self._idle_ttl_seconds,
+                    self._schedule_idle_expiry,
+                    logical_hostname,
+                    entry,
                 )
                 self._condition.notify_all()
+
+    def _schedule_idle_expiry(
+        self,
+        logical_hostname: str,
+        entry: _ClientCacheEntry,
+    ) -> None:
+        entry.expiry_handle = None
+        if self._clients.get(logical_hostname) is not entry or entry.in_flight != 0:
+            return
+        task = asyncio.create_task(
+            self._expire_idle_client(logical_hostname, entry),
+            name="scrapeyard-webhook-client-expiry",
+        )
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
 
     async def _expire_idle_client(
         self,
@@ -185,13 +191,11 @@ class WebhookClientPool:
         entry: _ClientCacheEntry,
     ) -> None:
         try:
-            await asyncio.sleep(self._idle_ttl_seconds)
             async with self._condition:
                 current = self._clients.get(logical_hostname)
                 if current is not entry or entry.in_flight != 0:
                     return
                 self._clients.pop(logical_hostname, None)
-                entry.expiry_task = None
                 self._condition.notify_all()
             await entry.client.aclose()
         except asyncio.CancelledError:
@@ -211,8 +215,9 @@ class WebhookClientPool:
                 self._clients.clear()
                 self._condition.notify_all()
             for entry in entries:
-                if entry.expiry_task is not None:
-                    entry.expiry_task.cancel()
+                if entry.expiry_handle is not None:
+                    entry.expiry_handle.cancel()
+                    entry.expiry_handle = None
             clients = list({id(entry.client): entry.client for entry in entries}.values())
             first_failure: Exception | None = None
             for client in clients:
@@ -229,6 +234,12 @@ class WebhookClientPool:
                         if first_failure is None:
                             first_failure = exc
                         break
+            for task in list(self._expiry_tasks):
+                while not task.done():
+                    try:
+                        await shield(task)
+                    except asyncio.CancelledError:
+                        continue
             if first_failure is not None:
                 raise first_failure
 

@@ -6,12 +6,12 @@ import math
 import re
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
-from typing import Optional, Union, get_args, get_origin
+from typing import Annotated, Any, ClassVar, Optional, TypeVar, Union, get_args, get_origin
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -31,6 +31,7 @@ from scrapeyard.engine.url_guard import UnsafeURLError, assert_public_url, canon
 
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _PAGE_PARAM_RE = re.compile(r"[A-Za-z0-9._\[\]-]+")
+_WHITESPACE_RE = re.compile(r"\s")
 _FORBIDDEN_CUSTOM_HEADERS = frozenset(
     {
         "connection",
@@ -111,6 +112,36 @@ class BrowserActionType(str, Enum):
     wait_ms = "wait_ms"
     scroll = "scroll"
     repeat_click = "repeat_click"
+
+
+_SELECTOR_REQUIRED_BROWSER_ACTIONS = frozenset(
+    {
+        BrowserActionType.click,
+        BrowserActionType.wait_for_selector,
+        BrowserActionType.repeat_click,
+    }
+)
+_BROWSER_ACTION_ALLOWED_FIELDS: dict[BrowserActionType, frozenset[str]] = {
+    BrowserActionType.click: frozenset(
+        {"type", "selector", "optional", "timeout_ms", "wait_ms", "wait_for_selector"}
+    ),
+    BrowserActionType.wait_for_selector: frozenset(
+        {"type", "selector", "optional", "timeout_ms", "wait_ms"}
+    ),
+    BrowserActionType.wait_ms: frozenset({"type", "optional", "wait_ms"}),
+    BrowserActionType.scroll: frozenset({"type", "optional", "wait_ms", "times", "pixels"}),
+    BrowserActionType.repeat_click: frozenset(
+        {
+            "type",
+            "selector",
+            "optional",
+            "timeout_ms",
+            "wait_ms",
+            "max_times",
+            "wait_for_selector",
+        }
+    ),
+}
 
 
 class SelectorType(str, Enum):
@@ -219,29 +250,43 @@ class StockStatus(str, Enum):
 def _annotation_contains(annotation: object, expected: type[object]) -> bool:
     if annotation is expected:
         return True
+    if get_origin(annotation) is Annotated:
+        return _annotation_contains(get_args(annotation)[0], expected)
     return any(_annotation_contains(arg, expected) for arg in get_args(annotation))
 
 
-@lru_cache(maxsize=512)
-def _numeric_boolean_policy(
-    model_cls: type[StrictConfigModel],
-    field_name: str,
-) -> tuple[bool, bool]:
-    """Return ``(reject_scalar_bool, reject_list_bool)`` for one model field."""
-    annotation = model_cls.model_fields[field_name].annotation
-    accepts_bool = _annotation_contains(annotation, bool)
-    numeric = _annotation_contains(annotation, int) or _annotation_contains(annotation, float)
-    reject_scalar_bool = numeric and not accepts_bool
+def _is_int_list(annotation: object) -> bool:
+    if get_origin(annotation) is Annotated:
+        return _is_int_list(get_args(annotation)[0])
     origin = get_origin(annotation)
     args = get_args(annotation)
-    reject_list_bool = bool(origin is list and args and _annotation_contains(args[0], int))
-    return reject_scalar_bool, reject_list_bool
+    return origin is list and bool(args) and _annotation_contains(args[0], int)
 
 
 class StrictConfigModel(BaseModel):
     """Base for user-facing YAML config models; unknown keys are errors."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    _non_bool_numeric_fields: ClassVar[frozenset[str]] = frozenset()
+    _int_list_fields: ClassVar[frozenset[str]] = frozenset()
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        non_bool_numeric: set[str] = set()
+        int_lists: set[str] = set()
+        for name, field in cls.model_fields.items():
+            annotation = field.annotation
+            accepts_bool = _annotation_contains(annotation, bool)
+            numeric = _annotation_contains(annotation, int) or _annotation_contains(
+                annotation, float
+            )
+            if numeric and not accepts_bool:
+                non_bool_numeric.add(name)
+            if _is_int_list(annotation):
+                int_lists.add(name)
+        cls._non_bool_numeric_fields = frozenset(non_bool_numeric)
+        cls._int_list_fields = frozenset(int_lists)
 
     @field_validator("*", mode="before")
     @classmethod
@@ -251,14 +296,16 @@ class StrictConfigModel(BaseModel):
         info: ValidationInfo,
     ) -> object:
         """Keep YAML booleans from silently becoming numeric controls."""
-        if not isinstance(value, (bool, list)) or info.field_name is None:
+        if not isinstance(value, (bool, list)):
             return value
-        reject_scalar_bool, reject_list_bool = _numeric_boolean_policy(cls, info.field_name)
+        field_name = info.field_name
+        if field_name is None:
+            return value
         if isinstance(value, bool):
-            if reject_scalar_bool:
+            if field_name in cls._non_bool_numeric_fields:
                 raise ValueError("numeric configuration values must not be booleans")
             return value
-        if reject_list_bool and any(isinstance(item, bool) for item in value):
+        if field_name in cls._int_list_fields and any(isinstance(item, bool) for item in value):
             raise ValueError("numeric configuration values must not be booleans")
         return value
 
@@ -297,90 +344,94 @@ def _validate_pattern_list(
     return normalized
 
 
+def _pattern_validator(
+    *,
+    label: str,
+    max_item_chars: int,
+    case_insensitive: bool,
+    allow_explicit_empty: bool = False,
+) -> AfterValidator:
+    def _validate(values: list[str]) -> list[str]:
+        return _validate_pattern_list(
+            values,
+            label=label,
+            max_item_chars=max_item_chars,
+            case_insensitive=case_insensitive,
+            allow_explicit_empty=allow_explicit_empty,
+        )
+
+    return AfterValidator(_validate)
+
+
 class MapDetectionConfig(StrictConfigModel):
     """MAP pricing detection patterns for a target (Doc 2 Section 2.2)."""
 
-    text_patterns: list[str] = Field(
+    text_patterns: Annotated[
+        list[str],
+        _pattern_validator(
+            label="MAP text_patterns",
+            max_item_chars=MAX_DETECTION_TEXT_PATTERN_CHARS,
+            case_insensitive=True,
+        ),
+    ] = Field(
         default_factory=list,
         max_length=MAX_DETECTION_PATTERNS,
         description="Text strings to match case-insensitively in item content",
     )
-    css_selectors: list[str] = Field(
+    css_selectors: Annotated[
+        list[str],
+        _pattern_validator(
+            label="MAP css_selectors",
+            max_item_chars=MAX_SELECTOR_QUERY_CHARS,
+            case_insensitive=False,
+        ),
+    ] = Field(
         default_factory=list,
         max_length=MAX_DETECTION_CSS_SELECTORS,
         description="CSS selectors whose presence indicates MAP pricing",
     )
-    price_value_patterns: list[str] = Field(
+    price_value_patterns: Annotated[
+        list[str],
+        _pattern_validator(
+            label="MAP price_value_patterns",
+            max_item_chars=MAX_DETECTION_TEXT_PATTERN_CHARS,
+            case_insensitive=False,
+            allow_explicit_empty=True,
+        ),
+    ] = Field(
         default_factory=list,
         max_length=MAX_DETECTION_PATTERNS,
         description="Raw price field values that indicate MAP (e.g. '<hidden-price>', '[price hidden]')",
     )
 
-    @field_validator("text_patterns")
-    @classmethod
-    def _validate_text_patterns(cls, value: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            value,
-            label="MAP text_patterns",
-            max_item_chars=MAX_DETECTION_TEXT_PATTERN_CHARS,
-            case_insensitive=True,
-        )
-
-    @field_validator("css_selectors")
-    @classmethod
-    def _validate_css_selectors(cls, value: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            value,
-            label="MAP css_selectors",
-            max_item_chars=MAX_SELECTOR_QUERY_CHARS,
-            case_insensitive=False,
-        )
-
-    @field_validator("price_value_patterns")
-    @classmethod
-    def _validate_price_value_patterns(cls, value: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            value,
-            label="MAP price_value_patterns",
-            max_item_chars=MAX_DETECTION_TEXT_PATTERN_CHARS,
-            case_insensitive=False,
-            allow_explicit_empty=True,
-        )
-
 
 class StockPatternConfig(StrictConfigModel):
     """Pattern set for a single stock status value."""
 
-    text_patterns: list[str] = Field(
+    text_patterns: Annotated[
+        list[str],
+        _pattern_validator(
+            label="Stock text_patterns",
+            max_item_chars=MAX_DETECTION_TEXT_PATTERN_CHARS,
+            case_insensitive=True,
+        ),
+    ] = Field(
         default_factory=list,
         max_length=MAX_DETECTION_PATTERNS,
         description="Text strings to match case-insensitively in item content",
     )
-    css_selectors: list[str] = Field(
+    css_selectors: Annotated[
+        list[str],
+        _pattern_validator(
+            label="Stock css_selectors",
+            max_item_chars=MAX_SELECTOR_QUERY_CHARS,
+            case_insensitive=False,
+        ),
+    ] = Field(
         default_factory=list,
         max_length=MAX_DETECTION_CSS_SELECTORS,
         description="CSS selectors whose presence indicates this stock state",
     )
-
-    @field_validator("text_patterns")
-    @classmethod
-    def _validate_text_patterns(cls, value: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            value,
-            label="Stock text_patterns",
-            max_item_chars=MAX_DETECTION_TEXT_PATTERN_CHARS,
-            case_insensitive=True,
-        )
-
-    @field_validator("css_selectors")
-    @classmethod
-    def _validate_css_selectors(cls, value: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            value,
-            label="Stock css_selectors",
-            max_item_chars=MAX_SELECTOR_QUERY_CHARS,
-            case_insensitive=False,
-        )
 
 
 class StockDetectionConfig(StrictConfigModel):
@@ -393,22 +444,28 @@ class StockDetectionConfig(StrictConfigModel):
     preorder: Optional[StockPatternConfig] = None
 
 
-# --- Selector Models ---
+# --- Selector Models & Reusable Validated Types ---
+
+
+def _validate_short_selector_query(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Selector queries must not be blank")
+    if len(value) > MAX_SELECTOR_QUERY_CHARS:
+        raise ValueError(
+            f"Selector queries must not exceed {MAX_SELECTOR_QUERY_CHARS} characters"
+        )
+    return value
+
+
+ShortSelector = Annotated[str, AfterValidator(_validate_short_selector_query)]
 
 
 class SelectorLong(StrictConfigModel):
     """Long-form selector with explicit type and optional transform."""
 
-    query: str = Field(min_length=1, max_length=MAX_SELECTOR_QUERY_CHARS)
+    query: ShortSelector = Field(min_length=1, max_length=MAX_SELECTOR_QUERY_CHARS)
     type: SelectorType = SelectorType.css
     transform: Optional[str] = None
-
-    @field_validator("query")
-    @classmethod
-    def _validate_query(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Selector queries must not be blank")
-        return value
 
     @field_validator("transform")
     @classmethod
@@ -422,18 +479,38 @@ class SelectorLong(StrictConfigModel):
         return value
 
 
-# A selector value is either a short-form string or a long-form object.
-SelectorValue = Union[str, SelectorLong]
-
-
-def _validate_short_selector_query(value: str) -> str:
-    if not value.strip():
-        raise ValueError("Selector queries must not be blank")
-    if len(value) > MAX_SELECTOR_QUERY_CHARS:
-        raise ValueError(
-            f"Selector queries must not exceed {MAX_SELECTOR_QUERY_CHARS} characters"
-        )
+def _validate_selector_value(value: Union[str, SelectorLong]) -> Union[str, SelectorLong]:
+    if isinstance(value, str):
+        _validate_short_selector_query(value)
     return value
+
+
+# A selector value is either a short-form string or a long-form object.
+SelectorValue = Annotated[Union[str, SelectorLong], AfterValidator(_validate_selector_value)]
+
+
+_UrlT = TypeVar("_UrlT", str, HttpUrl)
+
+
+def _validate_public_url(
+    value: _UrlT,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+) -> _UrlT:
+    try:
+        assert_public_url(str(value), allowed_schemes=allowed_schemes, resolve_dns=False)
+    except UnsafeURLError as exc:
+        raise ValueError(str(exc)) from exc
+    return value
+
+
+def _validate_public_cdp_url(value: str) -> str:
+    return _validate_public_url(value, allowed_schemes=("http", "https", "ws", "wss"))
+
+
+PublicUrl = Annotated[str, AfterValidator(_validate_public_url)]
+PublicHttpUrl = Annotated[HttpUrl, AfterValidator(_validate_public_url)]
+PublicCdpUrl = Annotated[str, AfterValidator(_validate_public_cdp_url)]
 
 
 def _validate_http_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -457,24 +534,33 @@ def _validate_header_value(value: str, *, label: str) -> str:
     return value
 
 
+def _validate_useragent(value: str) -> str:
+    return _validate_header_value(value, label="useragent")
+
+
+def _validate_storage_component(value: str) -> str:
+    return safe_path_part(value, label="project/name")
+
+
+HttpHeaders = Annotated[dict[str, str], AfterValidator(_validate_http_headers)]
+UserAgent = Annotated[str, AfterValidator(_validate_useragent)]
+ProxyUrl = Annotated[str, AfterValidator(normalize_public_proxy_url)]
+StorageComponent = Annotated[str, AfterValidator(_validate_storage_component)]
+
+
 # --- Sub-config Models ---
 
 
 class ProxyConfig(StrictConfigModel):
     """Proxy configuration for a target, job, or service default."""
 
-    url: str = Field(
+    url: ProxyUrl = Field(
         ...,
         description=(
             'Proxy gateway URL (e.g., "http://user:pass@gate.provider.com:7777") '
             'or "direct" to bypass proxying even when a default is set'
         ),
     )
-
-    @field_validator("url")
-    @classmethod
-    def _validate_proxy_url(cls, value: str) -> str:
-        return normalize_public_proxy_url(value)
 
 
 class PaginationConfig(StrictConfigModel):
@@ -522,13 +608,6 @@ class PaginationConfig(StrictConfigModel):
         description="Maximum pages to scrape",
     )
 
-    @field_validator("next")
-    @classmethod
-    def _validate_next_selector(cls, value: SelectorValue | None) -> SelectorValue | None:
-        if isinstance(value, str):
-            _validate_short_selector_query(value)
-        return value
-
     @field_validator("page_param")
     @classmethod
     def _validate_page_param(cls, value: str | None) -> str | None:
@@ -554,7 +633,7 @@ class BrowserActionConfig(StrictConfigModel):
     """One browser action to run after page load and before extraction."""
 
     type: BrowserActionType
-    selector: str | None = Field(
+    selector: ShortSelector | None = Field(
         default=None, description="CSS selector used by click/wait actions"
     )
     optional: bool = Field(
@@ -586,17 +665,10 @@ class BrowserActionConfig(StrictConfigModel):
         le=MAX_BROWSER_ACTION_REPEAT,
         description="Maximum repeat_click attempts",
     )
-    wait_for_selector: str | None = Field(
+    wait_for_selector: ShortSelector | None = Field(
         default=None,
         description="Optional CSS selector to wait for after click or repeat_click",
     )
-
-    @field_validator("selector", "wait_for_selector")
-    @classmethod
-    def _validate_selector(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _validate_short_selector_query(value)
 
     @field_validator("pixels")
     @classmethod
@@ -607,54 +679,12 @@ class BrowserActionConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _validate_action_requirements(self) -> BrowserActionConfig:
-        if (
-            self.type
-            in {
-                BrowserActionType.click,
-                BrowserActionType.wait_for_selector,
-                BrowserActionType.repeat_click,
-            }
-            and not self.selector
-        ):
+        if self.type in _SELECTOR_REQUIRED_BROWSER_ACTIONS and not self.selector:
             raise ValueError(f"{self.type.value} action requires 'selector'")
         if self.type == BrowserActionType.wait_ms and self.wait_ms is None:
             raise ValueError("wait_ms action requires 'wait_ms'")
 
-        allowed_fields = {
-            BrowserActionType.click: {
-                "type",
-                "selector",
-                "optional",
-                "timeout_ms",
-                "wait_ms",
-                "wait_for_selector",
-            },
-            BrowserActionType.wait_for_selector: {
-                "type",
-                "selector",
-                "optional",
-                "timeout_ms",
-                "wait_ms",
-            },
-            BrowserActionType.wait_ms: {"type", "optional", "wait_ms"},
-            BrowserActionType.scroll: {
-                "type",
-                "optional",
-                "wait_ms",
-                "times",
-                "pixels",
-            },
-            BrowserActionType.repeat_click: {
-                "type",
-                "selector",
-                "optional",
-                "timeout_ms",
-                "wait_ms",
-                "max_times",
-                "wait_for_selector",
-            },
-        }
-        unsupported = sorted(self.model_fields_set - allowed_fields[self.type])
+        unsupported = sorted(self.model_fields_set - _BROWSER_ACTION_ALLOWED_FIELDS[self.type])
         if unsupported:
             raise ValueError(
                 f"{self.type.value} action does not use field(s): "
@@ -716,7 +746,7 @@ class BrowserConfig(StrictConfigModel):
         default=False,
         description="Launch a real Chrome channel instead of bundled Chromium when supported by the dynamic fetcher",
     )
-    cdp_url: str | None = Field(
+    cdp_url: PublicCdpUrl | None = Field(
         default=None,
         description="Optional Chrome DevTools Protocol endpoint for attaching the dynamic fetcher to an existing browser",
     )
@@ -748,11 +778,11 @@ class BrowserConfig(StrictConfigModel):
         default_factory=dict,
         description="Extra upstream stealthy/Camoufox arguments for narrowly scoped hostile-site probes",
     )
-    useragent: str | None = Field(
+    useragent: UserAgent | None = Field(
         default=None,
         description="Custom User-Agent string override for browser fetches",
     )
-    extra_headers: dict[str, str] = Field(
+    extra_headers: HttpHeaders = Field(
         default_factory=dict,
         description=(
             "Additional HTTP headers for requests to the exact target origin; other "
@@ -760,7 +790,7 @@ class BrowserConfig(StrictConfigModel):
             "on to wherever it points, so they refuse deployment secret references"
         ),
     )
-    click_selector: str | None = Field(
+    click_selector: ShortSelector | None = Field(
         default=None,
         description="Optional CSS selector to click before extracting data (for consent/age gates)",
     )
@@ -776,7 +806,7 @@ class BrowserConfig(StrictConfigModel):
         le=MAX_BROWSER_WAIT_MS,
         description="Optional extra browser wait in milliseconds after click_selector is clicked",
     )
-    wait_for_selector: str | None = Field(
+    wait_for_selector: ShortSelector | None = Field(
         default=None,
         description="Optional CSS selector to wait for before extracting data",
     )
@@ -791,13 +821,6 @@ class BrowserConfig(StrictConfigModel):
         max_length=MAX_BROWSER_ACTIONS,
         description="Ordered browser actions to run after page load and before extraction",
     )
-
-    @field_validator("useragent")
-    @classmethod
-    def _reject_invalid_useragent(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-        return _validate_header_value(value, label="useragent")
 
     @field_validator("humanize", mode="before")
     @classmethod
@@ -819,15 +842,11 @@ class BrowserConfig(StrictConfigModel):
             )
         return value
 
-    @field_validator("extra_headers")
-    @classmethod
-    def _reject_invalid_extra_headers(cls, value: dict[str, str]) -> dict[str, str]:
-        return _validate_http_headers(value)
-
     @field_validator("third_party_allow_hosts")
     @classmethod
     def _validate_third_party_allow_hosts(cls, value: list[str]) -> list[str]:
         hosts: list[str] = []
+        seen: set[str] = set()
         for entry in _validate_pattern_list(
             value,
             label="browser.third_party_allow_hosts",
@@ -846,7 +865,8 @@ class BrowserConfig(StrictConfigModel):
                     "cdn.example.test, without a scheme, port or path; write a non-ASCII "
                     "name that IDNA 2003 and IDNA 2008 encode differently in its xn-- form"
                 )
-            if host not in hosts:
+            if host not in seen:
+                seen.add(host)
                 hosts.append(host)
         return hosts
 
@@ -859,7 +879,7 @@ class BrowserConfig(StrictConfigModel):
             max_item_chars=_MAX_BLOCK_URL_PATTERN_CHARS,
             case_insensitive=False,
         )
-        if any(char.isspace() for pattern in patterns for char in pattern):
+        if any(_WHITESPACE_RE.search(pattern) for pattern in patterns):
             raise ValueError("browser.block_url_patterns values must not contain whitespace")
         return patterns
 
@@ -868,13 +888,6 @@ class BrowserConfig(StrictConfigModel):
         if self.third_party_allow_hosts and not self.block_third_party:
             raise ValueError("browser.third_party_allow_hosts requires block_third_party: true")
         return self
-
-    @field_validator("click_selector", "wait_for_selector")
-    @classmethod
-    def _validate_selector(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _validate_short_selector_query(value)
 
     @field_validator("additional_arguments")
     @classmethod
@@ -952,23 +965,8 @@ class BrowserConfig(StrictConfigModel):
             )
         return value
 
-    @field_validator("cdp_url")
-    @classmethod
-    def _reject_unsafe_cdp_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-        try:
-            assert_public_url(
-                value,
-                allowed_schemes=("http", "https", "ws", "wss"),
-                resolve_dns=False,
-            )
-        except UnsafeURLError as exc:
-            raise ValueError(str(exc)) from exc
-        return value
 
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BrowserFetchKwarg:
     """Mapping from BrowserConfig field to upstream Scrapling fetch kwarg."""
 
@@ -1008,7 +1006,7 @@ BROWSER_FETCH_KWARGS: tuple[BrowserFetchKwarg, ...] = (
 class TargetConfig(StrictConfigModel):
     """Single scrape target definition."""
 
-    url: str = Field(..., description="Target URL to scrape")
+    url: PublicUrl = Field(..., description="Target URL to scrape")
     fetcher: FetcherType = Field(default=FetcherType.basic, description="Fetcher type")
     adaptive_domain: Optional[str] = Field(
         default=None,
@@ -1042,52 +1040,27 @@ class TargetConfig(StrictConfigModel):
         description="Stock status detection patterns, keyed by status value.",
     )
 
-    @field_validator("url")
-    @classmethod
-    def _reject_unsafe_url(cls, value: str) -> str:
-        try:
-            assert_public_url(value, resolve_dns=False)
-        except UnsafeURLError as exc:
-            raise ValueError(str(exc)) from exc
-        return value
-
-    @field_validator("item_selector")
-    @classmethod
-    def _validate_item_selector(cls, value: SelectorValue | None) -> SelectorValue | None:
-        if isinstance(value, str):
-            _validate_short_selector_query(value)
-        return value
-
     @field_validator("selectors")
     @classmethod
     def _validate_selectors(
         cls,
         value: dict[str, SelectorValue],
     ) -> dict[str, SelectorValue]:
-        for name, selector in value.items():
+        for name in value:
             if not name or len(name) > MAX_SELECTOR_FIELD_NAME_CHARS:
                 raise ValueError(
                     "Selector field names must contain between 1 and "
                     f"{MAX_SELECTOR_FIELD_NAME_CHARS} characters"
                 )
-            if isinstance(selector, str):
-                _validate_short_selector_query(selector)
         return value
 
     @model_validator(mode="after")
-    def _reject_browser_config_for_basic_fetcher(self) -> TargetConfig:
-        if self.fetcher is FetcherType.basic and self.browser is not None:
-            raise ValueError("browser configuration requires a dynamic or stealthy fetcher")
-        return self
-
-    @model_validator(mode="after")
-    def _require_browser_for_click_pagination(self) -> TargetConfig:
-        if (
-            self.pagination is not None
-            and self.pagination.mode is PaginationMode.click
-            and self.fetcher is FetcherType.basic
-        ):
-            raise ValueError("click pagination requires a dynamic or stealthy fetcher")
+    def _validate_fetcher_requirements(self) -> TargetConfig:
+        if self.fetcher is FetcherType.basic:
+            if self.browser is not None:
+                raise ValueError("browser configuration requires a dynamic or stealthy fetcher")
+            if self.pagination is not None and self.pagination.mode is PaginationMode.click:
+                raise ValueError("click pagination requires a dynamic or stealthy fetcher")
         return self
 
 
@@ -1118,8 +1091,7 @@ class RetryConfig(StrictConfigModel):
     @field_validator("retryable_status")
     @classmethod
     def _validate_retryable_status(cls, value: list[int]) -> list[int]:
-        invalid = [status for status in value if status < 100 or status > 599]
-        if invalid:
+        if any(not 100 <= status <= 599 for status in value):
             raise ValueError("retryable_status values must be valid HTTP status codes")
         return value
 
@@ -1127,7 +1099,14 @@ class RetryConfig(StrictConfigModel):
 class ValidationConfig(StrictConfigModel):
     """Result validation rules."""
 
-    required_fields: list[str] = Field(
+    required_fields: Annotated[
+        list[str],
+        _pattern_validator(
+            label="required_fields",
+            max_item_chars=MAX_SELECTOR_FIELD_NAME_CHARS,
+            case_insensitive=False,
+        ),
+    ] = Field(
         default_factory=list,
         max_length=MAX_REQUIRED_FIELDS,
         description="Fields that must be non-empty",
@@ -1136,16 +1115,6 @@ class ValidationConfig(StrictConfigModel):
     on_empty: OnEmptyAction = Field(
         default=OnEmptyAction.warn, description="Action when selectors return empty"
     )
-
-    @field_validator("required_fields")
-    @classmethod
-    def _validate_required_fields(cls, value: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            value,
-            label="required_fields",
-            max_item_chars=MAX_SELECTOR_FIELD_NAME_CHARS,
-            case_insensitive=False,
-        )
 
 
 class ExecutionConfig(StrictConfigModel):
@@ -1271,32 +1240,18 @@ class OutputConfig(StrictConfigModel):
 class WebhookConfig(StrictConfigModel):
     """Webhook notification configuration."""
 
-    url: HttpUrl = Field(..., description="URL to POST webhook payload to")
+    url: PublicHttpUrl = Field(..., description="URL to POST webhook payload to")
     on: list[WebhookStatus] = Field(
         default_factory=lambda: [WebhookStatus.complete, WebhookStatus.partial],
         description="Job statuses that trigger the webhook",
     )
-    headers: dict[str, str] = Field(default_factory=dict, description="Custom HTTP headers")
+    headers: HttpHeaders = Field(default_factory=dict, description="Custom HTTP headers")
     timeout: int = Field(
         default=10,
         gt=0,
         le=MAX_WEBHOOK_TIMEOUT_SECONDS,
         description="Timeout in seconds",
     )
-
-    @field_validator("headers")
-    @classmethod
-    def _reject_invalid_headers(cls, value: dict[str, str]) -> dict[str, str]:
-        return _validate_http_headers(value)
-
-    @field_validator("url")
-    @classmethod
-    def _reject_unsafe_url(cls, value: HttpUrl) -> HttpUrl:
-        try:
-            assert_public_url(str(value), resolve_dns=False)
-        except UnsafeURLError as exc:
-            raise ValueError(str(exc)) from exc
-        return value
 
 
 # --- Top-Level Config ---
@@ -1308,8 +1263,8 @@ class ScrapeConfig(StrictConfigModel):
     Supports both Tier 1 (single target) and Tier 2 (multi-target) configs.
     """
 
-    project: str = Field(..., description="Project namespace")
-    name: str = Field(..., description="Unique job name within the project")
+    project: StorageComponent = Field(..., description="Project namespace")
+    name: StorageComponent = Field(..., description="Unique job name within the project")
 
     # Single target (Tier 1) or multiple targets (Tier 2) — one must be provided.
     target: Optional[TargetConfig] = None
@@ -1334,11 +1289,6 @@ class ScrapeConfig(StrictConfigModel):
     webhook: Optional[WebhookConfig] = None
     output: OutputConfig = Field(default_factory=OutputConfig)
     _resolved_secret_values: tuple[str, ...] = PrivateAttr(default=())
-
-    @field_validator("project", "name")
-    @classmethod
-    def _reject_unsafe_storage_component(cls, value: str) -> str:
-        return safe_path_part(value, label="project/name")
 
     @model_validator(mode="after")
     def _normalize_targets(self) -> ScrapeConfig:

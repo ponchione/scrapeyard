@@ -25,54 +25,50 @@ MIN_DEPLOYMENT_SECRET_LENGTH = 8
 _WITHHELD_MESSAGE = "invalid; the message is withheld because the value holds a deployment secret"
 
 
-def _surrogate_location(value: Any, location: tuple[str, ...] = ()) -> str | None:
-    """Return the dotted location of the first key or string with a surrogate."""
-
-    if isinstance(value, str):
-        if _SURROGATE_RE.search(value):
-            return ".".join(location) or "config"
-        return None
-    if isinstance(value, dict):
-        for key, item in value.items():
-            key_str = key if isinstance(key, str) else str(key)
-            if _SURROGATE_RE.search(key_str):
-                # Escaped, so the error message itself stays encodable.
-                part = key_str.encode("utf-8", "backslashreplace").decode("utf-8")
-                return ".".join((*location, part))
-            found = _surrogate_location(item, (*location, key_str))
-            if found is not None:
-                return found
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            found = _surrogate_location(item, (*location, str(index)))
-            if found is not None:
-                return found
-    return None
+def _format_location(parts: list[Any]) -> str:
+    if not parts:
+        return "config"
+    # Escaped, so the error message itself stays encodable.
+    return ".".join(
+        str(part).encode("utf-8", "backslashreplace").decode("utf-8") for part in parts
+    )
 
 
-def _reject_surrogates(data: dict[str, Any]) -> None:
-    location = _surrogate_location(data)
-    if location is not None:
-        raise ValueError(
-            f"Config strings must not contain surrogate code points (U+D800 to U+DFFF): "
-            f"{location}"
-        )
+def _scan_config_strings(data: dict[str, Any]) -> set[str]:
+    """Reject surrogate code points and collect all deployment secret references."""
+    references: set[str] = set()
+    path: list[Any] = []
 
+    def _walk(value: Any) -> None:
+        if isinstance(value, str):
+            if not value.isascii() and _SURROGATE_RE.search(value):
+                raise ValueError(
+                    "Config strings must not contain surrogate code points (U+D800 to U+DFFF): "
+                    f"{_format_location(path)}"
+                )
+            if "${" in value:
+                for match in _SECRET_REFERENCE_RE.finditer(value):
+                    references.add(match.group(1))
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                path.append(key)
+                if isinstance(key, str) and not key.isascii() and _SURROGATE_RE.search(key):
+                    raise ValueError(
+                        "Config strings must not contain surrogate code points (U+D800 to U+DFFF): "
+                        f"{_format_location(path)}"
+                    )
+                _walk(item)
+                path.pop()
+            return
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                path.append(index)
+                _walk(item)
+                path.pop()
 
-def _secret_references(value: Any) -> set[str]:
-    if isinstance(value, dict):
-        references: set[str] = set()
-        for item in value.values():
-            references.update(_secret_references(item))
-        return references
-    if isinstance(value, list):
-        references = set()
-        for item in value:
-            references.update(_secret_references(item))
-        return references
-    if isinstance(value, str):
-        return {match.group(1) for match in _SECRET_REFERENCE_RE.finditer(value)}
-    return set()
+    _walk(data)
+    return references
 
 
 def _browser_header_secret_reference(data: dict[str, Any]) -> str | None:
@@ -117,21 +113,17 @@ def _resolve_secret_references(value: Any, resolved_secrets: dict[str, str]) -> 
     return _SECRET_REFERENCE_RE.sub(_replace, value)
 
 
+def _require_literal_field(data: dict[str, Any], field: str) -> str:
+    value = data.get(field)
+    if not isinstance(value, str) or _SECRET_REFERENCE_RE.search(value):
+        raise ValueError(
+            f"Config {field} must be a literal string before secret references are resolved"
+        )
+    return value
+
+
 def _literal_project(data: dict[str, Any]) -> str:
-    project = data.get("project")
-    if not isinstance(project, str) or _SECRET_REFERENCE_RE.search(project):
-        raise ValueError(
-            "Config project must be a literal string before secret references are resolved"
-        )
-    return safe_path_part(project, label="project")
-
-
-def _require_literal_name(data: dict[str, Any]) -> None:
-    name = data.get("name")
-    if not isinstance(name, str) or _SECRET_REFERENCE_RE.search(name):
-        raise ValueError(
-            "Config name must be a literal string before secret references are resolved"
-        )
+    return safe_path_part(_require_literal_field(data, "project"), label="project")
 
 
 def parse_config_project(yaml_str: str) -> tuple[dict[str, Any], str]:
@@ -181,15 +173,15 @@ def _input_path(data: Any, loc: tuple[int | str, ...]) -> tuple[Any, ...]:
     return tuple(path)
 
 
-def _holds_secret(value: Any, secrets: Iterable[str]) -> bool:
+def _holds_secret(value: Any, folded_secrets: tuple[str, ...]) -> bool:
     """Whether any string in *value* contains a resolved secret, in any case."""
     if isinstance(value, dict):
-        return any(_holds_secret(item, secrets) for item in value.values())
+        return any(_holds_secret(item, folded_secrets) for item in value.values())
     if isinstance(value, (list, tuple)):
-        return any(_holds_secret(item, secrets) for item in value)
+        return any(_holds_secret(item, folded_secrets) for item in value)
     if isinstance(value, str):
         folded = value.casefold()
-        return any(secret.casefold() in folded for secret in secrets)
+        return any(secret in folded for secret in folded_secrets)
     return False
 
 
@@ -216,8 +208,7 @@ def _redact_secret_spellings(text: str, secrets: Iterable[str]) -> str:
 
 def load_config_mapping(data: dict[str, Any]) -> ScrapeConfig:
     """Validate a parsed YAML mapping into a ScrapeConfig."""
-    _reject_surrogates(data)
-    references = _secret_references(data)
+    references = _scan_config_strings(data)
     resolved_secrets: dict[str, str] = {}
     if references:
         in_browser_headers = _browser_header_secret_reference(data)
@@ -228,7 +219,7 @@ def load_config_mapping(data: dict[str, Any]) -> ScrapeConfig:
                 "any origin"
             )
         project = _literal_project(data)
-        _require_literal_name(data)
+        _require_literal_field(data, "name")
         policy = get_settings().parsed_secret_reference_allowlist()
         allowed = policy.get(project, frozenset()) | policy.get("*", frozenset())
         denied = sorted(references - allowed)
@@ -246,10 +237,10 @@ def load_config_mapping(data: dict[str, Any]) -> ScrapeConfig:
                     f"{MIN_DEPLOYMENT_SECRET_LENGTH} characters"
                 )
             resolved_secrets[reference] = resolved
-    payload = _resolve_secret_references(data, resolved_secrets) if resolved_secrets else data
+    resolved_data = _resolve_secret_references(data, resolved_secrets) if resolved_secrets else data
     try:
         with config_regex_budget():
-            config = ScrapeConfig(**payload)
+            config = ScrapeConfig(**resolved_data)
     except Exception as exc:
         if not resolved_secrets:
             raise
@@ -272,20 +263,18 @@ def load_config_mapping(data: dict[str, Any]) -> ScrapeConfig:
         # was raised for holds a secret: every message that quotes a value
         # is raised on one that still holds the whole of it.
         secret_paths = list(_secret_paths(data))
-        secrets = [secret for secret in resolved_secrets.values() if secret]
+        folded_secrets = tuple(secret.casefold() for secret in resolved_secrets.values())
         messages = []
         for error in exc.errors(include_url=False):
             path = _input_path(data, error["loc"])
             message = error["msg"]
             if any(secret[: len(path)] == path for secret in secret_paths) or _holds_secret(
-                error.get("input"), secrets
+                error.get("input"), folded_secrets
             ):
                 message = _WITHHELD_MESSAGE
             location = ".".join(str(part) for part in error["loc"]) or "config"
             messages.append(f"{location}: {message}")
         detail = "; ".join(messages)
         raise ValueError(_redact_secret_spellings(detail, resolved_secrets.values())) from None
-    config._resolved_secret_values = tuple(
-        value for value in dict.fromkeys(resolved_secrets.values()) if value
-    )
+    config._resolved_secret_values = tuple(dict.fromkeys(resolved_secrets.values()))
     return config

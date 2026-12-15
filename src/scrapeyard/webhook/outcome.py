@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
+from scrapeyard.common.dt import as_utc
 from scrapeyard.runtime.metrics import RETRIES, WEBHOOK_DELIVERIES, mark_last_success
 from scrapeyard.storage.protocols import WebhookOutboxStore
 from scrapeyard.storage.webhook_outbox import WebhookFailureReason
@@ -40,12 +41,6 @@ class RetryPolicy:
 
     def delivery_age_seconds(self, delivery: QueuedWebhookDelivery, now: datetime) -> float:
         return max(0.0, (as_utc(now) - as_utc(delivery.created_at)).total_seconds())
-
-
-def as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 def terminal_reason(reason: WebhookDispatchReason | None) -> WebhookFailureReason:
@@ -104,21 +99,14 @@ def log_dead_letter(
     elif reason is WebhookFailureReason.age_exhausted:
         level = logger.error
         message = "Webhook age exhaustion"
-    level(
-        "%s delivery_id=%s job_id=%s run_id=%s event=%s "
-        "attempt_count=%s max_attempts=%s delivery_age_seconds=%.3f "
-        "max_age_seconds=%s reason_code=%s "
-        "recovery_action=retain_dead_letter",
+    log_delivery_event(
+        level,
         message,
-        delivery.delivery_id,
-        delivery.job_id,
-        delivery.run_id,
-        delivery.event,
-        delivery.attempts,
-        policy.max_attempts,
-        policy.delivery_age_seconds(delivery, failed_at),
-        policy.max_age_seconds,
-        reason.value,
+        delivery,
+        now=failed_at,
+        policy=policy,
+        reason_code=reason.value,
+        recovery_action="retain_dead_letter",
     )
 
 
@@ -129,7 +117,7 @@ def log_delivery_event(
     *,
     now: datetime,
     policy: RetryPolicy,
-    reason_code: str,
+    reason_code: str | None,
     recovery_action: str,
     extra_fmt: str = "",
     extra_args: tuple[object, ...] = (),
@@ -212,21 +200,16 @@ async def persist_attempt_outcome(
 ) -> None:
     completed_at = now_fn()
     reason_code = None if result.reason_code is None else result.reason_code.value
-    logger.info(
-        "Webhook attempt completed delivery_id=%s job_id=%s run_id=%s "
-        "event=%s attempt_count=%s max_attempts=%s "
-        "delivery_age_seconds=%.3f max_age_seconds=%s "
-        "outcome=%s reason_code=%s recovery_action=persist_outcome",
-        reserved.delivery_id,
-        reserved.job_id,
-        reserved.run_id,
-        reserved.event,
-        reserved.attempts,
-        policy.max_attempts,
-        policy.delivery_age_seconds(reserved, completed_at),
-        policy.max_age_seconds,
-        result.status.value,
-        reason_code,
+    log_delivery_event(
+        logger.info,
+        "Webhook attempt completed",
+        reserved,
+        now=completed_at,
+        policy=policy,
+        reason_code=reason_code,
+        recovery_action="persist_outcome",
+        extra_fmt="outcome=%s",
+        extra_args=(result.status.value,),
     )
     WEBHOOK_DELIVERIES.labels(result.status.value).inc()
 
@@ -241,53 +224,47 @@ async def persist_attempt_outcome(
         return
 
     if result.status is WebhookDispatchStatus.permanent_failed:
-        reason = terminal_reason(result.reason_code)
-        transitioned = await outbox_store.mark_failed(
-            reserved.delivery_id,
+        await fail_delivery(
+            outbox_store,
+            reserved,
             failed_at=completed_at,
-            reason=reason,
+            reason=terminal_reason(result.reason_code),
             last_error=result.last_error or "Non-retryable webhook failure",
-            expected_attempts=reserved.attempts,
-        )
-        if transitioned:
-            log_dead_letter(reserved, completed_at, reason, policy)
-        return
-
-    if reserved.attempts >= policy.max_attempts:
-        await fail_delivery(
-            outbox_store,
-            reserved,
-            failed_at=completed_at,
-            reason=WebhookFailureReason.attempt_exhausted,
-            last_error="Maximum total webhook delivery attempts reached",
             policy=policy,
         )
         return
 
+    completed_at_utc = as_utc(completed_at)
     deadline = policy.delivery_deadline(reserved)
-    if as_utc(completed_at) >= deadline:
-        await fail_delivery(
-            outbox_store,
-            reserved,
-            failed_at=completed_at,
-            reason=WebhookFailureReason.age_exhausted,
-            last_error="Maximum webhook delivery age reached after retryable failure",
-            policy=policy,
-        )
-        return
-
     delay = max(
         policy.backoff_delay(max(reserved.attempts - 1, 0)),
         result.retry_after_seconds or 0.0,
     )
-    remaining_seconds = (deadline - as_utc(completed_at)).total_seconds()
-    if delay >= remaining_seconds:
+    remaining_seconds = (deadline - completed_at_utc).total_seconds()
+    exhaustion: tuple[WebhookFailureReason, str] | None = None
+    if reserved.attempts >= policy.max_attempts:
+        exhaustion = (
+            WebhookFailureReason.attempt_exhausted,
+            "Maximum total webhook delivery attempts reached",
+        )
+    elif completed_at_utc >= deadline:
+        exhaustion = (
+            WebhookFailureReason.age_exhausted,
+            "Maximum webhook delivery age reached after retryable failure",
+        )
+    elif delay >= remaining_seconds:
+        exhaustion = (
+            WebhookFailureReason.age_exhausted,
+            "Next retry cannot occur before maximum delivery age",
+        )
+    if exhaustion is not None:
+        reason, error_message = exhaustion
         await fail_delivery(
             outbox_store,
             reserved,
             failed_at=completed_at,
-            reason=WebhookFailureReason.age_exhausted,
-            last_error="Next retry cannot occur before maximum delivery age",
+            reason=reason,
+            last_error=error_message,
             policy=policy,
         )
         return
@@ -302,20 +279,14 @@ async def persist_attempt_outcome(
     )
     if transitioned:
         RETRIES.labels("webhook", "scheduled").inc()
-        logger.info(
-            "Webhook retry scheduled delivery_id=%s job_id=%s run_id=%s "
-            "event=%s attempt_count=%s max_attempts=%s "
-            "delivery_age_seconds=%.3f max_age_seconds=%s "
-            "reason_code=%s retry_delay_seconds=%.3f "
-            "recovery_action=wait_for_due_time",
-            reserved.delivery_id,
-            reserved.job_id,
-            reserved.run_id,
-            reserved.event,
-            reserved.attempts,
-            policy.max_attempts,
-            policy.delivery_age_seconds(reserved, completed_at),
-            policy.max_age_seconds,
-            reason_code,
-            delay,
+        log_delivery_event(
+            logger.info,
+            "Webhook retry scheduled",
+            reserved,
+            now=completed_at,
+            policy=policy,
+            reason_code=reason_code,
+            recovery_action="wait_for_due_time",
+            extra_fmt="retry_delay_seconds=%.3f",
+            extra_args=(delay,),
         )

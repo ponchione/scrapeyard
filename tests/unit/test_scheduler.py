@@ -78,19 +78,20 @@ def test_yaml_parser_errors_have_a_bounded_config_failure_code():
     )
 
 
-def test_register_job_adds_a_job():
+def test_register_replace_and_remove_job_lifecycle():
     svc = _make_service()
-    svc.register_job("job-1", "*/5 * * * *")
-    aps_job = svc._scheduler.get_job("job-1")
-    assert aps_job is not None
+    svc.shutdown()  # shutdown before start is a noop
+    svc.remove_job("no-such-job")
+    assert svc.get_next_run_time("unknown-job") is None
 
-
-def test_register_job_replaces_existing():
-    svc = _make_service()
     svc.register_job("job-1", "*/5 * * * *")
-    svc.register_job("job-1", "0 * * * *")
-    aps_job = svc._scheduler.get_job("job-1")
-    assert aps_job is not None
+    assert svc._scheduler.get_job("job-1") is not None
+    svc.remove_job("job-1")
+    assert svc._scheduler.get_job("job-1") is None
+
+    svc.register_job("job-2", "*/5 * * * *")
+    svc.register_job("job-2", "0 * * * *")
+    assert svc._scheduler.get_job("job-2") is not None
 
 
 def test_register_job_uses_explicit_timezone_and_bounded_misfire_policy():
@@ -195,35 +196,19 @@ def test_a_schedule_reads_day_of_week_as_cron_does(day_of_week, days):
     assert fired == days
 
 
-def test_remove_job_silent_for_nonexistent():
-    svc = _make_service()
-    svc.remove_job("no-such-job")
-
-
-def test_remove_job_removes_existing():
-    svc = _make_service()
-    svc.register_job("job-1", "*/5 * * * *")
-    svc.remove_job("job-1")
-    assert svc._scheduler.get_job("job-1") is None
-
-
-def test_shutdown_before_start_is_noop():
-    svc = _make_service()
-    svc.shutdown()
-
-
-def test_get_next_run_time_returns_none_for_unknown():
-    svc = _make_service()
-    assert svc.get_next_run_time("unknown-job") is None
-
-
-async def test_get_next_run_time_returns_datetime_for_registered():
+async def test_running_scheduler_next_run_time_pause_and_shutdown():
     svc = _make_service()
     svc._scheduler.start()
     try:
-        svc.register_job("job-1", "*/5 * * * *")
-        nrt = svc.get_next_run_time("job-1")
-        assert nrt is not None
+        svc.register_job("job-enabled", "*/5 * * * *")
+        svc.register_job("job-disabled", "*/5 * * * *", enabled=False)
+        assert svc.get_next_run_time("job-enabled") is not None
+        disabled = svc._scheduler.get_job("job-disabled")
+        assert disabled is not None
+        assert disabled.next_run_time is None
+        with patch.object(svc._scheduler, "shutdown") as mock_shutdown:
+            svc.shutdown()
+            mock_shutdown.assert_called_once_with(wait=False)
     finally:
         svc._scheduler.shutdown(wait=False)
 
@@ -320,9 +305,7 @@ async def test_trigger_job_recovers_and_requeues_stale_running_run():
     )
     pool.enqueue.assert_awaited_once_with(
         "job-1",
-        CONFIG_YAML,
-        "normal",
-        False,
+        priority="normal",
         run_id="run-new",
         trigger="scheduled",
     )
@@ -438,9 +421,7 @@ async def test_trigger_job_recovers_missing_delivery_with_original_run_id():
     )
     pool.enqueue.assert_awaited_once_with(
         "job-1",
-        CONFIG_YAML,
-        "normal",
-        False,
+        priority="normal",
         run_id="run-stale",
         trigger="scheduled",
     )
@@ -759,19 +740,6 @@ async def test_decrypt_failure_persists_sanitized_schedule_health(tmp_path):
         svc.shutdown()
 
 
-async def test_register_job_disabled_pauses():
-    """register_job with enabled=False should pause the job."""
-    svc = _make_service()
-    svc._scheduler.start()
-    try:
-        svc.register_job("job-1", "*/5 * * * *", enabled=False)
-        aps_job = svc._scheduler.get_job("job-1")
-        assert aps_job is not None
-        assert aps_job.next_run_time is None
-    finally:
-        svc.shutdown()
-
-
 async def test_paused_failure_is_hidden_and_resume_restores_degraded_health():
     svc = _make_service()
     svc._scheduler.start()
@@ -794,14 +762,3 @@ async def test_paused_failure_is_hidden_and_resume_restores_degraded_health():
         assert "job_id=job-1" in (svc.background_detail or "")
     finally:
         svc.shutdown()
-
-
-async def test_shutdown_calls_scheduler_shutdown():
-    svc = _make_service()
-    svc._scheduler.start()
-    try:
-        with patch.object(svc._scheduler, "shutdown") as mock_shutdown:
-            svc.shutdown()
-            mock_shutdown.assert_called_once_with(wait=False)
-    finally:
-        svc._scheduler.shutdown(wait=False)

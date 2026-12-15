@@ -55,6 +55,8 @@ async def _claim(
     *,
     job_id: str = "job-1",
     run_id: str = "run-1",
+    trigger: str = "adhoc",
+    schedule_cron: str | None = None,
 ) -> None:
     await store.save_job(
         Job(
@@ -64,16 +66,24 @@ async def _claim(
             config_yaml=config_yaml,
             status=JobStatus.queued,
             updated_at=NOW,
+            schedule_cron=schedule_cron,
             current_run_id=run_id,
         )
     )
     assert await store.claim_run(
-        run_id,
-        job_id,
-        "adhoc",
-        hashlib.sha256(config_yaml.encode()).hexdigest(),
-        NOW,
+        run_id, job_id, trigger, hashlib.sha256(config_yaml.encode()).hexdigest(), NOW
     )
+
+
+async def _seed_bad_then_good_candidates(store: SQLiteJobStore) -> str:
+    for suffix in ("a", "b"):
+        await _terminal_without_intent(
+            store, _yaml(), job_id=f"job-{suffix}", run_id=f"run-{suffix}"
+        )
+    async with get_db("jobs.db") as db:
+        await db.execute("UPDATE job_runs SET config_yaml = 'invalid: yaml: value' WHERE run_id = 'run-a'")
+        await db.commit()
+    return deterministic_delivery_id(job_id="job-b", run_id="run-b", event="job.complete")
 
 
 async def _terminal_without_intent(
@@ -327,30 +337,9 @@ async def test_stale_scheduled_run_uses_snapshot_after_future_config_update(
         target="future.example.com",
         webhook_url="https://hooks.example.com/future",
     )
-    await store.save_job(
-        Job(
-            job_id="job-1",
-            project="test",
-            name="recovery-job",
-            config_yaml=old_config,
-            status=JobStatus.queued,
-            updated_at=NOW,
-            schedule_cron="*/5 * * * *",
-            current_run_id="run-1",
-        )
-    )
-    assert await store.claim_run(
-        "run-1",
-        "job-1",
-        "scheduled",
-        hashlib.sha256(old_config.encode()).hexdigest(),
-        NOW,
-    )
+    await _claim(store, old_config, trigger="scheduled", schedule_cron="*/5 * * * *")
     assert await store.recover_stale_run(
-        "job-1",
-        "run-1",
-        NOW + timedelta(seconds=1),
-        NOW + timedelta(minutes=1),
+        "job-1", "run-1", NOW + timedelta(seconds=1), NOW + timedelta(minutes=1)
     )
     updated = await store.update_scheduled_job(
         "job-1",
@@ -363,20 +352,10 @@ async def test_stale_scheduled_run_uses_snapshot_after_future_config_update(
         updated_at=NOW + timedelta(minutes=2),
     )
 
-    first = await reconcile_terminal_webhook_intents(
-        job_store=store,
-        result_store=_result_store(),
-    )
-    second = await reconcile_terminal_webhook_intents(
-        job_store=store,
-        result_store=_result_store(),
-    )
+    first = await reconcile_terminal_webhook_intents(job_store=store, result_store=_result_store())
+    second = await reconcile_terminal_webhook_intents(job_store=store, result_store=_result_store())
 
-    delivery_id = deterministic_delivery_id(
-        job_id="job-1",
-        run_id="run-1",
-        event="job.failed",
-    )
+    delivery_id = deterministic_delivery_id(job_id="job-1", run_id="run-1", event="job.failed")
     delivery = await fetch_webhook_delivery(delivery_id)
     assert updated.action is ScheduledJobMutationAction.updated
     assert first.repaired == 1
@@ -411,80 +390,29 @@ async def test_parent_config_change_does_not_replace_run_snapshot(
 async def test_bad_candidate_does_not_block_later_candidate_in_same_pass(
     store: SQLiteJobStore,
 ) -> None:
-    await _terminal_without_intent(
-        store,
-        _yaml(),
-        job_id="job-a",
-        run_id="run-a",
-    )
-    await _terminal_without_intent(
-        store,
-        _yaml(),
-        job_id="job-b",
-        run_id="run-b",
-    )
-    async with get_db("jobs.db") as db:
-        await db.execute(
-            "UPDATE job_runs SET config_yaml = 'invalid: yaml: value' "
-            "WHERE run_id = 'run-a'"
-        )
-        await db.commit()
+    repaired_id = await _seed_bad_then_good_candidates(store)
 
     with pytest.raises(TerminalIntentReconciliationError):
-        await reconcile_terminal_webhook_intents(
-            job_store=store,
-            result_store=_result_store(),
-        )
+        await reconcile_terminal_webhook_intents(job_store=store, result_store=_result_store())
 
-    repaired_id = deterministic_delivery_id(
-        job_id="job-b",
-        run_id="run-b",
-        event="job.complete",
-    )
     assert await fetch_webhook_delivery(repaired_id) is not None
 
 
 async def test_bad_candidate_is_rotated_behind_later_bounded_batch(
     store: SQLiteJobStore,
 ) -> None:
-    await _terminal_without_intent(
-        store,
-        _yaml(),
-        job_id="job-a",
-        run_id="run-a",
-    )
-    await _terminal_without_intent(
-        store,
-        _yaml(),
-        job_id="job-b",
-        run_id="run-b",
-    )
-    async with get_db("jobs.db") as db:
-        await db.execute(
-            "UPDATE job_runs SET config_yaml = 'invalid: yaml: value' "
-            "WHERE run_id = 'run-a'"
-        )
-        await db.commit()
+    repaired_id = await _seed_bad_then_good_candidates(store)
 
     with pytest.raises(TerminalIntentReconciliationError):
         await reconcile_terminal_webhook_intents(
-            job_store=store,
-            result_store=_result_store(),
-            batch_size=1,
+            job_store=store, result_store=_result_store(), batch_size=1
         )
 
     summary = await reconcile_terminal_webhook_intents(
-        job_store=store,
-        result_store=_result_store(),
-        batch_size=1,
+        job_store=store, result_store=_result_store(), batch_size=1
     )
 
     assert summary.repaired == 1
-    repaired_id = deterministic_delivery_id(
-        job_id="job-b",
-        run_id="run-b",
-        event="job.complete",
-    )
     assert await fetch_webhook_delivery(repaired_id) is not None
 
 

@@ -213,7 +213,16 @@ async def fetch_webhook_delivery(delivery_id: str) -> WebhookDelivery | None:
 
 async def list_pending_webhook_deliveries(*, limit: int = 10_000) -> list[WebhookDelivery]:
     """List all currently pending webhook deliveries via the public outbox store."""
-    return await SQLiteWebhookOutboxStore().list_due_pending(now=_FAR_FUTURE, limit=limit)
+    headers = await SQLiteWebhookOutboxStore().list_due_pending_headers(
+        now=_FAR_FUTURE,
+        limit=limit,
+    )
+    deliveries: list[WebhookDelivery] = []
+    for header in headers:
+        delivery = await fetch_webhook_delivery(header.delivery_id)
+        if delivery is not None:
+            deliveries.append(delivery)
+    return deliveries
 
 
 async def claim_job_run(

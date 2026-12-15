@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Coroutine
-from contextlib import suppress
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -51,10 +50,8 @@ class AwaitableCancelled(Exception):
 def _consume_task_result(task: asyncio.Future[Any]) -> None:
     """Retrieve a late task exception without ever blocking its caller."""
 
-    if task.cancelled():
-        return
-    with suppress(Exception, asyncio.CancelledError):
-        task.result()
+    if not task.cancelled():
+        task.exception()
 
 
 def consume_result_when_done(future: asyncio.Future[Any]) -> None:
@@ -91,25 +88,14 @@ async def await_with_timeout(
 
     task = asyncio.ensure_future(awaitable)
     try:
-        if timeout is None:
-            try:
-                return await shield(task)
-            except asyncio.CancelledError:
-                if task.cancelled():
-                    raise AwaitableCancelled from None
-                raise
-        if timeout > 0:
-            done, _pending = await asyncio.wait({task}, timeout=timeout)
-            if task in done:
-                if task.cancelled():
-                    raise AwaitableCancelled
-                return task.result()
+        if timeout is None or timeout > 0:
+            await asyncio.wait((task,), timeout=timeout)
         else:
             await asyncio.sleep(0)
-            if task.done():
-                if task.cancelled():
-                    raise AwaitableCancelled
-                return task.result()
+        if task.done():
+            if task.cancelled():
+                raise AwaitableCancelled
+            return task.result()
         cancel_task_nowait(task)
         raise TimeoutError
     except asyncio.CancelledError:

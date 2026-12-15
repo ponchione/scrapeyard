@@ -17,7 +17,7 @@ from arq.connections import RedisSettings
 
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName, RunBudget
 from scrapeyard.common.crontab import standard_day_of_week
-from scrapeyard.common.json_encoding import compact_json_bytes, compact_json_size
+from scrapeyard.common.json_encoding import compact_json_size, iter_json_bytes
 from scrapeyard.common.settings import ServiceSettings
 from scrapeyard.config.schema import (
     FetcherType,
@@ -48,7 +48,7 @@ from scrapeyard.queue.validation_policy import apply_validation
 from scrapeyard.queue.worker import scrape_task
 from scrapeyard.queue.worker_context import PersistedJobResult
 from scrapeyard.queue.worker_output import format_output, materialize_output_artifact
-from scrapeyard.queue.worker_recovery import handle_worker_cancellation
+from scrapeyard.queue.worker_recovery import RunRecovery, handle_worker_cancellation
 from scrapeyard.scheduler.cron import SchedulerService
 from scrapeyard.storage.types import (
     SaveResultMeta,
@@ -242,43 +242,33 @@ async def test_terminal_reconciliation_attaches_summary_and_skips_load_config_wi
     no_webhook_yaml = CONFIG_YAML
     no_webhook_candidate = TerminalWebhookCandidate(
         job_id="job-1",
-        project="test",
-        name="job-1",
         run_id="run-1",
         status=JobStatus.complete,
         config_yaml=no_webhook_yaml,
         config_hash=hashlib.sha256(no_webhook_yaml.encode()).hexdigest(),
         has_config_snapshot=True,
-        parent_status=JobStatus.complete,
-        current_run_id="run-1",
         started_at=NOW,
         heartbeat_at=NOW,
         completed_at=NOW,
         record_count=1,
         error_count=0,
         existing_delivery_id=None,
-        existing_delivery_status=None,
         existing_delivery_scrubbed_at=None,
     )
     broken_yaml = "not: [valid: yaml"
     broken_candidate = TerminalWebhookCandidate(
         job_id="job-2",
-        project="test",
-        name="job-2",
         run_id="run-2",
         status=JobStatus.complete,
         config_yaml=broken_yaml,
         config_hash=hashlib.sha256(broken_yaml.encode()).hexdigest(),
         has_config_snapshot=True,
-        parent_status=JobStatus.complete,
-        current_run_id="run-2",
         started_at=NOW,
         heartbeat_at=NOW,
         completed_at=NOW,
         record_count=0,
         error_count=0,
         existing_delivery_id=None,
-        existing_delivery_status=None,
         existing_delivery_scrubbed_at=None,
     )
     job_store = AsyncMock()
@@ -839,14 +829,16 @@ async def test_handle_worker_cancellation_completes_recovery_under_repeated_canc
 
     task = asyncio.create_task(
         handle_worker_cancellation(
-            job_id="job-1",
-            run_id="run-1",
-            context=None,
-            heartbeat=None,
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            webhook_dispatcher=None,
+            RunRecovery(
+                job_id="job-1",
+                run_id="run-1",
+                context=None,
+                heartbeat=None,
+                job_store=job_store,
+                result_store=result_store,
+                error_store=error_store,
+                webhook_dispatcher=None,
+            )
         )
     )
     await asyncio.wait_for(started.wait(), timeout=1)
@@ -1306,7 +1298,7 @@ def test_compact_json_size_is_byte_exact_across_batched_and_nested_structures() 
         {"wide": {f"k{i}": i for i in range(50)}},
     ]
     for sample in samples:
-        assert compact_json_size(sample) == len(compact_json_bytes(sample))
+        assert compact_json_size(sample) == len(b"".join(iter_json_bytes(sample)))
 
 
 # ---------------------------------------------------------------------------

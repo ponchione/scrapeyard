@@ -5,17 +5,22 @@ import logging
 from collections.abc import AsyncIterator
 
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
 
-from scrapeyard.api.auth import AuthScope, authorize_request, parse_api_credentials
+from scrapeyard.api.auth import parse_api_credentials
 from scrapeyard.api.dependencies import get_job_store, get_result_store
 from scrapeyard.api.middleware import APIKeyAuthMiddleware
 from scrapeyard.api.routes import router
 from scrapeyard.common.settings import get_settings
 from scrapeyard.engine.scraper import TargetResult
-from scrapeyard.main import http_exception_handler, request_validation_exception_handler
+from scrapeyard.main import (
+    http_exception_handler,
+    liveness,
+    readiness,
+    request_validation_exception_handler,
+)
 from scrapeyard.models.job import Job, JobStatus
 from scrapeyard.storage.database import get_db
 
@@ -89,12 +94,18 @@ async def authorized_client(test_app) -> AsyncIterator[AsyncClient]:
     del test_app
     auth_app = FastAPI()
     auth_app.include_router(router)
+    auth_app.add_api_route("/health/live", liveness, methods=["GET"])
+    auth_app.add_api_route("/health/ready", readiness, methods=["GET"])
     auth_app.add_exception_handler(HTTPException, http_exception_handler)
     auth_app.add_exception_handler(
         RequestValidationError,
         request_validation_exception_handler,
     )
-    auth_app.add_middleware(APIKeyAuthMiddleware, credentials=_credentials())
+    auth_app.add_middleware(
+        APIKeyAuthMiddleware,
+        credentials=_credentials(),
+        exempt_paths={"/health", "/health/live"},
+    )
     transport = ASGITransport(app=auth_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
@@ -519,41 +530,19 @@ async def test_untrusted_mode_requires_transport_admin_for_overrides(
 
 
 @pytest.mark.asyncio
-async def test_public_liveness_is_minimal_and_detailed_health_requires_scope():
-    app = FastAPI()
+async def test_public_liveness_is_minimal_and_detailed_health_requires_scope(
+    authorized_client,
+):
+    live = await authorized_client.get("/health/live")
+    anon_ready = await authorized_client.get("/health/ready")
+    reader_ready = await authorized_client.get("/health/ready", headers=_headers("reader"))
+    monitor_ready = await authorized_client.get("/health/ready", headers=_headers("monitor"))
 
-    @app.get("/health/live")
-    async def live():
-        return {"status": "ok"}
-
-    @app.get("/health/ready")
-    async def ready(request: Request):
-        authorize_request(request, AuthScope.health_detail)
-        return {"status": "ok", "dependencies": {"sqlite": {"ok": True}}}
-
-    app.add_exception_handler(HTTPException, http_exception_handler)
-    app.add_middleware(
-        APIKeyAuthMiddleware,
-        credentials=_credentials(),
-        exempt_paths={"/health/live"},
-    )
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        live_response = await client.get("/health/live")
-        reader_response = await client.get(
-            "/health/ready",
-            headers=_headers("reader"),
-        )
-        monitor_response = await client.get(
-            "/health/ready",
-            headers=_headers("monitor"),
-        )
-
-    assert live_response.json() == {"status": "ok"}
-    assert "dependencies" not in live_response.json()
-    assert reader_response.status_code == 403
-    assert monitor_response.status_code == 200
-    assert "dependencies" in monitor_response.json()
+    assert live.status_code == 200 and live.json() == {"status": "ok"}
+    assert anon_ready.status_code == 401
+    assert reader_ready.status_code == 403
+    assert monitor_ready.status_code in (200, 503)
+    assert "dependencies" in monitor_ready.json()
 
 
 @pytest.mark.asyncio

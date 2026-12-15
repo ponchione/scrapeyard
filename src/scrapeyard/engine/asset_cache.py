@@ -37,13 +37,13 @@ _DROPPED_HEADERS = frozenset({
 })
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CachedAsset:
     status: int
     headers: dict[str, str]
     body: bytes
     expires_at: float
-    size: int = 0
+    size: int
 
 
 def freshness_seconds(headers: dict[str, str]) -> float | None:

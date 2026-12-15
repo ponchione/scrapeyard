@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 
 from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.common.budgets import BudgetExceeded
@@ -19,9 +20,8 @@ from scrapeyard.engine.resilience import CircuitBreaker, CircuitState, ResultVal
 from scrapeyard.engine.scrape_models import SELF_IMPOSED_ERROR_TYPES
 from scrapeyard.engine.scraper import TargetResult, TargetStatus
 from scrapeyard.engine.url_guard import redact_userinfo_in_url, url_host_label
-from scrapeyard.models.job import ErrorRecord
+from scrapeyard.models.job import ActionTaken, ErrorRecord
 from scrapeyard.queue.browser_limiter import BrowserExecutionLimiter
-from scrapeyard.queue.cancellation import RunActivityGuard
 from scrapeyard.queue.error_records import TargetErrorRecorder
 from scrapeyard.queue.target_execution import (
     TargetRuntimeContext,
@@ -57,8 +57,6 @@ def _denied_host_result(url: str) -> TargetResult:
 async def process_all_targets(
     *,
     context: JobExecutionContext,
-    job_id: str,
-    run_id: str | None,
     circuit_breaker: CircuitBreaker,
     rate_limiter: DomainRateLimiter,
     browser_limiter: BrowserExecutionLimiter | None,
@@ -75,8 +73,8 @@ async def process_all_targets(
     denied_hosts: set[str] = set()
     target_context = TargetProcessingContext(
         config=config,
-        job_id=job_id,
-        run_id=run_id,
+        job_id=context.job_id,
+        run_id=context.run_id,
         settings=context.settings,
         adaptive_dir=context.adaptive_dir,
         run_artifacts_dir=context.run_artifacts_dir,
@@ -170,12 +168,10 @@ async def process_all_targets(
                     fetcher=target_cfg.fetcher.value,
                     duration_seconds=monotonic() - target_started,
                 )
-            if not cancelled:
-                await flush_errors(
-                    error_store,
-                    pending_errors,
-                    activity=context.activity,
-                )
+            if not cancelled and pending_errors:
+                await context.activity.checkpoint("before_error_flush")
+                await error_store.log_errors(pending_errors)
+                await context.activity.checkpoint("after_error_flush")
 
     # Replay launches no browser, so there is nothing to share.
     browser_pool = (
@@ -213,8 +209,8 @@ async def process_all_targets(
                         # Results are already extracted; a failed close must not lose them.
                         logger.warning(
                             "Closing shared browsers failed job_id=%s run_id=%s error_type=%s",
-                            job_id,
-                            run_id,
+                            context.job_id,
+                            context.run_id,
                             type(exc).__name__,
                         )
 
@@ -240,7 +236,7 @@ async def fetch_and_validate_target(
     circuit_open = (
         None
         if context.replay
-        else await guard_target_execution(
+        else guard_target_execution(
             runtime=runtime,
             target_cfg=target_cfg,
             circuit_breaker=context.circuit_breaker,
@@ -257,38 +253,25 @@ async def fetch_and_validate_target(
     log_target_fetch(target_cfg, runtime)
     try:
         qualification_checkpoint("during_target_execution")
-        if target_cfg.fetcher in (FetcherType.dynamic, FetcherType.stealthy) and not context.replay:
-            if context.browser_limiter is None:
-                return await _scrape_and_validate_target(
-                    target_cfg,
-                    context,
-                    runtime,
-                    recorder,
-                    scrape=scrape,
-                    target_index=target_index,
-                )
-            async with context.browser_limiter.slot():
-                return await _scrape_and_validate_target(
-                    target_cfg,
-                    context,
-                    runtime,
-                    recorder,
-                    scrape=scrape,
-                    target_index=target_index,
-                )
-        return await _scrape_and_validate_target(
-            target_cfg,
-            context,
-            runtime,
-            recorder,
-            scrape=scrape,
-            target_index=target_index,
+        slot = (
+            context.browser_limiter.slot()
+            if (
+                target_cfg.fetcher in (FetcherType.dynamic, FetcherType.stealthy)
+                and not context.replay
+                and context.browser_limiter is not None
+            )
+            else nullcontext()
         )
-    except asyncio.CancelledError:
-        context.circuit_breaker.abort_probe(runtime.domain, runtime.circuit_probe)
-        runtime.circuit_probe = None
-        raise
-    except RunOwnershipError:
+        async with slot:
+            return await _scrape_and_validate_target(
+                target_cfg,
+                context,
+                runtime,
+                recorder,
+                scrape=scrape,
+                target_index=target_index,
+            )
+    except (asyncio.CancelledError, RunOwnershipError):
         context.circuit_breaker.abort_probe(runtime.domain, runtime.circuit_probe)
         runtime.circuit_probe = None
         raise
@@ -339,10 +322,13 @@ async def _scrape_and_validate_target(
             # Nothing reached the site: keep the error record, not a circuit failure.
             context.circuit_breaker.abort_probe(runtime.domain, runtime.circuit_probe)
             runtime.circuit_probe = None
-            recorder.record_uncounted_failure(
+            recorder.record_target_failure(
+                domain=runtime.domain,
                 target_url=target_cfg.url,
                 fetcher_used=target_cfg.fetcher.value,
+                action=ActionTaken.skip,
                 result=result,
+                update_circuit=False,
             )
             return result
         record_failed_target(
@@ -410,18 +396,3 @@ def _target_exception_result(
         recorder=recorder,
     )
     return result
-
-
-async def flush_errors(
-    error_store: ErrorStore,
-    errors: list[ErrorRecord],
-    *,
-    activity: RunActivityGuard | None = None,
-) -> None:
-    if not errors:
-        return
-    if activity is not None:
-        await activity.checkpoint("before_error_flush")
-    await error_store.log_errors(errors)
-    if activity is not None:
-        await activity.checkpoint("after_error_flush")

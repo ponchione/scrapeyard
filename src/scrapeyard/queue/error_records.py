@@ -88,7 +88,7 @@ def build_target_result_error_records(
     ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TargetErrorRecorder:
     """Collect target-scoped errors and keep circuit-breaker updates together."""
 

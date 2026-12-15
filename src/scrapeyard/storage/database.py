@@ -261,15 +261,26 @@ async def _migration_is_reflected(
         return await _columns_include(db, "jobs", {"config_hash"})
     if migration_id == "015":
         return await _columns_include(db, "jobs", {"current_trigger"})
-    if migration_id == "016":
-        return False
-    if migration_id == "017":
-        return False
-    if migration_id == "018":
-        return False
     if migration_id == "020":
         return await _table_exists(db, "result_reconciliation_state")
     return False
+
+
+async def _add_missing_columns(
+    db: aiosqlite.Connection,
+    table: str,
+    additions: dict[str, str],
+) -> set[str]:
+    """Add any columns absent from *table* and return the added column names."""
+
+    cursor = await db.execute(f"PRAGMA table_info({table})")
+    existing = {str(row[1]) for row in await cursor.fetchall()}
+    added: set[str] = set()
+    for column, declaration in additions.items():
+        if column not in existing:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            added.add(column)
+    return added
 
 
 async def _prepare_legacy_schema(
@@ -281,11 +292,46 @@ async def _prepare_legacy_schema(
     if db_name != "jobs.db":
         return
     if await _table_exists(db, "job_runs"):
-        await _ensure_job_runs_heartbeat_column(db)
+        added = await _add_missing_columns(db, "job_runs", {"heartbeat_at": "TEXT"})
+        if "heartbeat_at" in added:
+            await db.execute(
+                "UPDATE job_runs SET heartbeat_at = started_at WHERE heartbeat_at IS NULL"
+            )
     if await _table_exists(db, "webhook_deliveries"):
-        await _ensure_webhook_outbox_item06_columns(db)
+        await _add_missing_columns(
+            db,
+            "webhook_deliveries",
+            {
+                "failed_at": "TEXT",
+                "failure_reason": "TEXT",
+                "scrubbed_at": "TEXT",
+            },
+        )
+        await db.execute(
+            """UPDATE webhook_deliveries
+               SET failed_at = COALESCE(failed_at, last_attempt_at, updated_at),
+                   failure_reason = COALESCE(failure_reason, 'non_retryable_failure')
+               WHERE status = 'failed'
+                 AND (failed_at IS NULL OR failure_reason IS NULL)"""
+        )
+        await db.execute(
+            """CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_terminal_cleanup
+               ON webhook_deliveries (status, scrubbed_at, delivered_at, failed_at)"""
+        )
     if await _table_exists(db, "jobs"):
-        await _ensure_jobs_item07_columns(db)
+        await _add_missing_columns(
+            db,
+            "jobs",
+            {
+                "deletion_requested_at": "TEXT",
+                "delete_results_on_delete": "INTEGER",
+            },
+        )
+        if await _table_exists(db, "webhook_deliveries"):
+            await db.execute(
+                """CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_job_status
+                   ON webhook_deliveries (job_id, status)"""
+            )
     await db.commit()
 
 
@@ -398,16 +444,6 @@ def _resolve_sql_dir() -> Path:
     raise RuntimeError("Could not find packaged SQL migrations")
 
 
-async def _apply_connection_pragmas(db: aiosqlite.Connection) -> None:
-    for pragma in _CONNECTION_PRAGMAS:
-        await db.execute(pragma)
-
-
-async def _apply_read_connection_pragmas(db: aiosqlite.Connection) -> None:
-    for pragma in _READ_CONNECTION_PRAGMAS:
-        await db.execute(pragma)
-
-
 @asynccontextmanager
 async def db_transaction(
     db: aiosqlite.Connection,
@@ -452,69 +488,6 @@ async def db_transaction(
                     continue
             rollback.result()
         raise
-
-
-async def _ensure_job_runs_heartbeat_column(db: aiosqlite.Connection) -> None:
-    """Add the lease column when baselining a known pre-ledger database.
-
-    SQLite has no portable ``ADD COLUMN IF NOT EXISTS`` form, so legacy
-    compatibility upgrades use this narrow schema check before the migration
-    history is recorded.
-    """
-    cursor = await db.execute("PRAGMA table_info(job_runs)")
-    columns = {row[1] for row in await cursor.fetchall()}
-    if "heartbeat_at" not in columns:
-        await db.execute("ALTER TABLE job_runs ADD COLUMN heartbeat_at TEXT")
-        await db.execute("UPDATE job_runs SET heartbeat_at = started_at WHERE heartbeat_at IS NULL")
-
-
-async def _ensure_webhook_outbox_item06_columns(db: aiosqlite.Connection) -> None:
-    """Apply the narrow outbox upgrade needed before legacy baselining."""
-
-    cursor = await db.execute("PRAGMA table_info(webhook_deliveries)")
-    columns = {row[1] for row in await cursor.fetchall()}
-    additions = {
-        "failed_at": "TEXT",
-        "failure_reason": "TEXT",
-        "scrubbed_at": "TEXT",
-    }
-    for column, declaration in additions.items():
-        if column not in columns:
-            await db.execute(f"ALTER TABLE webhook_deliveries ADD COLUMN {column} {declaration}")
-
-    await db.execute(
-        """UPDATE webhook_deliveries
-           SET failed_at = COALESCE(failed_at, last_attempt_at, updated_at),
-               failure_reason = COALESCE(failure_reason, 'non_retryable_failure')
-           WHERE status = 'failed'
-             AND (failed_at IS NULL OR failure_reason IS NULL)"""
-    )
-    await db.execute(
-        """CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_terminal_cleanup
-           ON webhook_deliveries (status, scrubbed_at, delivered_at, failed_at)"""
-    )
-
-
-async def _ensure_jobs_item07_columns(db: aiosqlite.Connection) -> None:
-    """Apply cancellation/deletion columns needed before legacy baselining."""
-
-    cursor = await db.execute("PRAGMA table_info(jobs)")
-    columns = {row[1] for row in await cursor.fetchall()}
-    additions = {
-        "deletion_requested_at": "TEXT",
-        "delete_results_on_delete": "INTEGER",
-    }
-    for column, declaration in additions.items():
-        if column not in columns:
-            await db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {declaration}")
-    cursor = await db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'webhook_deliveries'"
-    )
-    if await cursor.fetchone() is not None:
-        await db.execute(
-            """CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_job_status
-               ON webhook_deliveries (job_id, status)"""
-        )
 
 
 async def _connect(path: Path) -> aiosqlite.Connection:
@@ -630,35 +603,24 @@ class DatabaseManager:
         migrations = _load_migrations(sql_dir)
 
         for db_name in _DB_MIGRATIONS:
-            db = await _connect(db_path / db_name)
+            db = await self._open_connection(db_name, _CONNECTION_PRAGMAS)
             try:
-                await _apply_connection_pragmas(db)
                 await _migrate_database(db_name, db, migrations[db_name])
             finally:
                 await await_cleanup(db.close())
 
-    async def _get_cached_connection(self, db_name: str) -> aiosqlite.Connection:
-        connection = self._connections.get(db_name)
-        if connection is None:
-            if self._db_dir is None:
-                raise RuntimeError("Database not initialised — call init_db() first")
-            connection = await _connect(self._db_dir / db_name)
-            try:
-                connection.row_factory = aiosqlite.Row
-                await _apply_connection_pragmas(connection)
-            except BaseException:
-                await await_cleanup(connection.close())
-                raise
-            self._connections[db_name] = connection
-        return connection
-
-    async def _open_read_connection(self, db_name: str) -> aiosqlite.Connection:
+    async def _open_connection(
+        self,
+        db_name: str,
+        pragmas: tuple[str, ...],
+    ) -> aiosqlite.Connection:
         if self._db_dir is None:
             raise RuntimeError("Database not initialised — call init_db() first")
         connection = await _connect(self._db_dir / db_name)
         try:
             connection.row_factory = aiosqlite.Row
-            await _apply_read_connection_pragmas(connection)
+            for pragma in pragmas:
+                await connection.execute(pragma)
         except BaseException:
             await await_cleanup(connection.close())
             raise
@@ -702,7 +664,7 @@ class DatabaseManager:
                 if pool.idle:
                     conn = pool.idle.pop()
                 else:
-                    conn = await self._open_read_connection(db_name)
+                    conn = await self._open_connection(db_name, _READ_CONNECTION_PRAGMAS)
                     pool.all_connections.append(conn)
                 yield conn
             finally:
@@ -718,7 +680,11 @@ class DatabaseManager:
                 raise RuntimeError("Database is closing")
             self._begin_borrow()
             try:
-                yield await self._get_cached_connection(db_name)
+                connection = self._connections.get(db_name)
+                if connection is None:
+                    connection = await self._open_connection(db_name, _CONNECTION_PRAGMAS)
+                    self._connections[db_name] = connection
+                yield connection
             finally:
                 self._end_borrow()
 

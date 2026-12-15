@@ -46,13 +46,6 @@ class RunCancellationResult:
     initial_state: QueueDeliveryState | None = None
     final_state: QueueDeliveryState | None = None
 
-    @property
-    def quiescent(self) -> bool:
-        return self.outcome not in {
-            QueueCancellationOutcome.timeout,
-            QueueCancellationOutcome.unavailable,
-        }
-
 
 async def cancellation_checkpoint(
     checkpoint: CancellationCheckpoint | None,

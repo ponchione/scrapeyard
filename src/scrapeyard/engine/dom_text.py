@@ -93,12 +93,6 @@ def _text_attribute(element: object) -> str:
     text = getattr(element, "text", None)
     if callable(text):
         text = text()
-    return _coerce_text(text)
-
-
-def _coerce_text(value: object) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    return str(value)
+    if isinstance(text, str):
+        return text
+    return "" if text is None else str(text)

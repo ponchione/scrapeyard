@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import heapq
 import json
 import logging
@@ -12,9 +13,10 @@ import shutil
 import stat
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -37,17 +39,11 @@ from scrapeyard.storage.filesystem import (
     read_bytes_file_no_follow,
     read_json_file_no_follow,
     remove_directories,
-    serialize_json_bytes as serialize_json_bytes,
     write_bytes_file,
     write_json_file_bounded,
 )
-from scrapeyard.storage.result_queries import (
-    EXCESS_RESULTS_PER_JOB_QUERY,
-    EXPIRED_RESULTS_QUERY,
-    JOB_RESULTS_DELETE_QUERY,
-    build_result_lookup_query,
-)
 from scrapeyard.storage.types import (
+    RECONCILIATION_COUNT_FIELDS,
     CleanupBacklogSnapshot,
     ReconciliationOperationFailure,
     ResultArtifactFailure,
@@ -70,6 +66,54 @@ _ATOMIC_TEMP_PATTERN = re.compile(
     r"^\.(?:results\.json|dynamic-main\.png|stealthy-main\.png)\."
     r"[1-9][0-9]*\.[0-9a-f]{32}\.tmp$"
 )
+_ARTIFACT_FAILURE_COUNT_FIELD = {
+    ResultArtifactFailureKind.missing: "missing_result_files",
+    ResultArtifactFailureKind.corrupt: "corrupt_result_files",
+    ResultArtifactFailureKind.unreadable: "unreadable_result_files",
+    ResultArtifactFailureKind.unsafe: "unsafe_metadata_paths",
+}
+
+_EXPIRED_RESULTS_QUERY = (
+    "SELECT id, file_path FROM results_meta WHERE created_at < ? "
+    "ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
+)
+_JOB_RESULTS_DELETE_QUERY = "SELECT id, file_path FROM results_meta WHERE job_id=?"
+_EXCESS_RESULTS_PER_JOB_QUERY = """
+SELECT id, file_path FROM (
+    SELECT r.id, r.file_path, r.created_at,
+           ROW_NUMBER() OVER (
+               PARTITION BY r.job_id
+               ORDER BY r.created_at DESC, r.id DESC
+           ) AS rn
+    FROM (
+        SELECT job_id FROM results_meta
+        GROUP BY job_id
+        HAVING COUNT(*) > ?
+    ) AS over_cap
+    CROSS JOIN results_meta AS r ON r.job_id = over_cap.job_id
+) WHERE rn > ?
+ORDER BY created_at ASC, id ASC
+LIMIT ? OFFSET ?
+"""
+
+
+def _build_result_lookup_query(
+    job_id: str,
+    run_id: str | None,
+) -> tuple[str, tuple[object, ...]]:
+    if run_id is not None:
+        return (
+            "SELECT job_id, project, run_id, status, record_count, file_path, created_at"
+            " FROM results_meta"
+            " WHERE job_id=? AND run_id=?",
+            (job_id, run_id),
+        )
+    return (
+        "SELECT job_id, project, run_id, status, record_count, file_path, created_at"
+        " FROM results_meta"
+        " WHERE job_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+        (job_id,),
+    )
 
 
 # Directory, then results.json device, inode, size, mtime_ns and ctime_ns.
@@ -82,6 +126,41 @@ def _cleanup_unsaved_artifact(path: Path, run_dir: Path, remove_dir: bool) -> No
     if remove_dir:
         with suppress(OSError):
             run_dir.rmdir()
+
+
+def _unlink_if_exists(path: Path) -> None:
+    with suppress(FileNotFoundError):
+        path.unlink()
+
+
+def _prepare_save_target(run_dir: Path, path: Path) -> tuple[bool, Path | None, bytes | None]:
+    run_dir_existed = run_dir.exists()
+    ensure_directory(run_dir)
+    if not run_dir_existed:
+        return False, None, None
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True, None, None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return True, None, read_bytes_file_no_follow(path)
+    backup_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        os.link(path, backup_path, follow_symlinks=False)
+    except OSError:
+        _unlink_if_exists(backup_path)
+        return True, None, read_bytes_file_no_follow(path)
+    return True, backup_path, None
+
+
+def _restore_hardlinked_backup(backup_path: Path, path: Path) -> None:
+    os.replace(backup_path, path)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(path.parent, dir_flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _remove_dir_returning_existed(run_dir: Path) -> bool:
@@ -129,28 +208,14 @@ class _SaveLockEntry:
 
 @dataclass(slots=True)
 class _ReconciliationState:
-    metadata_rows_inspected: int = 0
-    valid_artifacts: int = 0
-    missing_result_files: int = 0
-    corrupt_result_files: int = 0
-    unreadable_result_files: int = 0
-    unsafe_metadata_paths: int = 0
-    filesystem_entries_inspected: int = 0
-    filesystem_run_directories_inspected: int = 0
-    malformed_entries_ignored: int = 0
-    orphan_candidates: int = 0
-    recent_candidates_skipped: int = 0
-    active_run_candidates_skipped: int = 0
-    metadata_race_candidates_skipped: int = 0
-    active_run_race_candidates_skipped: int = 0
-    stale_temporary_candidates: int = 0
-    directories_would_remove: int = 0
-    files_would_remove: int = 0
-    directories_removed: int = 0
-    files_removed: int = 0
-    removed_bytes: int = 0
+    counts: dict[str, int] = field(
+        default_factory=lambda: dict.fromkeys(RECONCILIATION_COUNT_FIELDS, 0)
+    )
     artifact_failures: list[ResultArtifactFailure] = field(default_factory=list)
     operation_failures: list[ReconciliationOperationFailure] = field(default_factory=list)
+
+    def inc(self, field_name: str, delta: int = 1) -> None:
+        self.counts[field_name] += delta
 
     def report(
         self,
@@ -159,14 +224,13 @@ class _ReconciliationState:
         metadata_scan_exhausted: bool,
         filesystem_scan_exhausted: bool,
     ) -> ResultReconciliationReport:
-        counts = {item.name: getattr(self, item.name) for item in fields(self)}
-        counts["artifact_failures"] = tuple(self.artifact_failures)
-        counts["operation_failures"] = tuple(self.operation_failures)
         return ResultReconciliationReport(
             dry_run=dry_run,
             metadata_scan_exhausted=metadata_scan_exhausted,
             filesystem_scan_exhausted=filesystem_scan_exhausted,
-            **counts,
+            artifact_failures=tuple(self.artifact_failures),
+            operation_failures=tuple(self.operation_failures),
+            **self.counts,
         )
 
 
@@ -199,6 +263,7 @@ class LocalResultStore:
         if max_artifact_tree_entries < 1:
             raise ValueError("max_artifact_tree_entries must be positive")
         self._results_dir = Path(results_dir)
+        self._resolved_root = Path(os.path.abspath(self._results_dir))
         self._job_lookup = job_lookup
         self._active_run_lookup = active_run_lookup
         self._active_runs_snapshot = active_runs_snapshot
@@ -236,9 +301,9 @@ class LocalResultStore:
         # the root put every one of them outside it when the configured
         # directory was reached through a symlink, so no result could be
         # saved while readiness passed. Links below the root are refused.
-        return Path(os.path.abspath(self._results_dir))
+        return self._resolved_root
 
-    def _checked_result_dir(self, file_path: str) -> Path:
+    def _checked_result_dir_stat(self, file_path: str) -> tuple[Path, os.stat_result | None]:
         path = Path(file_path)
         if ".." in path.parts:
             raise ValueError(f"Unsafe result path outside results_dir: {file_path!r}")
@@ -253,17 +318,22 @@ class LocalResultStore:
                 f"Unsafe result path must identify a project/job/run directory: {file_path!r}"
             )
         current = root
+        last_stat: os.stat_result | None = None
         for part in relative.parts:
             current = current / part
             try:
-                mode = current.lstat().st_mode
+                last_stat = current.lstat()
             except FileNotFoundError:
+                last_stat = None
                 continue
-            if stat.S_ISLNK(mode):
+            if stat.S_ISLNK(last_stat.st_mode):
                 raise ValueError(
                     f"Unsafe symlinked result path may resolve outside results_dir: {file_path!r}"
                 )
-        return resolved
+        return resolved, last_stat
+
+    def _checked_result_dir(self, file_path: str) -> Path:
+        return self._checked_result_dir_stat(file_path)[0]
 
     @staticmethod
     async def _load_reconciliation_cursors(
@@ -562,16 +632,12 @@ class LocalResultStore:
             str(safe_join(self._results_dir, project, job_name, run_id)),
         )
         async with self._save_guard(run_dir):
-            run_dir_existed = await cleanup_safe_to_thread(Path.exists, run_dir)
-            await cleanup_safe_to_thread(ensure_directory, run_dir)
             path = run_dir / "results.json"
-            try:
-                previous_payload = await cleanup_safe_to_thread(
-                    read_bytes_file_no_follow,
-                    path,
-                )
-            except FileNotFoundError:
-                previous_payload = None
+            run_dir_existed, backup_path, previous_payload = await cleanup_safe_to_thread(
+                _prepare_save_target,
+                run_dir,
+                path,
+            )
 
             artifact_replaced = False
             metadata_committed = False
@@ -590,15 +656,19 @@ class LocalResultStore:
 
             async def restore_previous() -> None:
                 """Put back the prior artifact, or remove this run's new one."""
-                if previous_payload is None:
+                if backup_path is not None:
+                    if artifact_replaced:
+                        await cleanup_safe_to_thread(_restore_hardlinked_backup, backup_path, path)
+                elif previous_payload is not None:
+                    if artifact_replaced:
+                        await cleanup_safe_to_thread(write_bytes_file, path, previous_payload)
+                else:
                     await cleanup_safe_to_thread(
                         _cleanup_unsaved_artifact,
                         path,
                         run_dir,
                         not run_dir_existed,
                     )
-                elif artifact_replaced:
-                    await cleanup_safe_to_thread(write_bytes_file, path, previous_payload)
 
             try:
                 try:
@@ -647,7 +717,6 @@ class LocalResultStore:
                             utc_now().isoformat(),
                         ),
                     )
-                metadata_committed = True
                 if budget is not None:
                     budget.check_deadline()
             except JsonFileSizeLimitExceeded as exc:
@@ -663,6 +732,9 @@ class LocalResultStore:
                 if not metadata_committed:
                     await restore_previous()
                 raise
+            finally:
+                if backup_path is not None:
+                    await cleanup_safe_to_thread(_unlink_if_exists, backup_path)
 
         return SaveResultMeta(
             run_id=run_id,
@@ -711,7 +783,7 @@ class LocalResultStore:
         job_id: str,
         run_id: str | None = None,
     ) -> ResultPayload:
-        sql, params = build_result_lookup_query(job_id, run_id)
+        sql, params = _build_result_lookup_query(job_id, run_id)
 
         async with get_db("results_meta.db", readonly=True) as db:
             cursor = await db.execute(sql, params)
@@ -748,7 +820,7 @@ class LocalResultStore:
     ) -> ResultMetadata | None:
         """Return explicit or deterministically newest metadata without its artifact."""
 
-        sql, params = build_result_lookup_query(job_id, run_id)
+        sql, params = _build_result_lookup_query(job_id, run_id)
         async with get_db("results_meta.db", readonly=True) as db:
             cursor = await db.execute(sql, params)
             row = await cursor.fetchone()
@@ -784,7 +856,7 @@ class LocalResultStore:
             for run_id in owned_run_ids
         ]
         async with get_db("results_meta.db", readonly=True) as db:
-            cursor = await db.execute(JOB_RESULTS_DELETE_QUERY, (job_id,))
+            cursor = await db.execute(_JOB_RESULTS_DELETE_QUERY, (job_id,))
             rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
         await self._delete_files_then_ids(rows, expected_paths)
 
@@ -815,14 +887,7 @@ class LocalResultStore:
         kind: ResultArtifactFailureKind,
         error_type: str | None = None,
     ) -> None:
-        if kind is ResultArtifactFailureKind.missing:
-            state.missing_result_files += 1
-        elif kind is ResultArtifactFailureKind.corrupt:
-            state.corrupt_result_files += 1
-        elif kind is ResultArtifactFailureKind.unreadable:
-            state.unreadable_result_files += 1
-        else:
-            state.unsafe_metadata_paths += 1
+        state.inc(_ARTIFACT_FAILURE_COUNT_FIELD[kind])
         state.artifact_failures.append(
             ResultArtifactFailure(
                 job_id=str(row["job_id"])[:128],
@@ -841,88 +906,56 @@ class LocalResultStore:
         row_id = int(row["id"])
         validated = self._validated_artifacts.pop(row_id, None)
         try:
-            run_dir = self._checked_result_dir(str(row["file_path"]))
+            run_dir, run_stat = self._checked_result_dir_stat(str(row["file_path"]))
         except (OSError, ValueError) as exc:
             self._record_artifact_failure(
-                state,
-                row,
-                ResultArtifactFailureKind.unsafe,
-                type(exc).__name__,
+                state, row, ResultArtifactFailureKind.unsafe, type(exc).__name__
             )
             return
         result_path = run_dir / "results.json"
         try:
-            run_mode = run_dir.lstat().st_mode
+            if run_stat is None:
+                raise FileNotFoundError(run_dir)
             result_stat = result_path.lstat()
-        except FileNotFoundError as exc:
-            self._record_artifact_failure(
-                state,
-                row,
-                ResultArtifactFailureKind.missing,
-                type(exc).__name__,
+            if not stat.S_ISDIR(run_stat.st_mode) or not stat.S_ISREG(result_stat.st_mode):
+                self._record_artifact_failure(state, row, ResultArtifactFailureKind.unsafe)
+                return
+            # Results are only ever replaced atomically, so a file with the same
+            # inode, size and timestamps as when it last parsed is still valid.
+            # Each store instance parses every retained artifact once.
+            fingerprint = (
+                str(run_dir),
+                result_stat.st_dev,
+                result_stat.st_ino,
+                result_stat.st_size,
+                result_stat.st_mtime_ns,
+                result_stat.st_ctime_ns,
             )
-            return
-        except OSError as exc:
-            self._record_artifact_failure(
-                state,
-                row,
-                ResultArtifactFailureKind.unreadable,
-                type(exc).__name__,
-            )
-            return
-        if not stat.S_ISDIR(run_mode) or not stat.S_ISREG(result_stat.st_mode):
-            self._record_artifact_failure(
-                state,
-                row,
-                ResultArtifactFailureKind.unsafe,
-            )
-            return
-        # Results are only ever replaced atomically, so a file with the same
-        # inode, size and timestamps as when it last parsed is still valid.
-        # Each store instance parses every retained artifact once.
-        fingerprint = (
-            str(run_dir),
-            result_stat.st_dev,
-            result_stat.st_ino,
-            result_stat.st_size,
-            result_stat.st_mtime_ns,
-            result_stat.st_ctime_ns,
-        )
-        if validated != fingerprint:
-            try:
+            if validated != fingerprint:
                 read_json_file_no_follow(
                     result_path,
                     max_bytes=self._max_serialized_result_bytes,
                     deadline_reached=deadline_reached,
                 )
-            except FileNotFoundError as exc:
-                self._record_artifact_failure(
-                    state,
-                    row,
-                    ResultArtifactFailureKind.missing,
-                    type(exc).__name__,
-                )
-                return
-            except (FileSizeLimitExceeded, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                self._record_artifact_failure(
-                    state,
-                    row,
-                    ResultArtifactFailureKind.corrupt,
-                    type(exc).__name__,
-                )
-                return
-            except FilesystemDeadlineReached:
-                raise
-            except OSError as exc:
-                self._record_artifact_failure(
-                    state,
-                    row,
-                    ResultArtifactFailureKind.unreadable,
-                    type(exc).__name__,
-                )
-                return
+        except FilesystemDeadlineReached:
+            raise
+        except FileNotFoundError as exc:
+            self._record_artifact_failure(
+                state, row, ResultArtifactFailureKind.missing, type(exc).__name__
+            )
+            return
+        except (FileSizeLimitExceeded, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            self._record_artifact_failure(
+                state, row, ResultArtifactFailureKind.corrupt, type(exc).__name__
+            )
+            return
+        except OSError as exc:
+            self._record_artifact_failure(
+                state, row, ResultArtifactFailureKind.unreadable, type(exc).__name__
+            )
+            return
         self._validated_artifacts[row_id] = fingerprint
-        state.valid_artifacts += 1
+        state.inc("valid_artifacts")
 
     def _forget_unlisted_artifacts(
         self,
@@ -966,7 +999,7 @@ class LocalResultStore:
                 self._validate_metadata_row(row, state, deadline_reached)
             except FilesystemDeadlineReached:
                 break
-            state.metadata_rows_inspected += 1
+            state.inc("metadata_rows_inspected")
             completed += 1
         return completed
 
@@ -1069,9 +1102,6 @@ class LocalResultStore:
             try:
                 if deadline_reached():
                     raise FilesystemDeadlineReached
-                if parts and not stat.S_ISDIR(directory.lstat().st_mode):
-                    yield (parts, True, None)
-                    return
                 # The root may be reached through a link; nothing below it.
                 flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
                 if parts:
@@ -1079,47 +1109,58 @@ class LocalResultStore:
                 descriptor = os.open(directory, flags)
                 try:
                     with os.scandir(descriptor) as entries:
-                        def remaining_names() -> Iterator[str]:
+                        def remaining_entries() -> Iterator[tuple[str, bool]]:
                             for entry in entries:
                                 if deadline_reached():
                                     raise FilesystemDeadlineReached
                                 if after is None or (*parts, entry.name) >= after[:len(parts) + 1]:
-                                    yield entry.name
+                                    yield entry.name, entry.is_dir(follow_symlinks=False)
 
                         # One lookahead plus the parent containing the previous cursor.
                         # ponytail: paging rescans names; index namespaces if enumeration
                         # becomes the dominant part of the cleanup deadline.
-                        names = heapq.nsmallest(limit + 2, remaining_names())
+                        children = heapq.nsmallest(
+                            limit + 2, remaining_entries(), key=lambda item: item[0]
+                        )
                 finally:
                     os.close(descriptor)
             except FilesystemDeadlineReached:
                 raise
             except FileNotFoundError:
                 if parts:
-                    yield (parts, False, None)
+                    yield parts, False, None
                 return
-            except (OSError, ValueError) as exc:
+            except OSError as exc:
+                if parts and (
+                    isinstance(exc, NotADirectoryError)
+                    or exc.errno in {errno.ELOOP, errno.ENOTDIR}
+                ):
+                    yield parts, True, None
+                    return
                 failure = ReconciliationOperationFailure(
                     ("scan_root", "scan_project", "scan_job")[len(parts)],
                     "/".join(part[:80] for part in parts) or ".",
                     type(exc).__name__,
                 )
                 if parts:
-                    yield (parts, False, failure)
+                    yield parts, False, failure
                 else:
                     state.operation_failures.append(failure)
                 return
-            if not names and parts:
-                yield (parts, False, None)
-            for name in names:
+            if not children and parts:
+                yield parts, False, None
+            for name, is_dir in children:
                 child = (*parts, name)
+                if not is_dir:
+                    yield child, True, None
+                    continue
                 if len(child) == _RESULT_RUN_DIR_DEPTH:
-                    yield (child, False, None)
+                    yield child, False, None
                     continue
                 yield from namespace_leaves(child)
 
         try:
-            for parts, malformed_parent, parent_failure in namespace_leaves(()):
+            for parts, is_malformed, parent_failure in namespace_leaves(()):
                 # Empty strings represent parent entries in the existing durable cursor.
                 cursor = cast(tuple[str, str, str], parts + ("",) * (3 - len(parts)))
                 if after is not None and cursor <= after:
@@ -1131,15 +1172,14 @@ class LocalResultStore:
                         _ScannedArtifactEntry(
                             cursor,
                             entries_inspected=1,
-                            malformed_entries=1 if malformed_parent else 0,
+                            malformed_entries=1 if is_malformed else 0,
                             scan_failure=parent_failure,
                         )
                     )
                     continue
                 identity = _RunIdentity(*cursor)
                 try:
-                    run_path = root.joinpath(*parts)
-                    if not stat.S_ISDIR(run_path.lstat().st_mode):
+                    if is_malformed:
                         scanned_entries.append(
                             _ScannedArtifactEntry(
                                 cursor,
@@ -1148,7 +1188,17 @@ class LocalResultStore:
                             )
                         )
                         continue
-                    run_dir = self._checked_result_dir(str(run_path))
+                    run_path = root.joinpath(*parts)
+                    run_dir, run_stat = self._checked_result_dir_stat(str(run_path))
+                    if run_stat is None or not stat.S_ISDIR(run_stat.st_mode):
+                        scanned_entries.append(
+                            _ScannedArtifactEntry(
+                                cursor,
+                                entries_inspected=1,
+                                malformed_entries=1,
+                            )
+                        )
+                        continue
                     total_bytes, newest_mtime, temporary_files = self._tree_snapshot(
                         run_dir,
                         deadline_reached,
@@ -1231,6 +1281,8 @@ class LocalResultStore:
                 (candidate.identity.project, candidate.identity.run_id),
             )
             rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
+        if not rows:
+            return False
         return await cleanup_safe_to_thread(
             self._matches_candidate_path,
             rows,
@@ -1264,52 +1316,65 @@ class LocalResultStore:
         self._prune_empty_namespace((candidate.identity.project, candidate.identity.job_name))
         return "removed", size
 
-    def _remove_temp_candidate(
+    def _remove_temp_candidates(
         self,
-        candidate: _RemovalCandidate,
+        run_dir_path: Path,
+        candidates: Sequence[_RemovalCandidate],
         cutoff_timestamp: float,
+        state: _ReconciliationState,
         deadline_reached: Callable[[], bool] | None = None,
-    ) -> tuple[str, int]:
-        run_dir = self._checked_result_dir(
-            str(
-                self._results_dir
-                / candidate.identity.project
-                / candidate.identity.job_name
-                / candidate.identity.run_id
-            )
-        )
+    ) -> None:
+        run_dir = self._checked_result_dir(str(run_dir_path))
         try:
             _size, newest_mtime, _temporary_files = self._tree_snapshot(
                 run_dir,
                 deadline_reached,
             )
-            relative = candidate.path.relative_to(run_dir)
-            if not relative.parts or ".." in relative.parts:
-                raise ValueError("unsafe temporary path")
-            current = run_dir
-            for part in relative.parts[:-1]:
-                current = current / part
-                mode = current.lstat().st_mode
-                if not stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
-                    raise ValueError("symlinked temporary parent")
-            temp_stat = candidate.path.lstat()
         except FileNotFoundError:
-            return "missing", 0
-        if (
-            not _ATOMIC_TEMP_PATTERN.fullmatch(candidate.path.name)
-            or not stat.S_ISREG(temp_stat.st_mode)
-            or stat.S_ISLNK(temp_stat.st_mode)
-        ):
-            raise ValueError("unsafe temporary candidate")
-        if newest_mtime >= cutoff_timestamp or temp_stat.st_mtime >= cutoff_timestamp:
-            return "recent", 0
-        if deadline_reached is not None and deadline_reached():
-            raise FilesystemDeadlineReached
-        try:
-            candidate.path.unlink()
-        except FileNotFoundError:
-            return "missing", 0
-        return "removed", temp_stat.st_size
+            return
+        if newest_mtime >= cutoff_timestamp:
+            state.inc("recent_candidates_skipped", len(candidates))
+            return
+        for candidate in candidates:
+            if deadline_reached is not None and deadline_reached():
+                raise FilesystemDeadlineReached
+            try:
+                relative = candidate.path.relative_to(run_dir)
+                if not relative.parts or ".." in relative.parts:
+                    raise ValueError("unsafe temporary path")
+                current = run_dir
+                for part in relative.parts[:-1]:
+                    current = current / part
+                    mode = current.lstat().st_mode
+                    if not stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+                        raise ValueError("symlinked temporary parent")
+                temp_stat = candidate.path.lstat()
+                if (
+                    not _ATOMIC_TEMP_PATTERN.fullmatch(candidate.path.name)
+                    or not stat.S_ISREG(temp_stat.st_mode)
+                    or stat.S_ISLNK(temp_stat.st_mode)
+                ):
+                    raise ValueError("unsafe temporary candidate")
+                if temp_stat.st_mtime >= cutoff_timestamp:
+                    state.inc("recent_candidates_skipped")
+                    continue
+                if deadline_reached is not None and deadline_reached():
+                    raise FilesystemDeadlineReached
+                candidate.path.unlink()
+                state.inc("files_removed")
+                state.inc("removed_bytes", temp_stat.st_size)
+            except FileNotFoundError:
+                continue
+            except FilesystemDeadlineReached:
+                raise
+            except Exception as exc:
+                state.operation_failures.append(
+                    ReconciliationOperationFailure(
+                        "remove_temp",
+                        candidate.identity.identifier,
+                        type(exc).__name__,
+                    )
+                )
 
     async def _reconcile_scanned_entry(
         self,
@@ -1360,63 +1425,63 @@ class LocalResultStore:
             else await self._metadata_references(candidate)
         )
         if referenced:
-            for temp_candidate in entry.temp_candidates:
-                if blocking_stop_reached():
-                    return False
-                state.stale_temporary_candidates += 1
-                if await active_or_failed(temp_candidate, "check_active_temp"):
-                    state.active_run_candidates_skipped += 1
-                    continue
-                state.files_would_remove += 1
-                if dry_run:
-                    continue
-                if await active_or_failed(
-                    temp_candidate, "recheck_active_temp", recheck=True
-                ):
-                    state.active_run_race_candidates_skipped += 1
-                    continue
-                try:
-                    outcome, removed_bytes = await cleanup_safe_to_thread(
-                        self._remove_temp_candidate,
-                        temp_candidate,
-                        cutoff_timestamp,
-                        blocking_stop_reached,
-                        cancel_on_cancellation=stop_blocking_work,
+            if not entry.temp_candidates:
+                state.inc("recent_candidates_skipped", entry.recent_temp_count)
+                return True
+            if blocking_stop_reached():
+                return False
+            temp_count = len(entry.temp_candidates)
+            state.inc("stale_temporary_candidates", temp_count)
+            if await active_or_failed(candidate, "check_active_temp"):
+                state.inc("active_run_candidates_skipped", temp_count)
+                state.inc("recent_candidates_skipped", entry.recent_temp_count)
+                return True
+            state.inc("files_would_remove", temp_count)
+            if dry_run:
+                state.inc("recent_candidates_skipped", entry.recent_temp_count)
+                return True
+            if await active_or_failed(candidate, "recheck_active_temp", recheck=True):
+                state.inc("active_run_race_candidates_skipped", temp_count)
+                state.inc("recent_candidates_skipped", entry.recent_temp_count)
+                return True
+            try:
+                await cleanup_safe_to_thread(
+                    self._remove_temp_candidates,
+                    candidate.path,
+                    entry.temp_candidates,
+                    cutoff_timestamp,
+                    state,
+                    blocking_stop_reached,
+                    cancel_on_cancellation=stop_blocking_work,
+                )
+            except FilesystemDeadlineReached:
+                return False
+            except Exception as exc:
+                state.operation_failures.append(
+                    ReconciliationOperationFailure(
+                        "remove_temp",
+                        candidate.identity.identifier,
+                        type(exc).__name__,
                     )
-                except FilesystemDeadlineReached:
-                    return False
-                except Exception as exc:
-                    state.operation_failures.append(
-                        ReconciliationOperationFailure(
-                            "remove_temp",
-                            temp_candidate.identity.identifier,
-                            type(exc).__name__,
-                        )
-                    )
-                    continue
-                if outcome == "removed":
-                    state.files_removed += 1
-                    state.removed_bytes += removed_bytes
-                elif outcome == "recent":
-                    state.recent_candidates_skipped += 1
-            state.recent_candidates_skipped += entry.recent_temp_count
+                )
+            state.inc("recent_candidates_skipped", entry.recent_temp_count)
             return True
 
         if candidate.recent:
-            state.recent_candidates_skipped += 1
+            state.inc("recent_candidates_skipped")
             return True
-        state.orphan_candidates += 1
+        state.inc("orphan_candidates")
         if await active_or_failed(candidate, "check_active_run"):
-            state.active_run_candidates_skipped += 1
+            state.inc("active_run_candidates_skipped")
             return True
-        state.directories_would_remove += 1
+        state.inc("directories_would_remove")
         if dry_run:
             return True
         if await self._metadata_references(candidate):
-            state.metadata_race_candidates_skipped += 1
+            state.inc("metadata_race_candidates_skipped")
             return True
         if await active_or_failed(candidate, "recheck_active_run", recheck=True):
-            state.active_run_race_candidates_skipped += 1
+            state.inc("active_run_race_candidates_skipped")
             return True
         try:
             outcome, removed_bytes = await cleanup_safe_to_thread(
@@ -1436,10 +1501,10 @@ class LocalResultStore:
             )
             return True
         if outcome == "removed":
-            state.directories_removed += 1
-            state.removed_bytes += removed_bytes
+            state.inc("directories_removed")
+            state.inc("removed_bytes", removed_bytes)
         elif outcome == "recent":
-            state.recent_candidates_skipped += 1
+            state.inc("recent_candidates_skipped")
         return True
 
     async def reconcile_artifacts(
@@ -1594,9 +1659,9 @@ class LocalResultStore:
                 )
                 if not completed:
                     break
-                state.filesystem_entries_inspected += entry.entries_inspected
-                state.filesystem_run_directories_inspected += entry.run_dirs_inspected
-                state.malformed_entries_ignored += entry.malformed_entries
+                state.inc("filesystem_entries_inspected", entry.entries_inspected)
+                state.inc("filesystem_run_directories_inspected", entry.run_dirs_inspected)
+                state.inc("malformed_entries_ignored", entry.malformed_entries)
                 if entry.scan_failure is not None:
                     state.operation_failures.append(entry.scan_failure)
                 completed_entries += 1
@@ -1632,7 +1697,7 @@ class LocalResultStore:
             raise ValueError("result cleanup limit must be positive")
         cutoff = (utc_now() - timedelta(days=retention_days)).isoformat()
         return await self._delete_retention_batch(
-            EXPIRED_RESULTS_QUERY,
+            _EXPIRED_RESULTS_QUERY,
             (cutoff,),
             limit=limit,
         )
@@ -1650,7 +1715,7 @@ class LocalResultStore:
         if limit < 1:
             raise ValueError("result cleanup limit must be positive")
         return await self._delete_retention_batch(
-            EXCESS_RESULTS_PER_JOB_QUERY,
+            _EXCESS_RESULTS_PER_JOB_QUERY,
             (max_results_per_job, max_results_per_job),
             limit=limit,
         )

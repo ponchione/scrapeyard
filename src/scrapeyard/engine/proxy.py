@@ -6,7 +6,11 @@ import secrets
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from scrapeyard.engine.url_guard import assert_public_url, redact_userinfo_in_url
+from scrapeyard.engine.url_guard import (
+    _parse_url_syntax,
+    assert_public_url,
+    redact_userinfo_in_url,
+)
 
 if TYPE_CHECKING:
     from scrapeyard.config.schema import ProxyConfig, TargetConfig
@@ -15,7 +19,8 @@ _DIRECT_PROXY = "direct"
 # This common subset is accepted by the httpx basic transport and by both
 # browser transports.  In particular, httpx rejects SOCKS4/4a while browser
 # engines do not consistently accept the remote-DNS ``socks5h`` spelling.
-_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5"})
+ALLOWED_PROXY_SCHEMES: tuple[str, ...] = ("http", "https", "socks5")
+_ALLOWED_PROXY_SCHEMES_TEXT = ", ".join(sorted((*ALLOWED_PROXY_SCHEMES, _DIRECT_PROXY)))
 # Rotating proxy gateways choose a sticky exit IP from a session token in the
 # credentials. Each run replaces this placeholder with one fresh token.
 PROXY_SESSION_PLACEHOLDER = "{session}"
@@ -33,13 +38,12 @@ def apply_proxy_session(proxy_url: str | None, token: str) -> str | None:
     return proxy_url.replace(PROXY_SESSION_PLACEHOLDER, token)
 
 
-def _validate_session_placeholder(proxy_url: str) -> None:
+def _validate_session_placeholder(proxy_url: str, netloc: str) -> None:
     if "{" not in proxy_url and "}" not in proxy_url:
         return
     remainder = proxy_url.replace(PROXY_SESSION_PLACEHOLDER, "")
     if "{" in remainder or "}" in remainder:
         raise ValueError("Proxy URL braces are only allowed in the {session} placeholder")
-    netloc = urlparse(proxy_url).netloc
     userinfo = netloc.rpartition("@")[0] if "@" in netloc else ""
     if userinfo.count(PROXY_SESSION_PLACEHOLDER) != proxy_url.count(PROXY_SESSION_PLACEHOLDER):
         raise ValueError("The {session} placeholder is only supported in proxy credentials")
@@ -50,53 +54,43 @@ def normalize_proxy_url(value: str) -> str:
     proxy_url = value.strip()
     if proxy_url == _DIRECT_PROXY:
         return proxy_url
-    if "\\" in proxy_url:
-        raise ValueError("Proxy URL must not contain backslashes")
-    if any(char.isspace() for char in proxy_url):
-        raise ValueError("Proxy URL must not contain whitespace")
-    if any(ord(char) < 32 or ord(char) == 127 for char in proxy_url):
-        raise ValueError("Proxy URL must not contain control characters")
-    _validate_session_placeholder(proxy_url)
+    parsed, _host, _port = _parse_url_syntax(
+        proxy_url,
+        ALLOWED_PROXY_SCHEMES,
+        label="Proxy URL",
+        scheme_error=f"Proxy URL scheme must be one of: {_ALLOWED_PROXY_SCHEMES_TEXT}",
+        missing_host_error="Proxy URL must include a hostname",
+    )
+    _validate_session_placeholder(proxy_url, parsed.netloc)
+    return proxy_url
 
-    parsed = urlparse(proxy_url)
-    scheme = parsed.scheme.lower()
-    if scheme not in _ALLOWED_PROXY_SCHEMES:
-        allowed = ", ".join(sorted(_ALLOWED_PROXY_SCHEMES | {_DIRECT_PROXY}))
-        raise ValueError(f"Proxy URL scheme must be one of: {allowed}")
-    if not parsed.hostname:
-        raise ValueError("Proxy URL must include a hostname")
-    if "%" in parsed.hostname:
-        raise ValueError("Proxy URL hostname must not contain percent escapes")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError("Proxy URL port is invalid") from exc
+
+def _normalize_checked_proxy_url(
+    value: str,
+    *,
+    resolve_dns: bool,
+    allow_unresolved: bool = True,
+) -> str:
+    proxy_url = normalize_proxy_url(value)
+    if proxy_url != _DIRECT_PROXY:
+        assert_public_url(
+            proxy_url,
+            allowed_schemes=ALLOWED_PROXY_SCHEMES,
+            resolve_dns=resolve_dns,
+            allow_unresolved=allow_unresolved,
+        )
     return proxy_url
 
 
 def normalize_public_proxy_url(value: str) -> str:
     """Normalize a user-supplied proxy URL and reject non-public destinations."""
-    proxy_url = normalize_proxy_url(value)
-    if proxy_url != _DIRECT_PROXY:
-        assert_public_url(
-            proxy_url,
-            allowed_schemes=tuple(_ALLOWED_PROXY_SCHEMES),
-            resolve_dns=False,
-        )
-    return proxy_url
+    return _normalize_checked_proxy_url(value, resolve_dns=False)
 
 
 def normalize_service_proxy_url(value: str) -> str:
     """Validate an operator default against the same resolved runtime guard."""
 
-    proxy_url = normalize_proxy_url(value)
-    if proxy_url != _DIRECT_PROXY:
-        assert_public_url(
-            proxy_url,
-            allowed_schemes=tuple(_ALLOWED_PROXY_SCHEMES),
-            allow_unresolved=False,
-        )
-    return proxy_url
+    return _normalize_checked_proxy_url(value, resolve_dns=True, allow_unresolved=False)
 
 
 def resolve_proxy(
@@ -110,15 +104,14 @@ def resolve_proxy(
     Returns None if no proxy is configured or if the resolved value is "direct".
     """
     if target.proxy is not None:
-        return None if target.proxy.url == _DIRECT_PROXY else target.proxy.url
-
-    if job_proxy is not None:
-        return None if job_proxy.url == _DIRECT_PROXY else job_proxy.url
-
-    stripped = service_proxy_url.strip()
-    if not stripped or stripped == _DIRECT_PROXY:
+        candidate = target.proxy.url
+    elif job_proxy is not None:
+        candidate = job_proxy.url
+    else:
+        candidate = service_proxy_url.strip()
+    if not candidate or candidate == _DIRECT_PROXY:
         return None
-    return stripped
+    return candidate
 
 
 def redact_proxy_url(url: str) -> str:

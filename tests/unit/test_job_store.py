@@ -2,28 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
-from scrapeyard.models.job import Job, JobStatus
+from scrapeyard.models.job import JobStatus
 from scrapeyard.storage.database import get_db
-from scrapeyard.storage.job_queries import build_list_jobs_with_stats_query
+from scrapeyard.storage.job_rows import build_list_jobs_with_stats_query
 from scrapeyard.storage.job_store import (
     DuplicateJobError,
     is_duplicate_job_integrity_error,
 )
 from tests.factories import make_job_model
-
-
-def _make_job(**overrides: Any) -> Job:
-    return make_job_model(
-        job_id=overrides.pop("job_id", "j-1"),
-        project=overrides.pop("project", "acme"),
-        name=overrides.pop("name", "scrape-prices"),
-        config_yaml=overrides.pop("config_yaml", "target: https://example.com"),
-        **overrides,
-    )
 
 
 def test_is_duplicate_job_integrity_error_matches_sqlite_unique_constraint() -> None:
@@ -39,19 +27,23 @@ def test_is_duplicate_job_integrity_error_matches_sqlite_unique_constraint() -> 
 
 
 async def test_save_job_duplicate_name_raises_duplicate_job_error(store):
-    await store.save_job(_make_job(job_id="j-1", project="acme", name="shared"))
+    await store.save_job(make_job_model(job_id="j-1", project="acme", name="shared"))
 
     with pytest.raises(DuplicateJobError, match="already exists") as exc_info:
-        await store.save_job(_make_job(job_id="j-2", project="acme", name="shared"))
+        await store.save_job(make_job_model(job_id="j-2", project="acme", name="shared"))
 
     assert exc_info.value.project == "acme"
     assert exc_info.value.name == "shared"
 
 
 async def test_save_and_get(store):
-    job = _make_job()
-    returned_id = await store.save_job(job)
-    assert returned_id == "j-1"
+    job = make_job_model(
+        job_id="j-1",
+        project="acme",
+        name="scrape-prices",
+        config_yaml="target: https://example.com",
+    )
+    assert await store.save_job(job) == "j-1"
 
     fetched = await store.get_job("j-1")
     assert fetched.job_id == "j-1"
@@ -68,19 +60,23 @@ async def test_get_not_found(store):
 
 
 async def test_rollback_queued_submission(store):
-    await store.save_job(_make_job(current_run_id="run-1"))
+    await store.save_job(make_job_model(job_id="j-1", current_run_id="run-1"))
     assert await store.rollback_queued_submission("j-1", "run-1") is True
+    assert await store.rollback_queued_submission("no-such-id", "run-1") is False
 
     with pytest.raises(KeyError):
         await store.get_job("j-1")
 
 
-async def test_rollback_queued_submission_nonexistent_is_noop(store):
-    assert await store.rollback_queued_submission("no-such-id", "run-1") is False
-
-
 async def test_result_run_active_lookup_protects_exact_queued_or_running_owner(store):
-    await store.save_job(_make_job(current_run_id="run-queued"))
+    await store.save_job(
+        make_job_model(
+            job_id="j-1",
+            project="acme",
+            name="scrape-prices",
+            current_run_id="run-queued",
+        )
+    )
 
     assert await store.result_run_is_active("acme", "scrape-prices", "run-queued")
     assert not await store.result_run_is_active("acme", "scrape-prices", "other")
@@ -105,8 +101,33 @@ async def test_project_stats_query_uses_summary_without_scanning_runs(store):
     assert "job_runs" not in sql
 
 
+@pytest.mark.parametrize(
+    ("project", "limit", "offset", "expected_clause", "expected_params"),
+    [
+        ("", 5, 0, "WHERE j.project = ?", ["", 5, 0]),
+        (None, None, 3, "LIMIT -1 OFFSET ?", [3]),
+    ],
+)
+def test_build_list_jobs_with_stats_query_edge_cases(
+    project: str | None,
+    limit: int | None,
+    offset: int,
+    expected_clause: str,
+    expected_params: list[object],
+) -> None:
+    sql, params = build_list_jobs_with_stats_query(
+        project=project,
+        limit=limit,
+        offset=offset,
+    )
+
+    assert expected_clause in sql
+    assert "job_runs" not in sql
+    assert params == expected_params
+
+
 async def test_save_and_get_preserves_disabled_schedule(store):
-    job = _make_job(schedule_cron="*/5 * * * *", schedule_enabled=False)
+    job = make_job_model(job_id="j-1", schedule_cron="*/5 * * * *", schedule_enabled=False)
     await store.save_job(job)
 
     fetched = await store.get_job("j-1")

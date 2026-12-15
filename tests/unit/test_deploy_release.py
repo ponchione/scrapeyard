@@ -53,9 +53,10 @@ class _Host:
             ("RELEASE_TOOL=/usr/local/sbin/scrapeyard-release", f"RELEASE_TOOL={self.bin / 'scrapeyard-release'}"),
             ("UPLOAD_TOOL=/usr/local/sbin/scrapeyard-release-upload", f"UPLOAD_TOOL={self.bin / 'upload'}"),
             ("HEALTH_PAUSE=30", "HEALTH_PAUSE=0"),
-            ("BACKUP_LIMIT=900", "BACKUP_LIMIT=2"),
-            ("PROMOTE_LIMIT=300", "PROMOTE_LIMIT=2"),
+            ("BACKUP_LIMIT=900", "BACKUP_LIMIT=1"),
+            ("PROMOTE_LIMIT=300", "PROMOTE_LIMIT=1"),
             ("START_WAIT=120", "START_WAIT=1"),
+            ("sleep 5", "sleep 0.2"),
         ):
             assert text.count(old) == 1, old
             text = text.replace(old, new)
@@ -272,7 +273,7 @@ def test_a_backup_that_hangs_is_stopped_at_its_limit_and_the_application_restart
 
     assert time.monotonic() - started < 30
     assert result.returncode == 2
-    assert "did not finish within 2s; nothing was promoted" in result.stderr
+    assert "did not finish within 1s; nothing was promoted" in result.stderr
     log = host.log()
     # Stopped, then (its clean-up having left the application stopped) the
     # application's unit restarted; nothing promoted.
@@ -289,7 +290,7 @@ def test_a_promotion_that_hangs_is_stopped_at_its_limit_and_the_earlier_release_
 
     assert time.monotonic() - started < 30
     assert result.returncode == 1
-    assert "did not finish within 2s" in result.stderr
+    assert "did not finish within 1s" in result.stderr
     assert "promoted again and the host check passes" in result.stderr
     log = host.log()
     assert log.index("systemctl stop scrapeyard-promote.service") < log.index(f"promote {host.releases / OLD}")
@@ -305,7 +306,7 @@ def _descendants(pid: int) -> list[int]:
 
 def test_a_deployment_stopped_during_the_backup_leaves_the_application_started(host: _Host) -> None:
     archive, checksum = host.archive()
-    script = host.script.read_text().replace("BACKUP_LIMIT=2", "BACKUP_LIMIT=600")
+    script = host.script.read_text().replace("BACKUP_LIMIT=1", "BACKUP_LIMIT=600")
     host.script.write_text(script)
     process = subprocess.Popen(
         [str(host.script), str(archive), checksum],
@@ -317,7 +318,7 @@ def test_a_deployment_stopped_during_the_backup_leaves_the_application_started(h
     deadline = time.monotonic() + 20
     while _application_state(host) != "inactive":
         assert time.monotonic() < deadline and process.poll() is None
-        time.sleep(0.1)
+        time.sleep(0.02)
     # As systemd stops a unit: every process of it is signalled.
     for pid in [process.pid, *_descendants(process.pid)]:
         try:

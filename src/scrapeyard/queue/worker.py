@@ -6,11 +6,9 @@ import asyncio
 import hashlib
 import logging
 import time
-from datetime import timedelta
 
 from scrapeyard.common.budgets import BudgetExceeded, RunBudget
 from scrapeyard.common.ids import generate_run_id
-from scrapeyard.common.json_encoding import compact_json_size
 from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.common.run_threads import run_thread_work
 from scrapeyard.common.settings import get_settings
@@ -41,13 +39,14 @@ from scrapeyard.queue.worker_context import (
 )
 from scrapeyard.queue.worker_output import (
     annotate_run_output,
-    collect_result_payload,
     determine_final_status,
     materialize_output_artifact,
 )
 from scrapeyard.queue.worker_recovery import (
+    RunRecovery,
     discard_unowned_result,
     exception_detail,
+    finalize_owned_terminal_run,
     handle_budget_stop,
     handle_execution_crash,
     handle_worker_cancellation,
@@ -57,9 +56,10 @@ from scrapeyard.runtime.metrics import OUTPUT_BYTES, OUTPUT_RECORDS, observe_run
 from scrapeyard.storage.protocols import ErrorStore, JobStore, ResultStore
 from scrapeyard.storage.types import RunOwnershipError
 from scrapeyard.webhook.dispatcher import WebhookNotifier
-from scrapeyard.webhook.payload import build_terminal_webhook_delivery
 
-__all__ = ["scrape_task"]
+__all__ = [
+    "scrape_task",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -80,179 +80,115 @@ async def scrape_task(
     domain_guard: DomainGuard | None = None,
 ) -> None:
     """Execute a complete scrape job."""
-    context: JobExecutionContext | None = None
-    heartbeat: RunHeartbeat | None = None
-    active_run_id = run_id
+    recovery = RunRecovery(
+        job_id=job_id,
+        run_id=run_id,
+        context=None,
+        heartbeat=None,
+        job_store=job_store,
+        result_store=result_store,
+        error_store=error_store,
+        webhook_dispatcher=webhook_dispatcher,
+        now_fn=utc_now,
+    )
     metric_claimed = False
     metric_status = "ignored"
     metric_started = time.monotonic()
     redaction_token = None
     try:
-        context = await _load_job_execution_context(
-            job_id,
-            config_yaml,
-            run_id,
-            job_store,
-            domain_guard=domain_guard,
-        )
-        if context is None:
-            return
-        redaction_token = activate_deployment_secret_redaction(
-            context.config.resolved_secret_values
-        )
-        active_run_id = context.run_id
-
-        claimed = await _mark_run_started(
-            context,
-            job_id,
-            context.run_id,
-            trigger,
-            job_store,
-        )
-        if not claimed:
-            return
-        metric_claimed = True
-        qualification_checkpoint("after_claim_run_creation")
-        heartbeat = RunHeartbeat(
-            job_store=job_store,
-            job_id=job_id,
-            run_id=context.run_id,
-            last_success_at=context.started_at,
-            interval_seconds=context.settings.workers_heartbeat_interval_seconds,
-            timeout_seconds=context.settings.workers_running_heartbeat_timeout_seconds,
-        )
-        heartbeat.start()
-        await context.activity.checkpoint("before_targets")
-        all_results = await process_all_targets(
-            context=context,
-            job_id=job_id,
-            run_id=context.run_id,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=rate_limiter,
-            browser_limiter=browser_limiter,
-            error_store=error_store,
-            scrape=scrape_target,
-            monotonic=time.monotonic,
-        )
-        persisted = await _persist_job_results(
-            context=context,
-            job_id=job_id,
-            run_id=context.run_id,
-            all_results=all_results,
-            result_store=result_store,
-        )
-        heartbeat.ensure_owned()
-        await heartbeat.stop()
-        await _finalize_job_execution(
-            context=context,
-            job_id=job_id,
-            run_id=context.run_id,
-            persisted=persisted,
-            job_store=job_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-        )
-        metric_status = persisted.final_status.value
-    except BudgetExceeded as exc:
-        metric_status = "failed"
         try:
-            finalized = await handle_budget_stop(
-                job_id=job_id,
-                run_id=active_run_id,
-                context=context,
-                heartbeat=heartbeat,
+            context = await _load_job_execution_context(
+                job_id,
+                config_yaml,
+                run_id,
+                job_store,
+                domain_guard=domain_guard,
+            )
+            if context is None:
+                return
+            recovery.context = context
+            recovery.run_id = context.run_id
+            redaction_token = activate_deployment_secret_redaction(
+                context.config.resolved_secret_values
+            )
+
+            claimed = await _mark_run_started(context, trigger, job_store)
+            if not claimed:
+                return
+            metric_claimed = True
+            qualification_checkpoint("after_claim_run_creation")
+            heartbeat = RunHeartbeat(
                 job_store=job_store,
+                job_id=job_id,
+                run_id=context.run_id,
+                last_success_at=context.started_at,
+                interval_seconds=context.settings.workers_heartbeat_interval_seconds,
+                timeout_seconds=context.settings.workers_running_heartbeat_timeout_seconds,
+            )
+            recovery.heartbeat = heartbeat
+            heartbeat.start()
+            await context.activity.checkpoint("before_targets")
+            all_results = await process_all_targets(
+                context=context,
+                circuit_breaker=circuit_breaker,
+                rate_limiter=rate_limiter,
+                browser_limiter=browser_limiter,
+                error_store=error_store,
+                scrape=scrape_target,
+                monotonic=time.monotonic,
+            )
+            persisted = await _persist_job_results(
+                context=context,
+                all_results=all_results,
                 result_store=result_store,
+            )
+            heartbeat.ensure_owned()
+            await heartbeat.stop()
+            await _finalize_job_execution(
+                context=context,
+                persisted=persisted,
+                job_store=job_store,
                 error_store=error_store,
                 webhook_dispatcher=webhook_dispatcher,
-                error=exc,
-                now_fn=utc_now,
             )
+            metric_status = persisted.final_status.value
+        except BudgetExceeded as exc:
+            metric_status = "failed"
+            finalized = await handle_budget_stop(recovery, exc)
             if not finalized:
                 metric_status = "ignored"
-        except asyncio.CancelledError:
-            metric_status = _cancellation_metric_status(context)
-            if await handle_worker_cancellation(
-                job_id=job_id,
-                run_id=active_run_id,
-                context=context,
-                heartbeat=heartbeat,
-                job_store=job_store,
-                result_store=result_store,
-                error_store=error_store,
-                webhook_dispatcher=webhook_dispatcher,
-                now_fn=utc_now,
-            ):
-                raise
-    except asyncio.CancelledError:
-        metric_status = _cancellation_metric_status(context)
-        if await handle_worker_cancellation(
-            job_id=job_id,
-            run_id=active_run_id,
-            context=context,
-            heartbeat=heartbeat,
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-            now_fn=utc_now,
-        ):
-            raise
-    except (RunHeartbeatLeaseLost, RunOwnershipError) as exc:
-        metric_status = "ignored"
-        if heartbeat is not None:
-            await heartbeat.stop()
-        logger.info(
-            "Stopping stale worker job_id=%s run_id=%s ownership_outcome=lost detail=%s",
-            job_id,
-            active_run_id,
-            exc,
-        )
-        await discard_unowned_result(
-            result_store, job_id, active_run_id, job_store=job_store, context=context
-        )
-    except Exception as exc:
-        metric_status = "failed"
-        try:
-            if heartbeat is not None:
-                await heartbeat.stop()
+        except (RunHeartbeatLeaseLost, RunOwnershipError) as exc:
+            metric_status = "ignored"
+            if recovery.heartbeat is not None:
+                await recovery.heartbeat.stop()
+            logger.info(
+                "Stopping stale worker job_id=%s run_id=%s ownership_outcome=lost detail=%s",
+                job_id,
+                recovery.run_id,
+                exc,
+            )
+            await discard_unowned_result(recovery)
+        except Exception as exc:
+            metric_status = "failed"
+            if recovery.heartbeat is not None:
+                await recovery.heartbeat.stop()
             logger.error(
                 "scrape_task crashed for job_id=%s run_id=%s: %s",
                 job_id,
-                active_run_id,
+                recovery.run_id,
                 exception_detail(exc),
             )
-            await discard_unowned_result(
-                result_store, job_id, active_run_id, job_store=job_store, context=context
-            )
-            committed = await handle_execution_crash(
-                context=context,
-                job_id=job_id,
-                run_id=active_run_id,
-                job_store=job_store,
-                error_store=error_store,
-                webhook_dispatcher=webhook_dispatcher,
-                now_fn=utc_now,
-            )
+            await discard_unowned_result(recovery)
+            committed = await handle_execution_crash(recovery)
             if not committed:
                 metric_status = "ignored"
-        except asyncio.CancelledError:
-            metric_status = _cancellation_metric_status(context)
-            if await handle_worker_cancellation(
-                job_id=job_id,
-                run_id=active_run_id,
-                context=context,
-                heartbeat=heartbeat,
-                job_store=job_store,
-                result_store=result_store,
-                error_store=error_store,
-                webhook_dispatcher=webhook_dispatcher,
-                now_fn=utc_now,
-            ):
-                raise
+    except asyncio.CancelledError:
+        metric_status = _cancellation_metric_status(recovery.context)
+        if await handle_worker_cancellation(recovery):
+            raise
     finally:
-        if heartbeat is not None:
-            await heartbeat.stop()
+        if recovery.heartbeat is not None:
+            await recovery.heartbeat.stop()
         if redaction_token is not None:
             reset_deployment_secret_redaction(redaction_token)
         if metric_claimed:
@@ -334,25 +270,23 @@ async def _load_job_execution_context(
 
 async def _mark_run_started(
     context: JobExecutionContext,
-    job_id: str,
-    run_id: str,
     trigger: str,
     job_store: JobStore,
 ) -> bool:
     if context.job.current_run_id is None:
         queued = await job_store.queue_run(
-            job_id,
+            context.job_id,
             expected_status=JobStatus.queued.value,
             expected_run_id=None,
-            new_run_id=run_id,
+            new_run_id=context.run_id,
             new_trigger=trigger,
             queued_at=context.started_at,
         )
         if not queued:
             return False
     claimed = await job_store.claim_run(
-        run_id,
-        job_id,
+        context.run_id,
+        context.job_id,
         trigger,
         context.config_hash,
         context.started_at,
@@ -360,8 +294,8 @@ async def _mark_run_started(
     if not claimed:
         logger.info(
             "Run claim rejected job_id=%s run_id=%s ownership_outcome=lost",
-            job_id,
-            run_id,
+            context.job_id,
+            context.run_id,
         )
         return False
     context.budget.check_deadline()
@@ -371,46 +305,42 @@ async def _mark_run_started(
 async def _persist_job_results(
     *,
     context: JobExecutionContext,
-    job_id: str,
-    run_id: str,
     all_results: list[TargetResult],
     result_store: ResultStore,
 ) -> PersistedJobResult:
     await context.activity.checkpoint("before_result_persistence")
     context.budget.check_deadline()
-    flat_data, all_errors = collect_result_payload(all_results)
-    final_status = determine_final_status(context.config, all_results, flat_data)
+    all_errors = [error for result in all_results for error in result.errors]
+    final_status = determine_final_status(context.config, all_results)
     publish_results = not (
         final_status == JobStatus.failed
         and context.config.execution.fail_strategy == FailStrategy.all_or_nothing
     )
-    if not publish_results:
-        flat_data.clear()
+    record_count = sum(len(result.data) for result in all_results) if publish_results else 0
 
     output_data = await run_thread_work(
         materialize_output_artifact,
         context.config,
         all_results,
-        job_id,
+        context.job_id,
         final_status,
         all_errors,
         publish_results=publish_results,
         budget=context.budget,
         now_fn=utc_now,
-        size_fn=compact_json_size,
         run_budget=context.budget,
     )
     context.budget.check_deadline()
     output_data["run_budget"] = context.budget.snapshot()
     annotate_run_output(output_data, context)
     save_meta = await save_run_result(
-        job_id=job_id,
-        run_id=run_id,
+        job_id=context.job_id,
+        run_id=context.run_id,
         config_hash=context.config_hash,
         result_store=result_store,
         output_data=output_data,
         final_status=final_status,
-        record_count=len(flat_data),
+        record_count=record_count,
         budget=context.budget,
     )
     if isinstance(save_meta.record_count, int) and save_meta.record_count > 0:
@@ -420,7 +350,7 @@ async def _persist_job_results(
     await context.activity.checkpoint("after_result_persistence")
     return PersistedJobResult(
         final_status=final_status,
-        flat_data=flat_data,
+        record_count=record_count,
         save_meta=save_meta,
     )
 
@@ -428,8 +358,6 @@ async def _persist_job_results(
 async def _finalize_job_execution(
     *,
     context: JobExecutionContext,
-    job_id: str,
-    run_id: str,
     persisted: PersistedJobResult,
     job_store: JobStore,
     error_store: ErrorStore,
@@ -437,42 +365,25 @@ async def _finalize_job_execution(
 ) -> None:
     await context.activity.checkpoint("before_terminal_finalization")
     completed_at = utc_now()
-    error_count = await error_store.count_errors_for_run(run_id)
-    webhook_delivery = build_terminal_webhook_delivery(
-        config=context.config,
-        config_hash=context.config_hash,
-        job_id=job_id,
-        status=persisted.final_status,
-        run_id=run_id,
-        result_path=persisted.save_meta.file_path,
-        result_count=persisted.save_meta.record_count,
-        error_count=error_count,
-        started_at=context.started_at,
-        completed_at=completed_at,
-    )
+    error_count = await error_store.count_errors_for_run(context.run_id)
     try:
-        qualification_checkpoint("during_run_finalization")
-        context.finalization.completed_at = completed_at
-        await job_store.finalize_owned_run(
-            job_id,
-            run_id,
-            persisted.final_status.value,
-            len(persisted.flat_data),
-            error_count,
-            completed_at,
-            completed_at
-            - timedelta(
-                seconds=context.settings.workers_running_heartbeat_timeout_seconds
-            ),
-            webhook_delivery=webhook_delivery,
+        webhook_delivery = await finalize_owned_terminal_run(
+            context=context,
+            job_store=job_store,
+            status=persisted.final_status,
+            record_count=persisted.record_count,
+            error_count=error_count,
+            completed_at=completed_at,
+            result_path=persisted.save_meta.file_path,
+            result_count=persisted.save_meta.record_count,
+            before_finalize=lambda: qualification_checkpoint("during_run_finalization"),
         )
-        context.finalization.committed_status = persisted.final_status.value
     except RunOwnershipError:
         logger.info(
             "Finalization rejected job_id=%s run_id=%s ownership_outcome=lost "
             "last_heartbeat_timeout_seconds=%s",
-            job_id,
-            run_id,
+            context.job_id,
+            context.run_id,
             context.settings.workers_running_heartbeat_timeout_seconds,
         )
         raise
@@ -480,40 +391,19 @@ async def _finalize_job_execution(
     qualification_checkpoint("after_terminal_state_before_delivery_ack")
     await dispatch_webhook(
         webhook_dispatcher=webhook_dispatcher,
-        config=context.config,
         delivery=webhook_delivery,
     )
 
 
 def _cancellation_metric_status(context: JobExecutionContext | None) -> str:
-    if context is not None and context.finalization.committed_status is not None:
-        return context.finalization.committed_status
+    if context is not None and context.committed_status is not None:
+        return context.committed_status
     return "cancelled"
 
 
-def _run_superseded(job: Job, run_id: str | None) -> bool:
-    return (
-        run_id is not None
-        and job.current_run_id is not None
-        and job.current_run_id != run_id
+def _should_skip_delivery(job: Job, run_id: str) -> bool:
+    # A run can only be claimed once from queued state; duplicate delivery of a
+    # running/terminal/superseded run cannot share ownership with another worker.
+    return job.status != JobStatus.queued or (
+        job.current_run_id is not None and job.current_run_id != run_id
     )
-
-
-def _should_skip_delivery(
-    job: Job,
-    run_id: str,
-) -> bool:
-    if _run_superseded(job, run_id):
-        return True
-    if job.status in {
-        JobStatus.complete,
-        JobStatus.partial,
-        JobStatus.failed,
-        JobStatus.cancelled,
-        JobStatus.deleting,
-    }:
-        return True
-    # A run can only be claimed once. Duplicate delivery of a running run must
-    # wait for conditional recovery to create a new run_id; sharing one run_id
-    # between workers would make ownership impossible to prove.
-    return job.status == JobStatus.running

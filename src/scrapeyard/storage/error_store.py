@@ -17,10 +17,62 @@ from scrapeyard.models.job import (
     ErrorType,
 )
 from scrapeyard.storage.database import db_transaction, get_db
-from scrapeyard.storage.error_queries import build_query_errors_query
 from scrapeyard.storage.types import CleanupBacklogSnapshot
 
 logger = logging.getLogger(__name__)
+
+_ERROR_SELECT_COLUMNS = (
+    "id",
+    "job_id",
+    "run_id",
+    "project",
+    "target_url",
+    "attempt",
+    "timestamp",
+    "error_type",
+    "http_status",
+    "fetcher_used",
+    "error_message",
+    "selectors_matched",
+    "action_taken",
+    "resolved",
+)
+
+
+def _build_query_errors_query(
+    filters: ErrorFilters,
+    limit: int | None,
+    offset: int,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+
+    if filters.project is not None:
+        # With a job_id, the unary + keeps the planner on the narrower
+        # (job_id, timestamp) index instead of scanning the whole project.
+        clauses.append("+project = ?" if filters.job_id is not None else "project = ?")
+        params.append(filters.project)
+    if filters.job_id is not None:
+        clauses.append("job_id = ?")
+        params.append(filters.job_id)
+    if filters.since is not None:
+        clauses.append("timestamp >= ?")
+        params.append(fmt_dt(filters.since))
+    if filters.error_type is not None:
+        clauses.append("error_type = ?")
+        params.append(filters.error_type.value)
+
+    sql = f"SELECT {', '.join(_ERROR_SELECT_COLUMNS)} FROM errors"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY timestamp DESC, id DESC"
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+    elif offset > 0:
+        sql += " LIMIT -1 OFFSET ?"
+        params.append(offset)
+    return sql, params
 
 
 def _loads_selectors_matched(value: str | None) -> dict[str, int] | None:
@@ -50,9 +102,8 @@ def _loads_budget_details(value: str | None) -> BudgetErrorDetails | None:
     if value is None:
         return None
     try:
-        parsed = json.loads(value)
-        return BudgetErrorDetails.model_validate(parsed)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        return BudgetErrorDetails.model_validate_json(value)
+    except (TypeError, ValueError) as exc:
         logger.warning("Ignoring malformed budget details JSON in error row: %s", exc)
         return None
 
@@ -108,7 +159,7 @@ class SQLiteErrorStore:
                 error.fetcher_used,
                 error.error_message,
                 (
-                    json.dumps(error.budget.model_dump(mode="json"))
+                    error.budget.model_dump_json()
                     if error.budget is not None
                     else (
                         json.dumps(error.selectors_matched)
@@ -138,7 +189,7 @@ class SQLiteErrorStore:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[ErrorRecord]:
-        sql, params = build_query_errors_query(filters, limit, offset)
+        sql, params = _build_query_errors_query(filters, limit, offset)
         async with get_db("errors.db", readonly=True) as db:
             cursor = await db.execute(sql, params)
             rows = cast(list[Mapping[str, object]], await cursor.fetchall())
@@ -217,7 +268,7 @@ class SQLiteErrorStore:
 
         if limit < 1:
             raise ValueError("Error cleanup limit must be positive")
-        async with get_db("errors.db") as db, db_transaction(db):
+        async with get_db("errors.db") as db, db_transaction(db, immediate=True):
             cursor = await db.execute(
                 """DELETE FROM errors
                    WHERE id IN (

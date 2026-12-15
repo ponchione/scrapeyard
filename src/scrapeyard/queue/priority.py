@@ -14,6 +14,10 @@ FAIR_ADMISSION_CYCLE = (
     "normal",
     "low",
 )
+_SELECTION_ORDERS: tuple[tuple[str, ...], ...] = tuple(
+    (preferred, *(priority for priority in PRIORITIES if priority != preferred))
+    for preferred in FAIR_ADMISSION_CYCLE
+)
 
 
 def priority_queue_names(base_queue_name: str) -> dict[str, str]:
@@ -31,15 +35,10 @@ class WeightedPriorityPolicy:
 
     cursor: int = 0
 
-    @property
-    def preferred(self) -> str:
-        return FAIR_ADMISSION_CYCLE[self.cursor]
-
     def selection_order(self) -> tuple[str, ...]:
         """Prefer the current fair turn, then the highest available priority."""
 
-        preferred = self.preferred
-        return (preferred, *(priority for priority in PRIORITIES if priority != preferred))
+        return _SELECTION_ORDERS[self.cursor]
 
     def admitted(self) -> None:
         """Advance exactly once after one delivery is admitted."""

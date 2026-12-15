@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from scrapeyard.api.response_models import APICompatibility
+from scrapeyard.common.dt import fmt_dt
 from scrapeyard.engine.url_guard import (
     redact_sensitive_config_text,
     redact_userinfo_in_text,
@@ -21,10 +22,6 @@ from scrapeyard.models.job import ErrorRecord, Job, JobMetadata, JobRun, JobSumm
 _REDACTED_CONFIG_CACHE_ENTRIES = 32
 _REDACTED_CONFIG_CACHE_MAX_CHARS = 64 * 1024
 _redacted_configs: OrderedDict[str, str] = OrderedDict()
-
-
-def _isoformat(value: datetime | None) -> str | None:
-    return value.isoformat() if value else None
 
 
 def _contract_datetime(value: Any) -> Any:
@@ -41,7 +38,7 @@ def serialize_job_run(run: JobRun) -> dict[str, Any]:
         "config_hash": run.config_hash,
         "started_at": run.started_at.isoformat(),
         "heartbeat_at": run.heartbeat_at.isoformat(),
-        "completed_at": _isoformat(run.completed_at),
+        "completed_at": fmt_dt(run.completed_at),
         "record_count": run.record_count,
         "error_count": run.error_count,
         "failure_code": run.failure_code,
@@ -60,15 +57,15 @@ def serialize_job_summary(
         "name": job.name,
         "status": job.status.value,
         "created_at": job.created_at.isoformat(),
-        "updated_at": _isoformat(job.updated_at),
+        "updated_at": fmt_dt(job.updated_at),
         "schedule_cron": job.schedule_cron,
         "schedule_timezone": job.schedule_timezone,
         "schedule_enabled": job.schedule_enabled,
-        "schedule_failure_at": _isoformat(job.schedule_failure_at),
+        "schedule_failure_at": fmt_dt(job.schedule_failure_at),
         "schedule_failure_code": job.schedule_failure_code,
         "schedule_consecutive_failures": job.schedule_consecutive_failures,
         "run_count": run_count,
-        "last_run_at": _isoformat(last_run_at),
+        "last_run_at": fmt_dt(last_run_at),
     }
 
 
@@ -127,22 +124,9 @@ def serialize_job_detail(
     next_run_at: datetime | None,
 ) -> dict[str, Any]:
     return {
-        "job_id": job.job_id,
-        "project": job.project,
-        "name": job.name,
-        "status": job.status.value,
+        **serialize_job_summary(job, run_count=run_count, last_run_at=last_run_at),
         "config_yaml": redacted_config_yaml,
-        "created_at": job.created_at.isoformat(),
-        "updated_at": _isoformat(job.updated_at),
-        "schedule_cron": job.schedule_cron,
-        "schedule_timezone": job.schedule_timezone,
-        "schedule_enabled": job.schedule_enabled,
-        "schedule_failure_at": _isoformat(job.schedule_failure_at),
-        "schedule_failure_code": job.schedule_failure_code,
-        "schedule_consecutive_failures": job.schedule_consecutive_failures,
-        "next_run_at": _isoformat(next_run_at),
-        "run_count": run_count,
-        "last_run_at": _isoformat(last_run_at),
+        "next_run_at": fmt_dt(next_run_at),
         "runs": [serialize_job_run(run) for run in runs],
     }
 
@@ -197,7 +181,7 @@ def serialize_schedule_state(job: Job | JobMetadata) -> dict[str, Any]:
         "schedule_timezone": job.schedule_timezone,
         "schedule_enabled": job.schedule_enabled,
         "config_hash": config_hash,
-        "updated_at": _isoformat(job.updated_at),
+        "updated_at": fmt_dt(job.updated_at),
     }
 
 
@@ -254,17 +238,15 @@ def serialize_result_response(
             "run_id": run_id,
             "status": status,
             "completed_at": _contract_datetime(artifact.get("completed_at")),
-            **{key: artifact[key] for key in ("project", "name", "config_hash") if key in artifact},
+            **{
+                key: artifact[key]
+                for key in ("project", "name", "config_hash", "page_cache", "result_redaction")
+                if key in artifact
+            },
             "errors": artifact.get("errors") or [],
             "targets": targets,
             "budget_error": artifact.get("budget_error"),
             "run_budget": artifact.get("run_budget"),
-            **({"page_cache": artifact["page_cache"]} if "page_cache" in artifact else {}),
-            **(
-                {"result_redaction": artifact["result_redaction"]}
-                if "result_redaction" in artifact
-                else {}
-            ),
             "results": artifact["results"],
         }
     return {

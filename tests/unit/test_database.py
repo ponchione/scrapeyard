@@ -41,16 +41,6 @@ async def test_resolve_sql_dir_supports_installed_wheel_layout(tmp_path, monkeyp
     assert row is not None and row[0] > 0
 
 
-async def test_init_db_creates_databases(tmp_path):
-    """init_db should create all three .db files."""
-    db_dir = tmp_path / "db"
-    await init_db(str(db_dir))
-
-    assert (db_dir / "jobs.db").exists()
-    assert (db_dir / "errors.db").exists()
-    assert (db_dir / "results_meta.db").exists()
-
-
 async def test_init_db_creates_tables(tmp_path):
     """Tables should exist after init_db runs."""
     db_dir = tmp_path / "db"
@@ -105,13 +95,6 @@ async def test_init_db_creates_tables(tmp_path):
             "FROM result_reconciliation_state WHERE singleton = 1"
         )
         assert tuple(await cursor.fetchone()) == (0, None)
-
-
-async def test_init_db_idempotent(tmp_path):
-    """Calling init_db twice should not raise."""
-    db_dir = tmp_path / "db"
-    await init_db(str(db_dir))
-    await init_db(str(db_dir))
 
 
 async def test_admission_index_upgrade_preserves_accepted_runs(tmp_path):
@@ -219,6 +202,8 @@ async def test_index_migrations_upgrade_existing_databases(tmp_path):
 
 
 async def test_init_db_records_ordered_migration_history_once(tmp_path):
+    import scrapeyard.storage.database as mod
+
     db_dir = tmp_path / "db"
     await init_db(str(db_dir))
 
@@ -233,34 +218,17 @@ async def test_init_db_records_ordered_migration_history_once(tmp_path):
 
     await init_db(str(db_dir))
 
-    assert [row[0] for row in histories["jobs.db"]] == [
-        "001",
-        "004",
-        "005",
-        "009",
-        "010",
-        "012",
-        "013",
-        "014",
-        "015",
-        "016",
-            "017",
-            "018",
-            "019",
-            "021",
-            "022",
-            "025",
-            "026",
-        ]
-    assert [row[0] for row in histories["errors.db"]] == ["002", "007", "023"]
-    assert [row[0] for row in histories["results_meta.db"]] == [
-        "003",
-        "006",
-        "008",
-        "011",
-        "020",
-        "024",
-    ]
+    all_recorded_files: list[str] = []
+    for db_name, expected_files in mod._DB_MIGRATIONS.items():
+        recorded_ids = [row[0] for row in histories[db_name]]
+        recorded_files = [row[1] for row in histories[db_name]]
+        assert recorded_ids == sorted(recorded_ids)
+        assert recorded_files == list(expected_files)
+        all_recorded_files.extend(recorded_files)
+
+    sql_files = sorted(path.name for path in _SQL_DIR.glob("*.sql"))
+    assert sorted(all_recorded_files) == sql_files
+
     async with get_db("jobs.db") as db:
         cursor = await db.execute(
             "SELECT migration_id, filename, applied_at FROM schema_migrations ORDER BY migration_id"
@@ -925,3 +893,35 @@ async def test_cancelled_close_still_closes_every_connection(tmp_path):
         await closing
 
     _assert_no_new_sqlite_threads(before)
+
+
+@pytest.mark.parametrize("reinit_dir_name", ["db", "other-db"])
+async def test_close_db_closes_connections_and_supports_reinitialization(
+    tmp_path,
+    reinit_dir_name,
+):
+    import scrapeyard.storage.database as mod
+
+    await init_db(str(tmp_path / "db"))
+
+    async with get_db("jobs.db") as connection:
+        cursor = await connection.execute("SELECT 1")
+        assert (await cursor.fetchone())[0] == 1
+        old_connection = connection
+
+    assert mod._default_manager._connections == {"jobs.db": old_connection}
+
+    await close_db()
+
+    assert mod._default_manager._connections == {}
+    assert mod._default_manager._db_dir is None
+    assert mod._default_manager._locks == {}
+    with pytest.raises(ValueError, match="no active connection"):
+        await old_connection.execute("SELECT 1")
+
+    await init_db(str(tmp_path / reinit_dir_name))
+    async with get_db("jobs.db") as new_connection:
+        cursor = await new_connection.execute("SELECT 1")
+        assert (await cursor.fetchone())[0] == 1
+
+    assert new_connection is not old_connection

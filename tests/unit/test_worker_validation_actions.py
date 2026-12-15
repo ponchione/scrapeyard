@@ -2,232 +2,107 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
-
 import pytest
 
 from scrapeyard.config.schema import OnEmptyAction
-from scrapeyard.engine.rate_limiter import LocalDomainRateLimiter
 from scrapeyard.engine.scraper import TargetResult
 from scrapeyard.models.job import ActionTaken, JobStatus
-from scrapeyard.queue.worker import scrape_task
-from tests.unit.worker_helpers import (
-    finalized_status,
-    make_config_mock,
-    make_job,
-    make_settings_mock,
-    make_target,
+from tests.unit.worker_helpers import make_config_mock, make_target, run_scrape_task
+
+_INVALID = TargetResult(url="http://a.com", status="success", data=[{"title": ""}])
+_VALID_A = TargetResult(url="http://a.com", status="success", data=[{"title": "ok"}])
+_VALID_B = TargetResult(url="http://b.com", status="success", data=[{"title": "ok"}])
+
+
+@pytest.mark.parametrize(
+    (
+        "on_empty",
+        "urls",
+        "results",
+        "expected_status",
+        "expected_count",
+        "expected_action",
+        "expected_resolved",
+    ),
+    [
+        (OnEmptyAction.warn, ["http://a.com"], [_INVALID], JobStatus.complete, 1, ActionTaken.warn, False),
+        (
+            OnEmptyAction.skip,
+            ["http://a.com", "http://b.com"],
+            [_INVALID, _VALID_B],
+            JobStatus.complete,
+            1,
+            ActionTaken.skip,
+            False,
+        ),
+        (OnEmptyAction.fail, ["http://a.com"], [_INVALID], JobStatus.failed, 0, ActionTaken.fail, False),
+        (
+            OnEmptyAction.retry,
+            ["http://a.com"],
+            [_INVALID, _VALID_A],
+            JobStatus.complete,
+            1,
+            ActionTaken.retry,
+            True,
+        ),
+    ],
+    ids=["warn", "skip", "fail", "retry"],
 )
+async def test_validation_on_empty_actions(
+    on_empty, urls, results, expected_status, expected_count, expected_action, expected_resolved
+):
+    calls = 0
+    iterator = iter(results)
+
+    async def scrape(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return next(iterator)
+
+    cfg = make_config_mock(
+        targets=[make_target(url) for url in urls],
+        validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": on_empty},
+    )
+    outcome = await run_scrape_task(cfg, scrape)
+
+    assert outcome.final_status == expected_status
+    assert calls == len(results)
+    save_call = outcome.result_store.save_result.call_args
+    assert save_call.kwargs["record_count"] == expected_count
+    assert save_call.kwargs["status"] == expected_status.value
+    error = outcome.error_store.log_errors.call_args[0][0][0]
+    assert error.action_taken == expected_action
+    assert error.resolved is expected_resolved
 
 
-def _first_logged_error(error_store: AsyncMock):
-    return error_store.log_errors.call_args[0][0][0]
-
-
-@pytest.mark.asyncio
-async def test_validation_warn_keeps_data_and_completes(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
-
-    result = TargetResult(url="http://a.com", status="success", data=[{"title": ""}])
-
-    with patch("scrapeyard.queue.worker.load_config") as mock_load, \
-         patch("scrapeyard.queue.worker.scrape_target") as mock_scrape, \
-         patch("scrapeyard.queue.worker.get_settings") as mock_settings:
-        mock_settings.return_value = make_settings_mock()
-        mock_load.return_value = make_config_mock(
-            targets=[make_target("http://a.com")],
-            validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": OnEmptyAction.warn},
-        )
-        mock_scrape.return_value = result
-
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert finalized_status(job_store) == JobStatus.complete
-    result_store.save_result.assert_called_once()
-    error = _first_logged_error(error_store)
-    assert error.action_taken == ActionTaken.warn
-
-
-@pytest.mark.asyncio
-async def test_validation_skip_discards_invalid_target_but_keeps_job_complete(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
-
-    invalid = TargetResult(url="http://a.com", status="success", data=[{"title": ""}])
-    valid = TargetResult(url="http://b.com", status="success", data=[{"title": "ok"}])
-
-    with patch("scrapeyard.queue.worker.load_config") as mock_load, \
-         patch("scrapeyard.queue.worker.scrape_target") as mock_scrape, \
-         patch("scrapeyard.queue.worker.get_settings") as mock_settings:
-        mock_settings.return_value = make_settings_mock()
-        mock_load.return_value = make_config_mock(
-            targets=[make_target("http://a.com"), make_target("http://b.com")],
-            validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": OnEmptyAction.skip},
-        )
-        mock_scrape.side_effect = [invalid, valid]
-
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert finalized_status(job_store) == JobStatus.complete
-    result_store.save_result.assert_called_once()
-    assert result_store.save_result.call_args.kwargs["record_count"] == 1
-    error = _first_logged_error(error_store)
-    assert error.action_taken == ActionTaken.skip
-
-
-@pytest.mark.asyncio
-async def test_validation_fail_marks_target_failed(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
-
-    invalid = TargetResult(url="http://a.com", status="success", data=[{"title": ""}])
-
-    with patch("scrapeyard.queue.worker.load_config") as mock_load, \
-         patch("scrapeyard.queue.worker.scrape_target") as mock_scrape, \
-         patch("scrapeyard.queue.worker.get_settings") as mock_settings:
-        mock_settings.return_value = make_settings_mock()
-        mock_load.return_value = make_config_mock(
-            targets=[make_target("http://a.com")],
-            validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": OnEmptyAction.fail},
-        )
-        mock_scrape.return_value = invalid
-
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert finalized_status(job_store) == JobStatus.failed
-    # Worker persists result metadata (with 0 records) even on failure
-    # for observability — the key assertion is status + record_count.
-    result_store.save_result.assert_called_once()
-    call_kwargs = result_store.save_result.call_args
-    assert call_kwargs.kwargs["record_count"] == 0
-    assert call_kwargs.kwargs["status"] == "failed"
-    error = _first_logged_error(error_store)
-    assert error.action_taken == ActionTaken.fail
-
-
-@pytest.mark.asyncio
-async def test_validation_retry_rescrapes_and_succeeds(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
-
-    invalid = TargetResult(url="http://a.com", status="success", data=[{"title": ""}])
-    valid = TargetResult(url="http://a.com", status="success", data=[{"title": "ok"}])
-
-    with patch("scrapeyard.queue.worker.load_config") as mock_load, \
-         patch("scrapeyard.queue.worker.scrape_target") as mock_scrape, \
-         patch("scrapeyard.queue.worker.get_settings") as mock_settings:
-        mock_settings.return_value = make_settings_mock()
-        mock_load.return_value = make_config_mock(
-            targets=[make_target("http://a.com")],
-            validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": OnEmptyAction.retry},
-        )
-        mock_scrape.side_effect = [invalid, valid]
-
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert finalized_status(job_store) == JobStatus.complete
-    assert mock_scrape.call_count == 2
-    result_store.save_result.assert_called_once()
-    error = _first_logged_error(error_store)
-    assert error.action_taken == ActionTaken.retry
-    assert error.resolved is True
-
-
-@pytest.mark.asyncio
-async def test_required_price_keeps_map_listing_after_validation(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
-
+async def test_required_price_keeps_map_listing_after_validation():
     map_priced = TargetResult(
         url="http://a.com",
         status="success",
         data=[{"title": "ok", "price": None, "pricing_visibility": "map"}],
     )
+    cfg = make_config_mock(
+        targets=[make_target("http://a.com")],
+        validation_overrides={"required_fields": ["price"], "min_results": 1, "on_empty": OnEmptyAction.skip},
+    )
+    outcome = await run_scrape_task(cfg, [map_priced])
 
-    with patch("scrapeyard.queue.worker.load_config") as mock_load, \
-         patch("scrapeyard.queue.worker.scrape_target") as mock_scrape, \
-         patch("scrapeyard.queue.worker.get_settings") as mock_settings:
-        mock_settings.return_value = make_settings_mock()
-        mock_load.return_value = make_config_mock(
-            targets=[make_target("http://a.com")],
-            validation_overrides={"required_fields": ["price"], "min_results": 1, "on_empty": OnEmptyAction.skip},
-        )
-        mock_scrape.return_value = map_priced
-
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert finalized_status(job_store) == JobStatus.complete
-    result_store.save_result.assert_called_once()
-    assert result_store.save_result.call_args.kwargs["record_count"] == 1
-    error_store.log_errors.assert_not_called()
+    assert outcome.final_status == JobStatus.complete
+    assert outcome.result_store.save_result.call_args.kwargs["record_count"] == 1
+    outcome.error_store.log_errors.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_worker_scopes_adaptive_state_by_project(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
+async def test_worker_scopes_adaptive_state_by_project():
+    seen_adaptive_dirs: list[str] = []
 
-    result = TargetResult(url="http://a.com", status="success", data=[{"title": "ok"}])
+    async def scrape(*_args, **kwargs):
+        seen_adaptive_dirs.append(kwargs["adaptive_dir"])
+        return _VALID_A
 
-    with patch("scrapeyard.queue.worker.load_config") as mock_load, \
-         patch("scrapeyard.queue.worker.scrape_target") as mock_scrape, \
-         patch("scrapeyard.queue.worker.get_settings") as mock_settings:
-        mock_settings.return_value = make_settings_mock()
-        mock_load.return_value = make_config_mock(
-            targets=[make_target("http://a.com")],
-            validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": OnEmptyAction.warn},
-        )
-        mock_scrape.return_value = result
+    cfg = make_config_mock(
+        targets=[make_target("http://a.com")],
+        validation_overrides={"required_fields": ["title"], "min_results": 1, "on_empty": OnEmptyAction.warn},
+    )
+    await run_scrape_task(cfg, scrape)
 
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert mock_scrape.call_args.kwargs["adaptive_dir"] == "/tmp/adaptive/test"
+    assert seen_adaptive_dirs == ["/tmp/adaptive/test"]

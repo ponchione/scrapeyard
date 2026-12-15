@@ -10,7 +10,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from arq.connections import RedisSettings
+from arq.jobs import deserialize_job
 
+from scrapeyard.engine.rate_limiter import LocalDomainRateLimiter
+from scrapeyard.models.job import Job, JobStatus
+from scrapeyard.queue.browser_limiter import BrowserExecutionLimiter
 from scrapeyard.queue.cancellation import QueueCancellationOutcome
 from scrapeyard.queue.pool import (
     QueueDeliveryState,
@@ -18,6 +22,10 @@ from scrapeyard.queue.pool import (
     WorkerPool,
 )
 from scrapeyard.queue.priority import WeightedPriorityPolicy
+from scrapeyard.queue.worker import scrape_task
+from scrapeyard.storage.database import init_db
+from scrapeyard.storage.job_store import SQLiteJobStore
+from tests.unit.worker_helpers import SIMPLE_YAML, make_config_mock, make_settings_mock
 
 
 def _make_pool(**overrides: Any) -> WorkerPool:
@@ -32,47 +40,39 @@ def _make_pool(**overrides: Any) -> WorkerPool:
     return WorkerPool(**defaults)
 
 
-def test_check_memory_returns_true_when_limit_disabled():
-    pool = _make_pool(memory_limit_mb=0)
-    assert pool._check_memory() is True
+def _attach_worker(
+    pool: WorkerPool,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tasks: dict[str, asyncio.Task[Any]] | None = None,
+    runner_task: asyncio.Task[Any] | None = None,
+    main_task: asyncio.Task[Any] | None = None,
+    grace_seconds: float = 1.0,
+    redis: Any = None,
+) -> tuple[SimpleNamespace, list[bool]]:
+    closed: list[bool] = []
 
+    async def _close() -> None:
+        closed.append(True)
 
-def test_check_memory_returns_true_when_limit_negative():
-    pool = _make_pool(memory_limit_mb=-1)
-    assert pool._check_memory() is True
-
-
-def test_check_memory_returns_true_on_oserror():
-    pool = _make_pool(memory_limit_mb=512)
-    with patch("scrapeyard.queue.memory.Path.read_text", side_effect=OSError("no proc")):
-        assert pool._check_memory() is True
-
-
-def test_check_memory_returns_false_when_over_limit():
-    pool = _make_pool(memory_limit_mb=100)
-    with (
-        patch("scrapeyard.queue.memory.Path.read_text", return_value="50000 30000 1000 500 0 2000 0"),
-        patch("scrapeyard.queue.memory.os.sysconf", return_value=4096),
-    ):
-        assert pool._check_memory() is False
-
-
-def test_check_memory_returns_true_when_under_limit():
-    pool = _make_pool(memory_limit_mb=500)
-    with (
-        patch("scrapeyard.queue.memory.Path.read_text", return_value="50000 10000 1000 500 0 2000 0"),
-        patch("scrapeyard.queue.memory.os.sysconf", return_value=4096),
-    ):
-        assert pool._check_memory() is True
-
-
-def test_properties_return_correct_values():
-    pool = _make_pool(max_concurrent=8, max_browsers=3)
-    assert pool.max_concurrent == 8
-    assert pool.max_browsers == 3
-    assert pool.active_tasks == 0
-    assert pool.active_browsers == 0
-    assert pool.redis is None
+    worker = SimpleNamespace(
+        allow_pick_jobs=True,
+        tasks={} if tasks is None else tasks,
+        main_task=main_task,
+        close=_close,
+    )
+    pool._started = True
+    pool._worker = worker
+    if redis is not None:
+        pool._redis = redis
+    pool._runner_task = (
+        asyncio.create_task(asyncio.sleep(0)) if runner_task is None else runner_task
+    )
+    monkeypatch.setattr(
+        "scrapeyard.queue.pool.get_settings",
+        lambda: MagicMock(workers_shutdown_grace_seconds=grace_seconds),
+    )
+    return worker, closed
 
 
 @pytest.mark.asyncio
@@ -538,31 +538,12 @@ async def test_stop_raises_when_started_without_worker():
 async def test_stop_waits_for_pending_tasks_and_closes_worker(monkeypatch):
     pool = _make_pool()
     pending_task = asyncio.create_task(asyncio.sleep(0))
-    runner_task = asyncio.create_task(asyncio.sleep(0))
-    close_calls = 0
-
-    async def _close() -> None:
-        nonlocal close_calls
-        close_calls += 1
-
-    worker = SimpleNamespace(
-        allow_pick_jobs=True,
-        tasks={"one": pending_task},
-        main_task=None,
-        close=_close,
-    )
-    pool._started = True
-    pool._worker = worker
-    pool._runner_task = runner_task
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=1),
-    )
+    worker, closed = _attach_worker(pool, monkeypatch, tasks={"one": pending_task})
 
     await pool.stop()
 
     assert worker.allow_pick_jobs is False
-    assert close_calls == 1
+    assert len(closed) == 1
     assert pool.redis is None
     assert pool._worker is None
     assert pool._runner_task is None
@@ -584,20 +565,8 @@ async def test_stop_succeeds_when_the_runner_fails_while_it_stops(monkeypatch, c
 
     runner_task = asyncio.create_task(_runner())
     await asyncio.sleep(0)
-    closed: list[bool] = []
-
-    async def _close() -> None:
-        closed.append(True)
-
-    worker = SimpleNamespace(
-        allow_pick_jobs=True, tasks={}, main_task=runner_task, close=_close
-    )
-    pool._started = True
-    pool._worker = worker
-    pool._runner_task = runner_task
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=1),
+    _worker, closed = _attach_worker(
+        pool, monkeypatch, runner_task=runner_task, main_task=runner_task
     )
 
     await pool.stop()
@@ -608,7 +577,7 @@ async def test_stop_succeeds_when_the_runner_fails_while_it_stops(monkeypatch, c
 
 
 class _PollingWorker:
-    """A runner that finishes a poll every 10 ms until it is told to hang.
+    """A runner that finishes a poll every 5 ms until it is told to hang.
 
     Each poll takes a few turns of the event loop after its wait, as a poll
     that reads Redis replies does.
@@ -624,7 +593,7 @@ class _PollingWorker:
     async def async_run(self) -> None:
         self.main_task = asyncio.current_task()
         while True:
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.005)
             for _ in range(3):
                 await asyncio.sleep(0)
             if not self.hung:
@@ -636,7 +605,7 @@ class _PollingWorker:
 
 @pytest.mark.asyncio
 async def test_a_held_up_event_loop_is_not_a_stalled_poll_but_a_hung_runner_is(monkeypatch):
-    pool = _make_pool(poll_stall_seconds=0.06)
+    pool = _make_pool(poll_stall_seconds=0.04)
     fake_redis = MagicMock()
     fake_redis.zrange = AsyncMock(return_value=[])
     exits: list[BaseException | None] = []
@@ -658,11 +627,11 @@ async def test_a_held_up_event_loop_is_not_a_stalled_poll_but_a_hung_runner_is(m
         await pool.start()
     worker = pool._worker
     try:
-        await asyncio.sleep(0.03)
-        # Something holds the event loop for more than twice the bound; the
+        await asyncio.sleep(0.015)
+        # Something holds the event loop for twice the bound; the
         # poll that was due finishes a few turns after it lets go.
-        time.sleep(0.15)
-        await asyncio.sleep(0.08)
+        time.sleep(0.08)
+        await asyncio.sleep(0.04)
         assert exits == []
         assert pool.background_ok is True
 
@@ -684,31 +653,14 @@ async def test_stop_cancels_pending_tasks_after_timeout(monkeypatch):
     pool = _make_pool()
     pending = asyncio.create_task(asyncio.Event().wait())
     await asyncio.sleep(0)
-    close_calls = 0
-
-    async def _close() -> None:
-        nonlocal close_calls
-        close_calls += 1
-
-    worker = SimpleNamespace(
-        allow_pick_jobs=True,
-        tasks={"one": pending},
-        main_task=None,
-        close=_close,
-    )
-    runner_task = asyncio.create_task(asyncio.sleep(0))
-    pool._started = True
-    pool._worker = worker
-    pool._runner_task = runner_task
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=0.001),
+    _worker, closed = _attach_worker(
+        pool, monkeypatch, tasks={"one": pending}, grace_seconds=0.001
     )
 
     await pool.stop()
 
     assert pending.cancelled()
-    assert close_calls == 1
+    assert len(closed) == 1
 
 
 @pytest.mark.asyncio
@@ -723,40 +675,24 @@ async def test_stop_keeps_part_of_the_grace_for_cancelled_jobs_to_finish(monkeyp
             # Stands in for scrape_task's ownership check and crash
             # finalization, which take several database round trips.
             for _ in range(5):
-                await asyncio.sleep(0.002)
+                await asyncio.sleep(0.001)
             finalized.set()
             raise
 
     pending = asyncio.create_task(_job_with_slow_cancellation_handler())
     await asyncio.sleep(0)
-    close_calls = 0
-
-    async def _close() -> None:
-        nonlocal close_calls
-        close_calls += 1
-
-    worker = SimpleNamespace(
-        allow_pick_jobs=True,
-        tasks={"one": pending},
-        main_task=None,
-        close=_close,
-    )
     pool = _make_pool()
-    pool._started = True
-    pool._worker = worker
-    pool._runner_task = asyncio.create_task(asyncio.sleep(0))
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=0.2),
+    _worker, closed = _attach_worker(
+        pool, monkeypatch, tasks={"one": pending}, grace_seconds=0.08
     )
     started = loop.time()
 
     await pool.stop()
 
-    assert loop.time() - started < 0.25
+    assert loop.time() - started < 0.2
     assert finalized.is_set()
     assert pending.cancelled()
-    assert close_calls == 1
+    assert len(closed) == 1
     assert pool.shutdown_pending is False
 
 
@@ -774,25 +710,10 @@ async def test_stop_reports_active_job_that_resists_cancellation(monkeypatch):
 
     pending = asyncio.create_task(_resistant_job())
     await asyncio.sleep(0)
-
-    async def _close() -> None:
-        return None
-
-    worker = SimpleNamespace(
-        allow_pick_jobs=True,
-        tasks={"one": pending},
-        main_task=None,
-        close=_close,
-    )
     pool = _make_pool()
-    pool._started = True
-    pool._worker = worker
     redis = MagicMock()
-    pool._redis = redis
-    pool._runner_task = asyncio.create_task(asyncio.sleep(0))
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=0.001),
+    worker, _closed = _attach_worker(
+        pool, monkeypatch, tasks={"one": pending}, grace_seconds=0.001, redis=redis
     )
 
     with pytest.raises(asyncio.TimeoutError, match="active_jobs"):
@@ -807,7 +728,7 @@ async def test_stop_reports_active_job_that_resists_cancellation(monkeypatch):
     with pytest.raises(RuntimeError, match="shutdown is unresolved"):
         await pool.start()
     with pytest.raises(RuntimeError, match="shutdown is unresolved"):
-        await pool.enqueue("job-2", "config: yaml", run_id="run-2")
+        await pool.enqueue("job-2", run_id="run-2")
 
     release.set()
     await asyncio.wait_for(pending, timeout=1)
@@ -829,24 +750,9 @@ async def test_stop_cancellation_releases_active_browser_target(monkeypatch):
             await asyncio.Event().wait()
 
     pool = _make_pool(max_browsers=1, task_handler=_task_handler)
-    job_task = asyncio.create_task(pool._run_job({}, "job-1", "config: yaml"))
+    job_task = asyncio.create_task(pool._run_job({}, "job-1", "run-1"))
     await asyncio.wait_for(browser_started.wait(), timeout=1)
-
-    async def _close() -> None:
-        return None
-
-    pool._started = True
-    pool._worker = SimpleNamespace(
-        allow_pick_jobs=True,
-        tasks={"one": job_task},
-        main_task=None,
-        close=_close,
-    )
-    pool._runner_task = asyncio.create_task(asyncio.sleep(0))
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=0.01),
-    )
+    _attach_worker(pool, monkeypatch, tasks={"one": job_task}, grace_seconds=0.01)
 
     assert pool.active_browsers == 1
     await pool.stop()
@@ -856,12 +762,94 @@ async def test_stop_cancellation_releases_active_browser_target(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stop_during_a_run_fails_the_run_before_returning_within_grace(
+    tmp_path,
+    monkeypatch,
+):
+    await init_db(str(tmp_path / "db"))
+    job_store = SQLiteJobStore()
+    await job_store.save_job(
+        Job(
+            job_id="job-1",
+            project="test",
+            name="test-job",
+            config_yaml=SIMPLE_YAML,
+            current_run_id="run-1",
+        )
+    )
+    error_store = AsyncMock()
+    error_store.count_errors_for_run.return_value = 0
+    result_store = AsyncMock()
+    result_store.delete_result.return_value = False
+    target_started = asyncio.Event()
+
+    async def _scrape_until_cancelled(*_args, **_kwargs):
+        target_started.set()
+        await asyncio.Event().wait()
+
+    async def _task_handler(
+        job_id: str,
+        *,
+        run_id: str,
+        trigger: str = "adhoc",
+        browser_limiter: BrowserExecutionLimiter,
+    ) -> None:
+        await scrape_task(
+            job_id,
+            SIMPLE_YAML,
+            run_id=run_id,
+            trigger=trigger,
+            job_store=job_store,
+            result_store=result_store,
+            error_store=error_store,
+            circuit_breaker=MagicMock(),
+            rate_limiter=LocalDomainRateLimiter(),
+            browser_limiter=browser_limiter,
+        )
+
+    pool = _make_pool(max_concurrent=1, max_browsers=1, task_handler=_task_handler)
+    grace_seconds = 2.0
+    with (
+        patch("scrapeyard.queue.worker.load_config", return_value=make_config_mock()),
+        patch("scrapeyard.queue.worker.scrape_target", side_effect=_scrape_until_cancelled),
+        patch("scrapeyard.queue.worker.get_settings", return_value=make_settings_mock()),
+    ):
+        job_task = asyncio.create_task(
+            pool._run_job({}, "job-1", "run-1", run_id="run-1")
+        )
+        await asyncio.wait_for(target_started.wait(), timeout=5)
+        running = await job_store.get_job_run("job-1", "run-1")
+        assert running is not None
+        assert running.status is JobStatus.running
+
+        _attach_worker(
+            pool, monkeypatch, tasks={"run-1": job_task}, grace_seconds=grace_seconds
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        await pool.stop()
+
+        elapsed = loop.time() - started
+
+    assert elapsed < grace_seconds
+    assert job_task.cancelled()
+    assert pool.shutdown_pending is False
+    run = await job_store.get_job_run("job-1", "run-1")
+    assert run is not None
+    assert run.status is JobStatus.failed
+    assert run.completed_at is not None
+    job = await job_store.get_job("job-1")
+    assert job.status is JobStatus.failed
+
+
+@pytest.mark.asyncio
 async def test_enqueue_repairs_accepted_delivery_even_under_memory_pressure():
     pool = _make_pool(memory_limit_mb=1)
     pool._started = True
     pool._redis = MagicMock(eval=AsyncMock(return_value=1), job_serializer=None)
     with patch.object(pool, "_check_memory", return_value=False):
-        await pool.enqueue("job-1", "config: yaml", run_id="run-1")
+        await pool.enqueue("job-1", run_id="run-1")
     pool._redis.eval.assert_awaited_once()
 
 
@@ -877,7 +865,7 @@ async def test_enqueue_routes_job_to_its_priority_queue():
     pool._redis = fake_redis
 
     with patch.object(pool, "_check_memory", return_value=True):
-        result = await pool.enqueue("job-1", "config: yaml", priority="high", run_id="run-1")
+        result = await pool.enqueue("job-1", priority="high", run_id="run-1")
 
     assert hasattr(result, "result")
     fake_redis.eval.assert_awaited_once()
@@ -893,28 +881,13 @@ async def test_enqueue_never_starts_the_pool(monkeypatch):
     monkeypatch.setattr(pool, "start", start)
 
     with pytest.raises(RuntimeError, match="before start"):
-        await pool.enqueue("job-1", "config: yaml", run_id="run-1")
+        await pool.enqueue("job-1", run_id="run-1")
 
-    async def _close() -> None:
-        return None
-
-    pool._started = True
-    pool._worker = SimpleNamespace(
-        allow_pick_jobs=True,
-        tasks={},
-        main_task=None,
-        close=_close,
-    )
-    pool._redis = MagicMock()
-    pool._runner_task = asyncio.create_task(asyncio.sleep(0))
-    monkeypatch.setattr(
-        "scrapeyard.queue.pool.get_settings",
-        lambda: MagicMock(workers_shutdown_grace_seconds=1),
-    )
+    _attach_worker(pool, monkeypatch, redis=MagicMock())
     await pool.stop()
 
     with pytest.raises(RuntimeError, match="before start"):
-        await pool.enqueue("job-2", "config: yaml", run_id="run-2")
+        await pool.enqueue("job-2", run_id="run-2")
     start.assert_not_awaited()
 
 
@@ -928,33 +901,14 @@ async def test_enqueue_payload_contains_identifiers_only_not_secret_bearing_yaml
     )
     pool._started = True
     pool._redis = fake_redis
-    sentinels = (
-        "target-query-sentinel",
-        "proxy-password-sentinel",
-        "browser-authorization-sentinel",
-        "webhook-header-sentinel",
-        "webhook-query-sentinel",
-    )
-    config_yaml = f"""
-target:
-  url: https://example.com/?token={sentinels[0]}
-  proxy:
-    url: http://user:{sentinels[1]}@proxy.example.com:8080
-  browser:
-    extra_headers:
-      Authorization: Bearer {sentinels[2]}
-webhook:
-  url: https://hooks.example.com/?token={sentinels[4]}
-  headers:
-    Authorization: Bearer {sentinels[3]}
-"""
 
-    await pool.enqueue("job-secret", config_yaml, run_id="run-secret")
+    await pool.enqueue("job-secret", run_id="run-secret", trigger="scheduled")
 
-    redis_command = repr(fake_redis.eval.await_args.args)
-    assert "job-secret" in redis_command
-    assert "run-secret" in redis_command
-    assert all(sentinel not in redis_command for sentinel in sentinels)
+    serialized_payload = fake_redis.eval.await_args.args[-2]
+    job_def = deserialize_job(serialized_payload)
+    assert job_def.function == "scrape_job"
+    assert job_def.args == ("job-secret", "run-secret")
+    assert job_def.kwargs == {"trigger": "scheduled"}
 
 
 @pytest.mark.asyncio
@@ -969,12 +923,8 @@ async def test_duplicate_enqueue_returns_routing_handle_without_second_delivery(
     pool._redis = fake_redis
 
     with patch.object(pool, "_check_memory", return_value=True):
-        first = await pool.enqueue(
-            "job-1", "config: yaml", priority="high", run_id="run-1"
-        )
-        duplicate = await pool.enqueue(
-            "job-1", "config: yaml", priority="low", run_id="run-1"
-        )
+        first = await pool.enqueue("job-1", priority="high", run_id="run-1")
+        duplicate = await pool.enqueue("job-1", priority="low", run_id="run-1")
 
     assert hasattr(first, "result")
     assert hasattr(duplicate, "result")
@@ -989,7 +939,7 @@ async def test_enqueue_requires_run_id():
 
     with patch.object(pool, "_check_memory", return_value=True):
         with pytest.raises(RuntimeError, match="requires a run_id"):
-            await pool.enqueue("job-1", "config: yaml")
+            await pool.enqueue("job-1")
 
 
 @pytest.mark.asyncio
@@ -1071,7 +1021,7 @@ async def test_priority_handle_caps_poll_sleep_at_hard_timeout():
     pool = _make_pool()
     pool._started = True
     _stub_redis_delivery(pool, (QueueDeliveryState.queued, pool._priority_queues["high"]))
-    handle = await pool.enqueue("job-1", "config: yaml", run_id="run-timeout")
+    handle = await pool.enqueue("job-1", run_id="run-timeout")
 
     started = time.monotonic()
     with pytest.raises(asyncio.TimeoutError):
@@ -1090,7 +1040,7 @@ async def test_priority_handle_does_not_prefer_state_observed_after_deadline():
         (QueueDeliveryState.queued, pool._priority_queues["high"]),
         QueueDeliveryState.missing,
     )
-    handle = await pool.enqueue("job-1", "config: yaml", run_id="run-late-missing")
+    handle = await pool.enqueue("job-1", run_id="run-late-missing")
 
     with pytest.raises(asyncio.TimeoutError):
         await handle.result(timeout=0.03, poll_delay=0.2)
@@ -1102,7 +1052,6 @@ async def test_priority_handle_does_not_prefer_state_observed_after_deadline():
 async def test_cancel_run_reports_unavailable_without_redis():
     result = await _make_pool().cancel_run("run-1")
     assert result.outcome is QueueCancellationOutcome.unavailable
-    assert result.quiescent is False
 
 
 @pytest.mark.asyncio
@@ -1120,7 +1069,7 @@ async def test_cancel_run_accepts_already_quiescent_delivery(state, outcome):
     result = await pool.cancel_run("run-1")
 
     assert result.outcome is outcome
-    assert result.quiescent is True
+    assert result.final_state is state
 
 
 @pytest.mark.asyncio
@@ -1230,107 +1179,17 @@ async def test_cancel_run_reports_bounded_abort_timeout():
         result = await pool.cancel_run("run-timeout")
 
     assert result.outcome is QueueCancellationOutcome.timeout
-    assert result.quiescent is False
 
 
 @pytest.mark.asyncio
 async def test_cancel_run_reports_redis_failure_without_raising():
     pool = _make_pool()
     pool._redis = MagicMock()
-    pool._delivery_snapshot = AsyncMock(side_effect=ConnectionError("redis down"))
+    pool.inspect_delivery = AsyncMock(side_effect=ConnectionError("redis down"))
 
     result = await pool.cancel_run("run-unavailable")
 
     assert result.outcome is QueueCancellationOutcome.unavailable
-
-
-@pytest.mark.asyncio
-async def test_run_job_accepts_legacy_browser_flag_without_holding_a_permit():
-    pool = _make_pool(max_browsers=1)
-    pool._execute = AsyncMock()
-
-    result = await pool._run_job({}, "job-1", "config: yaml", run_id="run-1", needs_browser=True)
-
-    pool._execute.assert_awaited_once_with(
-        "job-1",
-        run_id="run-1",
-        trigger="adhoc",
-    )
-    assert pool.active_tasks == 0
-    assert pool.active_browsers == 0
-    assert result == {"job_id": "job-1"}
-
-
-@pytest.mark.asyncio
-async def test_browser_bearing_jobs_can_run_concurrently_before_target_fetches():
-    pool = _make_pool(max_browsers=1)
-    both_started = asyncio.Event()
-    release = asyncio.Event()
-    started = 0
-
-    async def _execute(*_args, **_kwargs) -> None:
-        nonlocal started
-        started += 1
-        if started == 2:
-            both_started.set()
-        await release.wait()
-
-    pool._execute = AsyncMock(side_effect=_execute)
-    tasks = [
-        asyncio.create_task(
-            pool._run_job({}, f"job-{index}", "config: yaml", needs_browser=True)
-        )
-        for index in range(2)
-    ]
-
-    await asyncio.wait_for(both_started.wait(), timeout=1)
-    assert pool.active_tasks == 2
-    assert pool.active_browsers == 0
-
-    release.set()
-    await asyncio.gather(*tasks)
-    assert pool.active_tasks == 0
-
-
-@pytest.mark.asyncio
-async def test_active_browsers_tracks_target_limiter_activity():
-    pool = _make_pool(max_browsers=2)
-
-    async with pool.browser_limiter.slot():
-        assert pool.active_browsers == 1
-
-    assert pool.active_browsers == 0
-
-
-@pytest.mark.asyncio
-async def test_run_job_without_browser_skips_browser_counter():
-    pool = _make_pool()
-    pool._execute = AsyncMock()
-
-    await pool._run_job({}, "job-1", "run-1", trigger="scheduled")
-
-    pool._execute.assert_awaited_once_with(
-        "job-1",
-        run_id="run-1",
-        trigger="scheduled",
-    )
-    assert pool.active_tasks == 0
-    assert pool.active_browsers == 0
-
-
-@pytest.mark.asyncio
-async def test_execute_delegates_to_task_handler():
-    handler = AsyncMock()
-    pool = _make_pool(task_handler=handler)
-
-    await pool._execute("job-1", run_id="run-1", trigger="scheduled")
-
-    handler.assert_awaited_once_with(
-        "job-1",
-        run_id="run-1",
-        trigger="scheduled",
-        browser_limiter=pool.browser_limiter,
-    )
 
 
 @pytest.mark.asyncio

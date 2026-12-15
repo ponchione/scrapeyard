@@ -740,13 +740,6 @@ class Harness:
             raise QualificationFailure(
                 f"webhook_soak_failure eventual={eventual} delivered={delivered} terminal={terminal}"
             )
-        orphan_exists = self.compose(
-            "exec", "-T", "scrapeyard", "test", "-e", "/data/results/item15-orphan/job/run",
-            check=False,
-        )
-        if orphan_exists.strip():
-            # `test` has no stdout; use a second classified probe below.
-            pass
         probe = subprocess.run(
             ["docker", "compose", *self.compose_args, "exec", "-T", "scrapeyard", "test", "-e", "/data/results/item15-orphan/job/run"],
             cwd=self.repo_root,

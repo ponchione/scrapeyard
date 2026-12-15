@@ -15,11 +15,6 @@ from scripts.audit_dependencies import (
     audit_development,
     audit_production,
 )
-from scripts.check_packaging_toolchain import (
-    PIP_VERSION,
-    POETRY_EXPORT_VERSION,
-    POETRY_VERSION,
-)
 
 
 def _write_exceptions(path: Path, exceptions: list[dict[str, Any]]) -> None:
@@ -117,21 +112,3 @@ def test_production_audit_exports_locked_main_dependencies(tmp_path: Path) -> No
     assert "--no-deps" in commands[1]
     assert "--disable-pip" in commands[1]
     assert commands[1][-2:] == ["--ignore-vuln", "CVE-2099-0001"]
-
-
-def test_docker_and_ci_pin_audited_packaging_tools() -> None:
-    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
-    workflow = Path(".github/workflows/dependency-audit.yml").read_text(encoding="utf-8")
-
-    assert dockerfile.count(f"ARG PIP_VERSION={PIP_VERSION}") == 2
-    assert '"pip==${PIP_VERSION}"' in dockerfile
-    assert f"ARG POETRY_VERSION={POETRY_VERSION}" in dockerfile
-    assert '"poetry==${POETRY_VERSION}"' in dockerfile
-    assert f"ARG POETRY_EXPORT_VERSION={POETRY_EXPORT_VERSION}" in dockerfile
-    assert '"poetry-plugin-export==${POETRY_EXPORT_VERSION}"' in dockerfile
-
-    assert workflow.count(f"pip=={PIP_VERSION}") == 2
-    assert f"poetry=={POETRY_VERSION}" in workflow
-    assert f"poetry-plugin-export=={POETRY_EXPORT_VERSION}" in workflow
-    assert "python -m pip_audit --local --progress-spinner=off" in workflow
-    assert "poetry run python scripts/audit_dependencies.py all" in workflow

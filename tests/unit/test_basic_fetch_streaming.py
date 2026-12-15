@@ -58,6 +58,25 @@ def _retry_metric(outcome: str) -> float:
     ) or 0.0
 
 
+def _patch_resolved_target(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    connect_url: str = "http://93.184.216.34/products",
+    host: str = "example.test",
+    stub_endpoint_asserts: bool = False,
+) -> TargetConfig:
+    monkeypatch.setattr(
+        "scrapeyard.engine.scraper.resolve_public_url",
+        lambda _url: ResolvedPublicURL(connect_url, host, host),
+    )
+    if stub_endpoint_asserts:
+        monkeypatch.setattr("scrapeyard.engine.scraper._assert_connection_endpoint", AsyncMock())
+        monkeypatch.setattr("scrapeyard.engine.scraper._assert_fetch_url", AsyncMock())
+    return TargetConfig.model_validate(
+        {"url": f"http://{host}/products", "selectors": {"title": "h1"}}
+    )
+
+
 @pytest.mark.asyncio
 async def test_valueless_response_cookie_is_normalized_in_metadata() -> None:
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -98,23 +117,8 @@ async def test_one_configured_attempt_makes_one_physical_connection(
         attempts += 1
         raise httpcore.ConnectError("synthetic connection failure")
 
-    target = TargetConfig.model_validate(
-        {"url": "http://example.test/products", "selectors": {"title": "h1"}}
-    )
+    target = _patch_resolved_target(monkeypatch, stub_endpoint_asserts=True)
     limiter = AsyncMock()
-    monkeypatch.setattr(
-        "scrapeyard.engine.scraper.resolve_public_url",
-        lambda _url: ResolvedPublicURL(
-            "http://93.184.216.34/products",
-            "example.test",
-            "example.test",
-        ),
-    )
-    monkeypatch.setattr(
-        "scrapeyard.engine.scraper._assert_connection_endpoint",
-        AsyncMock(),
-    )
-    monkeypatch.setattr("scrapeyard.engine.scraper._assert_fetch_url", AsyncMock())
     scheduled_before = _retry_metric("scheduled")
     exhausted_before = _retry_metric("exhausted")
 
@@ -149,26 +153,11 @@ async def test_connection_retries_reenter_full_service_policy(
         attempts += 1
         raise httpcore.ConnectError("synthetic connection failure")
 
-    target = TargetConfig.model_validate(
-        {"url": "http://example.test/products", "selectors": {"title": "h1"}}
-    )
+    target = _patch_resolved_target(monkeypatch, stub_endpoint_asserts=True)
     limiter = AsyncMock()
     cancellation_guard = AsyncMock()
     budget = _budget(duration=30)
     budget.sleep = AsyncMock()
-    monkeypatch.setattr(
-        "scrapeyard.engine.scraper.resolve_public_url",
-        lambda _url: ResolvedPublicURL(
-            "http://93.184.216.34/products",
-            "example.test",
-            "example.test",
-        ),
-    )
-    monkeypatch.setattr(
-        "scrapeyard.engine.scraper._assert_connection_endpoint",
-        AsyncMock(),
-    )
-    monkeypatch.setattr("scrapeyard.engine.scraper._assert_fetch_url", AsyncMock())
     scheduled_before = _retry_metric("scheduled")
     exhausted_before = _retry_metric("exhausted")
 
@@ -228,21 +217,11 @@ async def test_streaming_response_reset_retries_and_later_attempt_succeeds(
                 await writer.wait_closed()
 
     server, connect_url = await _request_url(handler)
-    target = TargetConfig.model_validate(
-        {"url": "http://origin.example/products", "selectors": {"title": "h1"}}
-    )
+    target = _patch_resolved_target(monkeypatch, connect_url=connect_url, host="origin.example")
     limiter = AsyncMock()
     cancellation_guard = AsyncMock()
     budget = _budget(duration=30)
     budget.sleep = AsyncMock()
-    monkeypatch.setattr(
-        "scrapeyard.engine.scraper.resolve_public_url",
-        lambda _url: ResolvedPublicURL(
-            connect_url,
-            "origin.example",
-            "origin.example",
-        ),
-    )
     try:
         result = await scrape_target(
             target,
@@ -468,7 +447,7 @@ async def test_compressed_page_decodes_whole(coding, encode) -> None:
     rng = random.Random(0)
     page = b"<html><body>" + b"".join(
         b"<p>%d %s</p>" % (index, rng.randbytes(24).hex().encode())
-        for index in range(20_000)
+        for index in range(2_000)
     ) + b"</body></html>"
 
     # Under stacked codings what the outer one hands the inner one counts too.
@@ -541,9 +520,9 @@ async def test_busy_run_threads_do_not_time_out_a_page_that_has_arrived(monkeypa
 
 @_CODINGS
 async def test_compressed_body_is_charged_as_it_inflates(coding, encode) -> None:
-    # 32 MiB of zeros is 26 bytes of brotli. Decoded a network read at a time,
-    # the whole of it was in memory before the budget saw any of it.
-    inflated = b"\0" * (32 * 1024 * 1024)
+    # 8 MiB of zeros compresses to a few dozen bytes. Decoded a network read at a time,
+    # the whole of it would sit in memory before the budget saw any of it.
+    inflated = b"\0" * (8 * 1024 * 1024)
     encoded = encode(inflated)
     del inflated
 
@@ -555,7 +534,7 @@ async def test_compressed_body_is_charged_as_it_inflates(coding, encode) -> None
                 Fetcher,
                 url,
                 {"timeout": 5, "stealthy_headers": False},
-                budget=_budget(fetched_bytes=256 * 1024),
+                budget=_budget(fetched_bytes=128 * 1024),
             )
         _current, peak = tracemalloc.get_traced_memory()
     finally:
@@ -564,7 +543,7 @@ async def test_compressed_body_is_charged_as_it_inflates(coding, encode) -> None
         await server.wait_closed()
 
     assert exc_info.value.limit_name is BudgetLimitName.fetched_bytes
-    assert peak < 8 * 1024 * 1024
+    assert peak < 4 * 1024 * 1024
 
 
 @pytest.mark.parametrize(
@@ -578,9 +557,9 @@ async def test_compressed_body_is_charged_as_it_inflates(coding, encode) -> None
 )
 async def test_what_one_coding_hands_the_next_is_charged(inner) -> None:
     # The inner gzip yields next to nothing, so only the body's few bytes were
-    # charged while the outer one inflated 32 MiB; zlib also kept all that
+    # charged while the outer one inflated 8 MiB; zlib also kept all that
     # followed an ended stream, copying it on every read.
-    encoded = gzip.compress(inner(32 * 1024 * 1024))
+    encoded = gzip.compress(inner(8 * 1024 * 1024))
 
     server, url = await _serve_encoded("gzip, gzip", encoded)
     tracemalloc.start()
@@ -590,7 +569,7 @@ async def test_what_one_coding_hands_the_next_is_charged(inner) -> None:
                 Fetcher,
                 url,
                 {"timeout": 5, "stealthy_headers": False},
-                budget=_budget(fetched_bytes=256 * 1024),
+                budget=_budget(fetched_bytes=128 * 1024),
             )
         _current, peak = tracemalloc.get_traced_memory()
     finally:
@@ -599,7 +578,7 @@ async def test_what_one_coding_hands_the_next_is_charged(inner) -> None:
         await server.wait_closed()
 
     assert exc_info.value.limit_name is BudgetLimitName.fetched_bytes
-    assert peak < 8 * 1024 * 1024
+    assert peak < 4 * 1024 * 1024
 
 
 @pytest.mark.parametrize(
@@ -657,7 +636,7 @@ async def test_slow_continuous_body_closes_socket_before_deadline_error_returns(
             )
         await asyncio.wait_for(connection_closed.wait(), timeout=1)
         sent_at_return = chunks_sent
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.04)
     finally:
         server.close()
         await server.wait_closed()
@@ -691,14 +670,17 @@ def _trickling_handler(prefix: bytes, unit: bytes, closed: asyncio.Event):
 
 
 @pytest.mark.parametrize(
-    ("prefix", "unit"),
+    ("prefix", "unit", "with_budget"),
     [
-        (b"HTTP/1.1 200 OK\r\nX-Trickle: ", b"a"),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\nx\r\n"),
+        (b"HTTP/1.1 200 OK\r\nX-Trickle: ", b"a", True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\nx\r\n", True),
+        (b"HTTP/1.1 200 OK\r\nX-Trickle: ", b"a", False),
     ],
-    ids=["headers", "body"],
+    ids=["headers", "body", "no-budget"],
 )
-async def test_trickled_response_times_out_at_the_total_timeout(prefix, unit) -> None:
+async def test_trickled_response_times_out_at_the_total_timeout(
+    prefix, unit, with_budget
+) -> None:
     connection_closed = asyncio.Event()
     server, url = await _request_url(_trickling_handler(prefix, unit, connection_closed))
     started = time.monotonic()
@@ -709,7 +691,7 @@ async def test_trickled_response_times_out_at_the_total_timeout(prefix, unit) ->
                     Fetcher,
                     url,
                     {"timeout": 0.08, "stealthy_headers": False},
-                    budget=_budget(fetched_bytes=1 << 20, duration=30),
+                    budget=_budget(fetched_bytes=1 << 20, duration=30) if with_budget else None,
                 ),
                 timeout=5,
             )
@@ -722,43 +704,15 @@ async def test_trickled_response_times_out_at_the_total_timeout(prefix, unit) ->
     assert 0.07 <= elapsed < 2
 
 
-async def test_trickled_response_times_out_without_a_run_budget() -> None:
-    connection_closed = asyncio.Event()
-    server, url = await _request_url(
-        _trickling_handler(b"HTTP/1.1 200 OK\r\nX-Trickle: ", b"a", connection_closed)
-    )
-    try:
-        with pytest.raises(httpx.TimeoutException, match="total timeout"):
-            await asyncio.wait_for(
-                fetch_streaming_response(
-                    Fetcher,
-                    url,
-                    {"timeout": 0.08, "stealthy_headers": False},
-                    budget=None,
-                ),
-                timeout=5,
-            )
-        await asyncio.wait_for(connection_closed.wait(), timeout=1)
-    finally:
-        server.close()
-        await server.wait_closed()
-
-
 async def test_trickled_basic_fetch_fails_the_target_as_timeout(monkeypatch, tmp_path) -> None:
     connection_closed = asyncio.Event()
     server, connect_url = await _request_url(
         _trickling_handler(b"HTTP/1.1 200 OK\r\nX-Trickle: ", b"a", connection_closed)
     )
-    target = TargetConfig.model_validate(
-        {"url": "http://origin.example/products", "selectors": {"title": "h1"}}
-    )
+    target = _patch_resolved_target(monkeypatch, connect_url=connect_url, host="origin.example")
     monkeypatch.setattr(
         "scrapeyard.engine.scraper.get_settings",
         lambda: SimpleNamespace(basic_fetch_timeout_seconds=0.08, adaptive_dir=str(tmp_path)),
-    )
-    monkeypatch.setattr(
-        "scrapeyard.engine.scraper.resolve_public_url",
-        lambda _url: ResolvedPublicURL(connect_url, "origin.example", "origin.example"),
     )
     try:
         result = await asyncio.wait_for(

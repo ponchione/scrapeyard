@@ -6,11 +6,11 @@ import hashlib
 import inspect
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from rebrowser_playwright.async_api import TimeoutError as RebrowserPlaywrightTimeoutError
@@ -34,7 +34,6 @@ from scrapeyard.config.schema import (
     SelectorValue,
     TargetConfig,
 )
-from scrapeyard.engine.basic_fetch import fetch_streaming_response
 from scrapeyard.engine.browser_session import BrowserSession
 from scrapeyard.engine.scrape_models import ClickPaginationSpec
 from scrapeyard.engine.subrequest_filter import SubrequestFilter
@@ -61,9 +60,19 @@ _EVENT_TEXT_CHARS = 300
 _MAX_CONSOLE_MESSAGES = 20
 _MAX_REQUEST_FAILURES = 20
 _MAX_BLOCKED_REQUESTS = 20
-_PAGE_ACTION_EXCEPTION_KEY = "_page_action_exception"
 _WHITESPACE_RE = re.compile(r"\s+")
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_T = TypeVar("_T")
+_DEFAULT_BROWSER_CONFIG = BrowserConfig()
+_DEFAULT_BROWSER_SETTINGS: dict[str, Any] = redact_sensitive_mapping(
+    _DEFAULT_BROWSER_CONFIG.model_dump(mode="json")
+)
+
+
+async def _await_with_budget(awaitable: Awaitable[_T], budget: RunBudget | None) -> _T:
+    if budget is None:
+        return await awaitable
+    return await budget.wait_for(awaitable)
 
 
 _BROWSER_BLOCK_RESOURCES: ContextVar[bool | None] = ContextVar(
@@ -115,7 +124,11 @@ class BrowserTransportTimeout(TimeoutError):
 _BROWSER_TIMEOUT_ERRORS = (PlaywrightTimeoutError, RebrowserPlaywrightTimeoutError)
 
 
-async def _request_header_mapping(request: Any) -> dict[str, str] | None:
+async def _request_header_mapping(
+    request: Any,
+    *,
+    excluded: frozenset[str] = frozenset(),
+) -> dict[str, str] | None:
     all_headers = getattr(request, "all_headers", None)
     if callable(all_headers):
         headers = all_headers()
@@ -125,7 +138,11 @@ async def _request_header_mapping(request: Any) -> dict[str, str] | None:
         headers = getattr(request, "headers", None)
     if not hasattr(headers, "items"):
         return None
-    return {str(name): str(value) for name, value in headers.items()}
+    return {
+        name_str: str(value)
+        for name, value in headers.items()
+        if (name_str := str(name)).lower() not in excluded
+    }
 
 
 def _is_top_level_navigation(request: Any) -> bool:
@@ -223,18 +240,13 @@ async def _guarded_async_intercept_route(route: Any) -> None:
         target_origin = _BROWSER_TARGET_ORIGIN.get()
         request_origin = canonical_url_origin(request_url) if isinstance(request_url, str) else None
         if target_origin is None or request_origin != target_origin:
-            headers = await _request_header_mapping(request)
-            if headers is None:
+            filtered = await _request_header_mapping(request, excluded=scoped_headers)
+            if filtered is None:
                 await route.abort()
                 raise UnsafeURLError(
                     "Browser could not safely remove target-origin headers from a "
                     "cross-origin request"
                 )
-            filtered = {
-                name: value
-                for name, value in headers.items()
-                if name.lower() not in scoped_headers
-            }
             await route.continue_(headers=filtered)
             return
 
@@ -250,16 +262,7 @@ def _uncache_response_encoding() -> None:
     # last 128 pages alive after runs (hundreds of MB for large listings).
     # Distinct pages never hit that cache and the function is pure.
     get_value = ResponseEncoding.__dict__["get_value"].__func__
-    _set_dynamic_attribute(
-        ResponseEncoding,
-        "get_value",
-        classmethod(getattr(get_value, "__wrapped__", get_value)),
-    )
-
-
-def _set_dynamic_attribute(target: object, name: str, value: object) -> None:
-    """Set one attribute at an explicitly dynamic dependency boundary."""
-    setattr(target, name, value)
+    cast(Any, ResponseEncoding).get_value = classmethod(getattr(get_value, "__wrapped__", get_value))
 
 
 _uncache_response_encoding()
@@ -281,10 +284,25 @@ def _safe_text_attr(value: Any, attr: str) -> str | None:
     return text or None
 
 
-def _register_console_capture(page: Any, capture: dict[str, Any]) -> None:
+def _register_page_listener(
+    page: Any,
+    event: str,
+    handler: Callable[[Any], None],
+) -> None:
     if not hasattr(page, "on"):
         return
+    try:
+        page.on(event, handler)
+    except Exception as exc:
+        logger.debug(
+            "Failed to register browser %s capture: %s: %s",
+            event,
+            type(exc).__name__,
+            _exception_text(exc),
+        )
 
+
+def _register_console_capture(page: Any, capture: dict[str, Any]) -> None:
     def _on_console(message: Any) -> None:
         entry = {
             "type": _safe_text_attr(message, "type") or "unknown",
@@ -292,20 +310,10 @@ def _register_console_capture(page: Any, capture: dict[str, Any]) -> None:
         }
         _bounded_append(capture["console_messages"], entry, limit=_MAX_CONSOLE_MESSAGES)
 
-    try:
-        page.on("console", _on_console)
-    except Exception as exc:
-        logger.debug(
-            "Failed to register browser console capture: %s: %s",
-            type(exc).__name__,
-            _exception_text(exc),
-        )
+    _register_page_listener(page, "console", _on_console)
 
 
 def _register_request_failure_capture(page: Any, capture: dict[str, Any]) -> None:
-    if not hasattr(page, "on"):
-        return
-
     def _on_request_failed(request: Any) -> None:
         failure: Any = None
         try:
@@ -325,18 +333,28 @@ def _register_request_failure_capture(page: Any, capture: dict[str, Any]) -> Non
         }
         _bounded_append(capture["request_failures"], entry, limit=_MAX_REQUEST_FAILURES)
 
-    try:
-        page.on("requestfailed", _on_request_failed)
-    except Exception as exc:
-        logger.debug(
-            "Failed to register browser requestfailed capture: %s: %s",
-            type(exc).__name__,
-            _exception_text(exc),
+    _register_page_listener(page, "requestfailed", _on_request_failed)
+
+
+def _default_browser_settings() -> dict[str, Any]:
+    return {
+        key: (
+            list(value)
+            if isinstance(value, list)
+            else dict(value)
+            if isinstance(value, dict)
+            else value
         )
+        for key, value in _DEFAULT_BROWSER_SETTINGS.items()
+    }
 
 
 def default_debug_blob(fetcher_type: FetcherType, target: TargetConfig, url: str) -> dict[str, Any]:
-    browser = target_browser_config(target)
+    browser_settings = (
+        _default_browser_settings()
+        if target.browser is None
+        else redact_sensitive_mapping(target.browser.model_dump(mode="json"))
+    )
     return {
         "fetcher": fetcher_type.value,
         "final_url": url,
@@ -348,12 +366,12 @@ def default_debug_blob(fetcher_type: FetcherType, target: TargetConfig, url: str
         "screenshot_path": None,
         "console_messages": [],
         "request_failures": [],
-        "browser_settings": redact_sensitive_mapping(browser.model_dump(mode="json")),
+        "browser_settings": browser_settings,
     }
 
 
 def target_browser_config(target: TargetConfig) -> BrowserConfig:
-    return target.browser or BrowserConfig()
+    return target.browser or _DEFAULT_BROWSER_CONFIG
 
 
 def _selector_parts(selector: SelectorValue) -> tuple[str, str]:
@@ -383,14 +401,14 @@ def click_pagination_spec(target: TargetConfig) -> ClickPaginationSpec | None:
 
 
 @cache
-def _supported_fetcher_kwargs(fetcher_type: FetcherType) -> set[str]:
+def _supported_fetcher_kwargs(fetcher_type: FetcherType) -> frozenset[str]:
     fetcher_cls = {
         FetcherType.dynamic: PlayWrightFetcher,
         FetcherType.stealthy: StealthyFetcher,
     }.get(fetcher_type)
     if fetcher_cls is None:
-        return set()
-    return set(inspect.signature(fetcher_cls.async_fetch).parameters)
+        return frozenset()
+    return frozenset(inspect.signature(fetcher_cls.async_fetch).parameters)
 
 
 def browser_fetch_kwargs(
@@ -398,54 +416,44 @@ def browser_fetch_kwargs(
 ) -> dict[str, Any]:
     """Build browser-specific fetch kwargs from target config, filtered to the fetcher signature."""
     browser = target_browser_config(target)
-    browser_values = browser.model_dump(mode="json")
+    supported_kwargs = _supported_fetcher_kwargs(fetcher_type)
     kwargs: dict[str, Any] = {}
     for mapping in BROWSER_FETCH_KWARGS:
-        value = browser_values[mapping.field_name]
+        if mapping.kwarg_name not in supported_kwargs:
+            continue
+        value = getattr(browser, mapping.field_name)
         if mapping.should_send(value):
-            kwargs[mapping.kwarg_name] = value
-    if proxy_url is not None:
+            kwargs[mapping.kwarg_name] = dict(value) if isinstance(value, dict) else value
+    if proxy_url is not None and "proxy" in supported_kwargs:
         kwargs["proxy"] = proxy_url
-
-    supported_kwargs = _supported_fetcher_kwargs(fetcher_type)
-    return {key: value for key, value in kwargs.items() if key in supported_kwargs}
-
-
-async def _maybe_await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+    return kwargs
 
 
 async def _click_selector(page: Any, selector: str, timeout_ms: int | None) -> None:
     locator = page.locator(selector)
     kwargs = {} if timeout_ms is None else {"timeout": timeout_ms}
-    await _maybe_await(locator.click(**kwargs))
+    await locator.click(**kwargs)
 
 
 async def _wait_for_selector(page: Any, selector: str, timeout_ms: int | None) -> None:
     kwargs = {} if timeout_ms is None else {"timeout": timeout_ms}
     wait_for_selector = getattr(page, "wait_for_selector", None)
     if callable(wait_for_selector):
-        await _maybe_await(wait_for_selector(selector, **kwargs))
+        await wait_for_selector(selector, **kwargs)
         return
     locator = page.locator(selector)
-    await _maybe_await(locator.wait_for(**kwargs))
-
-
-async def _wait_for_timeout(page: Any, wait_ms: int) -> None:
-    await _maybe_await(page.wait_for_timeout(wait_ms))
+    await locator.wait_for(**kwargs)
 
 
 async def _scroll_once(page: Any, pixels: int) -> None:
     mouse = getattr(page, "mouse", None)
     wheel = getattr(mouse, "wheel", None)
     if callable(wheel):
-        await _maybe_await(wheel(0, pixels))
+        await wheel(0, pixels)
         return
     evaluate = getattr(page, "evaluate", None)
     if callable(evaluate):
-        await _maybe_await(evaluate("(distance) => window.scrollBy(0, distance)", pixels))
+        await evaluate("(distance) => window.scrollBy(0, distance)", pixels)
         return
     raise AttributeError("Page does not support mouse wheel or evaluate scrolling")
 
@@ -454,7 +462,7 @@ async def _run_post_action_waits(page: Any, action: BrowserActionConfig) -> None
     if action.wait_for_selector:
         await _wait_for_selector(page, action.wait_for_selector, action.timeout_ms)
     if action.wait_ms is not None:
-        await _wait_for_timeout(page, action.wait_ms)
+        await page.wait_for_timeout(action.wait_ms)
 
 
 async def _run_browser_action(page: Any, action: BrowserActionConfig) -> None:
@@ -467,13 +475,13 @@ async def _run_browser_action(page: Any, action: BrowserActionConfig) -> None:
         await _run_post_action_waits(page, action)
         return
     if action.type == BrowserActionType.wait_ms:
-        await _wait_for_timeout(page, action.wait_ms or 0)
+        await page.wait_for_timeout(action.wait_ms or 0)
         return
     if action.type == BrowserActionType.scroll:
         for _ in range(action.times):
             await _scroll_once(page, action.pixels)
             if action.wait_ms is not None:
-                await _wait_for_timeout(page, action.wait_ms)
+                await page.wait_for_timeout(action.wait_ms)
         return
     if action.type == BrowserActionType.repeat_click:
         for _ in range(action.max_times):
@@ -489,10 +497,7 @@ async def run_browser_actions(
     """Execute configured browser actions in order."""
     for action in actions:
         try:
-            if budget is None:
-                await _run_browser_action(page, action)
-            else:
-                await budget.wait_for(_run_browser_action(page, action))
+            await _await_with_budget(_run_browser_action(page, action), budget)
         except BudgetExceeded:
             raise
         except Exception as exc:
@@ -577,12 +582,12 @@ async def _capture_html_excerpt(
 ) -> None:
     # Diagnostics need only a prefix. Slice inside the browser so a huge DOM
     # cannot become a huge Python/driver message merely to retain 2,000 chars.
-    content_awaitable = page.evaluate(
-        "limit => document.documentElement ? document.documentElement.outerHTML.slice(0, limit) : ''",
-        _HTML_EXCERPT_CHARS * 4,
-    )
-    content = (
-        await content_awaitable if budget is None else await budget.wait_for(content_awaitable)
+    content = await _await_with_budget(
+        page.evaluate(
+            "limit => document.documentElement ? document.documentElement.outerHTML.slice(0, limit) : ''",
+            _HTML_EXCERPT_CHARS * 4,
+        ),
+        budget,
     )
     excerpt = truncate_text(content)
     payload = excerpt.encode("utf-8")
@@ -619,12 +624,7 @@ async def _capture_screenshot(
     capture: dict[str, Any],
     budget: RunBudget | None,
 ) -> None:
-    screenshot_awaitable = page.screenshot(full_page=True)
-    screenshot = (
-        await screenshot_awaitable
-        if budget is None
-        else await budget.wait_for(screenshot_awaitable)
-    )
+    screenshot = await _await_with_budget(page.screenshot(full_page=True), budget)
     if not isinstance(screenshot, (bytes, bytearray, memoryview)):
         capture["screenshot_path"] = None
         capture["screenshot_capture_error"] = {
@@ -692,17 +692,12 @@ async def capture_browser_state(
         _register_request_failure_capture(page, capture)
     if browser is not None and browser.click_selector:
         try:
-            click = _click_selector(page, browser.click_selector, browser.click_timeout_ms)
-            if budget is None:
-                await click
-            else:
-                await budget.wait_for(click)
+            await _await_with_budget(
+                _click_selector(page, browser.click_selector, browser.click_timeout_ms),
+                budget,
+            )
             if browser.click_wait_ms is not None:
-                wait = _wait_for_timeout(page, browser.click_wait_ms)
-                if budget is None:
-                    await wait
-                else:
-                    await budget.wait_for(wait)
+                await _await_with_budget(page.wait_for_timeout(browser.click_wait_ms), budget)
         except BudgetExceeded:
             raise
         except Exception as exc:
@@ -724,8 +719,9 @@ async def capture_browser_state(
             allow_unresolved=not _BROWSER_REQUIRE_RESOLVED_DNS.get(),
         )
     try:
-        title = page.title()
-        capture["page_title"] = await title if budget is None else await budget.wait_for(title)
+        title = await _await_with_budget(page.title(), budget)
+        capture["page_title"] = title or None
+        capture["_page_title_captured"] = True
     except BudgetExceeded:
         raise
     except Exception as exc:
@@ -769,21 +765,6 @@ async def capture_browser_state(
     return page
 
 
-async def fetch_basic_response(
-    fetcher_cls: Any,
-    url: str,
-    call_kwargs: dict[str, Any],
-    *,
-    budget: RunBudget | None = None,
-) -> Any:
-    return await fetch_streaming_response(
-        fetcher_cls,
-        url,
-        call_kwargs,
-        budget=budget,
-    )
-
-
 def _fetch_accepts_kwarg(fetch_method: Any, name: str) -> bool:
     try:
         params = inspect.signature(fetch_method).parameters
@@ -807,6 +788,7 @@ async def fetch_browser_response(
     response_observer: Callable[[], None] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     capture: dict[str, Any] = {}
+    action_exc: BaseException | None = None
     attached_pages: list[Any] = []
     browser = target_browser_config(target)
 
@@ -818,6 +800,7 @@ async def fetch_browser_response(
         attached_pages.append(page)
 
     async def _page_action(page: Any) -> Any:
+        nonlocal action_exc
         # Scrapling invokes this only after navigation has produced a page, so
         # availability is known even if local debug capture exhausts the run.
         if response_observer is not None:
@@ -833,7 +816,7 @@ async def fetch_browser_response(
                 register_listeners=not any(seen is page for seen in attached_pages),
             )
         except BudgetExceeded as exc:
-            capture[_PAGE_ACTION_EXCEPTION_KEY] = exc
+            action_exc = exc
             raise
         except Exception as exc:
             message = truncate_text(_exception_text(exc), _EVENT_TEXT_CHARS)
@@ -842,14 +825,14 @@ async def fetch_browser_response(
                 "message": message,
             }
             if isinstance(exc, UnsafeURLError):
-                capture[_PAGE_ACTION_EXCEPTION_KEY] = exc
+                action_exc = exc
                 raise
-            action_exc = BrowserPageActionError(
+            page_action_error = BrowserPageActionError(
                 f"Browser page action failed: {message}",
                 debug=capture,
             )
-            capture[_PAGE_ACTION_EXCEPTION_KEY] = action_exc
-            raise action_exc from exc
+            action_exc = page_action_error
+            raise page_action_error from exc
 
     call_kwargs["page_action"] = _page_action
     call_kwargs["disable_resources"] = True
@@ -881,8 +864,8 @@ async def fetch_browser_response(
         try:
             response = await fetch if budget is None else await budget.wait_for_owned(fetch)
         except _BROWSER_TIMEOUT_ERRORS as exc:
-            capture.pop(_PAGE_ACTION_EXCEPTION_KEY, None)
             capture.pop("_html_excerpt_captured", None)
+            capture.pop("_page_title_captured", None)
             original_debug = getattr(exc, "debug", None)
             timeout_debug = dict(original_debug) if isinstance(original_debug, dict) else {}
             timeout_debug.update(capture)
@@ -890,11 +873,12 @@ async def fetch_browser_response(
                 timeout_debug["blocked_requests"] = blocked_requests
             raise BrowserTransportTimeout(str(exc), debug=timeout_debug) from exc
         except Exception as exc:
-            action_exc = capture.pop(_PAGE_ACTION_EXCEPTION_KEY, None)
+            captured_action_exc = action_exc
             capture.pop("_html_excerpt_captured", None)
+            capture.pop("_page_title_captured", None)
             if blocked_requests:
                 capture["blocked_requests"] = blocked_requests
-            if blocked_requests or (isinstance(exc, UnsafeURLError) and action_exc is exc):
+            if blocked_requests or (isinstance(exc, UnsafeURLError) and captured_action_exc is exc):
                 try:
                     cast(Any, exc).debug = capture
                 except Exception as attach_exc:
@@ -914,16 +898,27 @@ async def fetch_browser_response(
         _BROWSER_BLOCK_RESOURCES.reset(guard_token)
     if blocked_requests:
         capture["blocked_requests"] = blocked_requests
-    action_exc = capture.pop(_PAGE_ACTION_EXCEPTION_KEY, None)
     if action_exc is not None:
         capture.pop("_html_excerpt_captured", None)
+        capture.pop("_page_title_captured", None)
         if isinstance(action_exc, UnsafeURLError):
             cast(Any, action_exc).debug = capture
         raise action_exc
     return response, capture
 
 
-def populate_fetch_debug(debug: dict[str, Any], response: Any, url: str) -> None:
+def fetch_debug_needs_response_text(debug: dict[str, Any]) -> bool:
+    """Whether ``populate_fetch_debug`` may need to serialize the response DOM."""
+    needs_title = not debug.get("_page_title_captured") and not debug.get("page_title")
+    needs_excerpt = (
+        not debug.get("_html_excerpt_captured")
+        and not debug.get("html_excerpt_omitted")
+        and not debug.get("html_excerpt")
+    )
+    return needs_title or needs_excerpt
+
+
+def populate_fetch_debug(debug: dict[str, Any], response: Any, url: str) -> str | None:
     debug["main_document_status"] = getattr(response, "status", None)
     response_url = getattr(response, "url", None)
     if not isinstance(response_url, str) or not response_url:
@@ -937,9 +932,12 @@ def populate_fetch_debug(debug: dict[str, Any], response: Any, url: str) -> None
             html.append(response_text(response))
         return html[0]
 
-    debug["page_title"] = debug.get("page_title") or response_title(response, page_html)
+    title_captured = bool(debug.pop("_page_title_captured", False))
+    if not title_captured:
+        debug["page_title"] = debug.get("page_title") or response_title(response, page_html)
     excerpt_captured = bool(debug.pop("_html_excerpt_captured", False))
     if not excerpt_captured and not debug.get("html_excerpt_omitted"):
         debug["html_excerpt"] = debug.get("html_excerpt") or (
             truncate_text(page_html()) or None
         )
+    return html[0] if html else None

@@ -7,11 +7,8 @@ import pytest
 from scrapeyard.queue import memory
 from scrapeyard.queue.browser_limiter import BrowserExecutionLimiter
 from scrapeyard.queue.memory import (
-    freeze_startup_heap,
     get_process_rss_mb,
     memory_headroom_mb,
-    release_memory,
-    thaw_startup_heap,
 )
 
 
@@ -197,26 +194,6 @@ async def test_browser_memory_reservations_wait_resume_and_release_on_cancellati
     assert limiter.active == 0
 
 
-def test_release_memory_collects_garbage_then_trims_the_heap(monkeypatch) -> None:
-    calls: list[object] = []
-    monkeypatch.setattr(memory.gc, "collect", lambda: calls.append("collect"))
-    monkeypatch.setattr(memory, "_malloc_trim", lambda: lambda pad: calls.append(("trim", pad)))
-
-    release_memory()
-
-    assert calls == ["collect", ("trim", 0)]
-
-
-def test_release_memory_without_malloc_trim_still_collects(monkeypatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(memory.gc, "collect", lambda: calls.append("collect"))
-    monkeypatch.setattr(memory, "_malloc_trim", lambda: None)
-
-    release_memory()
-
-    assert calls == ["collect"]
-
-
 def test_malloc_trim_is_unavailable_off_linux(monkeypatch) -> None:
     memory._malloc_trim.cache_clear()
     monkeypatch.setattr(memory.sys, "platform", "darwin")
@@ -224,15 +201,3 @@ def test_malloc_trim_is_unavailable_off_linux(monkeypatch) -> None:
         assert memory._malloc_trim() is None
     finally:
         memory._malloc_trim.cache_clear()
-
-
-def test_startup_heap_is_collected_then_frozen_and_thawed(monkeypatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(memory.gc, "collect", lambda: calls.append("collect"))
-    monkeypatch.setattr(memory.gc, "freeze", lambda: calls.append("freeze"))
-    monkeypatch.setattr(memory.gc, "unfreeze", lambda: calls.append("unfreeze"))
-
-    freeze_startup_heap()
-    thaw_startup_heap()
-
-    assert calls == ["collect", "freeze", "unfreeze"]

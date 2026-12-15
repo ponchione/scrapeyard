@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from scrapling import PlayWrightFetcher
 
-from scrapeyard.config.schema import ExecutionConfig, FetcherType, TargetConfig
+from scrapeyard.config.schema import FetcherType, TargetConfig
 from scrapeyard.engine import browser_pool
 from scrapeyard.engine.browser_pool import (
     BrowserPool,
@@ -38,10 +38,6 @@ def closed(monkeypatch: pytest.MonkeyPatch) -> list[BrowserSession]:
 
     monkeypatch.setattr(BrowserSession, "aclose", aclose)
     return closed
-
-
-def test_reuse_is_off_by_default() -> None:
-    assert ExecutionConfig().reuse_browser is False
 
 
 def test_group_key_needs_the_same_site_fetcher_proxy_and_browser_settings() -> None:

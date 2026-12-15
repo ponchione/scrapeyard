@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
 
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.settings import ServiceSettings
@@ -21,15 +20,7 @@ from scrapeyard.queue.error_records import TargetErrorRecorder
 from scrapeyard.storage.types import SaveResultMeta
 
 
-@dataclass
-class OwnerFinalization:
-    """The completed_at this worker gave finalize_owned_run, once it has."""
-
-    completed_at: datetime | None = None
-    committed_status: str | None = None
-
-
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class JobExecutionContext:
     config: ScrapeConfig
     config_hash: str
@@ -45,21 +36,26 @@ class JobExecutionContext:
     page_cache: PageCache | None = None
     # The job asked for the page cache but the service has no cache directory.
     page_cache_unavailable: bool = False
-    finalization: OwnerFinalization = field(default_factory=OwnerFinalization)
+    finalized_completed_at: datetime | None = None
+    committed_status: str | None = None
+
+    @property
+    def job_id(self) -> str:
+        return self.activity.job_id
 
     @property
     def replaying(self) -> bool:
         return self.config.execution.page_cache is PageCacheMode.replay
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PersistedJobResult:
     final_status: JobStatus
-    flat_data: list[dict[str, Any]]
+    record_count: int
     save_meta: SaveResultMeta
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TargetProcessingContext:
     config: ScrapeConfig
     job_id: str

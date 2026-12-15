@@ -69,52 +69,53 @@ DENIED_ADDRESS_NETWORKS: tuple[IPNetwork, ...] = _networks(
     "ff00::/8",
 )
 
-_DENIED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
-    network for network in DENIED_ADDRESS_NETWORKS if isinstance(network, ipaddress.IPv4Network)
-)
-_DENIED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = tuple(
-    network for network in DENIED_ADDRESS_NETWORKS if isinstance(network, ipaddress.IPv6Network)
-)
-_PUBLIC_IPV4_EXCEPTIONS: tuple[ipaddress.IPv4Network, ...] = tuple(
-    network for network in PUBLIC_ADDRESS_EXCEPTIONS if isinstance(network, ipaddress.IPv4Network)
-)
-_PUBLIC_IPV6_EXCEPTIONS: tuple[ipaddress.IPv6Network, ...] = tuple(
-    network for network in PUBLIC_ADDRESS_EXCEPTIONS if isinstance(network, ipaddress.IPv6Network)
-)
-
-_IPV4_EMBEDDING_PREFIXES = (
-    ipaddress.IPv6Network("64:ff9b::/96"),
-    ipaddress.IPv6Network("64:ff9b:1::/48"),
-)
+def _compile_masks(
+    networks: tuple[IPNetwork, ...],
+    version: int,
+) -> tuple[tuple[int, int], ...]:
+    return tuple(
+        (int(network.network_address), int(network.netmask))
+        for network in networks
+        if network.version == version
+    )
 
 
-def embedded_ipv4_addresses(address: ipaddress.IPv6Address) -> tuple[ipaddress.IPv4Address, ...]:
-    """Return IPv4 endpoints encoded by supported IPv6 transition formats."""
+_ALLOW_V4 = _compile_masks(PUBLIC_ADDRESS_EXCEPTIONS, 4)
+_ALLOW_V6 = _compile_masks(PUBLIC_ADDRESS_EXCEPTIONS, 6)
+_DENY_V4 = _compile_masks(DENIED_ADDRESS_NETWORKS, 4)
+_DENY_V6 = _compile_masks(DENIED_ADDRESS_NETWORKS, 6)
 
-    addresses: list[ipaddress.IPv4Address] = []
-    if address.ipv4_mapped is not None:
-        addresses.append(address.ipv4_mapped)
-    if address.sixtofour is not None:
-        addresses.append(address.sixtofour)
-    if address.teredo is not None:
-        addresses.extend(address.teredo)
-    for prefix in _IPV4_EMBEDDING_PREFIXES:
-        if address in prefix:
-            addresses.append(ipaddress.IPv4Address(int(address) & 0xFFFFFFFF))
-    return tuple(addresses)
+# IPv6 /96 prefixes that embed an IPv4 address in their low 32 bits and are not
+# already unconditionally denied above (Teredo 2001::/23, 6to4 2002::/16, and
+# local NAT64 64:ff9b:1::/48 are all unconditionally denied).
+_EMBEDDED_IPV4_PREFIXES = (
+    int(ipaddress.IPv6Network("::ffff:0:0/96").network_address) >> 32,
+    int(ipaddress.IPv6Network("64:ff9b::/96").network_address) >> 32,
+)
+
+
+def _ipv4_int_is_blocked(value: int) -> bool:
+    for network, mask in _ALLOW_V4:
+        if (value & mask) == network:
+            return False
+    for network, mask in _DENY_V4:
+        if (value & mask) == network:
+            return True
+    return False
 
 
 def ip_is_blocked(address: IPAddress) -> bool:
     """Return whether the reviewed policy rejects a connected destination."""
 
+    value = int(address)
     if address.version == 4:
-        if any(address in network for network in _PUBLIC_IPV4_EXCEPTIONS):
+        return _ipv4_int_is_blocked(value)
+    for network, mask in _ALLOW_V6:
+        if (value & mask) == network:
             return False
-        return any(address in network for network in _DENIED_IPV4_NETWORKS)
-    if any(address in network for network in _PUBLIC_IPV6_EXCEPTIONS):
-        return False
-    if any(address in network for network in _DENIED_IPV6_NETWORKS):
-        return True
-    if isinstance(address, ipaddress.IPv6Address):
-        return any(ip_is_blocked(embedded) for embedded in embedded_ipv4_addresses(address))
+    for network, mask in _DENY_V6:
+        if (value & mask) == network:
+            return True
+    if (value >> 32) in _EMBEDDED_IPV4_PREFIXES:
+        return _ipv4_int_is_blocked(value & 0xFFFFFFFF)
     return False

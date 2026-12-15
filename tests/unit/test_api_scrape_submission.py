@@ -116,39 +116,87 @@ async def test_wait_for_persisted_job_stops_for_non_result_terminal_status(statu
 
 
 @pytest.mark.asyncio
-async def test_submit_scrape_job_reports_sync_completion():
-    job_store = AsyncMock()
-    worker_pool = AsyncMock()
-    saved_job = None
-
-    async def _save_job(job):
-        nonlocal saved_job
-        saved_job = job
-
-    async def _get_job(job_id: str):
-        return saved_job.model_copy(update={"status": JobStatus.complete})
-
-    job_store.save_job.side_effect = _save_job
-    job_store.get_job_metadata.side_effect = _get_job
-    worker_pool.enqueue.return_value = _QueuedJob()
-
-    submission = await submit_scrape_job(
-        config_yaml="project: integ",
-        config=_config(ExecutionMode.sync),
-        job_store=job_store,
-        worker_pool=worker_pool,
-        sync_timeout_seconds=5,
-        sync_poll_delay_seconds=0.1,
-    )
-
-    assert submission.completed is True
-    assert submission.status == "complete"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("durable_status", [JobStatus.queued, JobStatus.running])
-async def test_queue_handler_completion_does_not_complete_an_active_durable_run(
-    durable_status,
+@pytest.mark.parametrize(
+    (
+        "should_timeout",
+        "persisted_update",
+        "sync_timeout_seconds",
+        "sync_poll_delay_seconds",
+        "expected_completed",
+        "expected_status",
+        "check_saved_run_id",
+    ),
+    [
+        pytest.param(
+            False,
+            {"status": JobStatus.complete},
+            5,
+            0.1,
+            True,
+            "complete",
+            False,
+            id="sync-completion",
+        ),
+        pytest.param(
+            False,
+            {"status": JobStatus.queued},
+            5,
+            0.1,
+            False,
+            "queued",
+            True,
+            id="handler-return-active-queued",
+        ),
+        pytest.param(
+            False,
+            {"status": JobStatus.running},
+            5,
+            0.1,
+            False,
+            "running",
+            True,
+            id="handler-return-active-running",
+        ),
+        pytest.param(
+            False,
+            {"status": JobStatus.running, "current_run_id": "replacement-run"},
+            5,
+            0.1,
+            False,
+            "running",
+            True,
+            id="handler-return-replacement-run",
+        ),
+        pytest.param(
+            True,
+            {},
+            0,
+            0.25,
+            False,
+            "queued",
+            True,
+            id="sync-timeout-queued",
+        ),
+        pytest.param(
+            True,
+            {"status": JobStatus.running},
+            0,
+            0.25,
+            False,
+            "running",
+            False,
+            id="sync-timeout-running",
+        ),
+    ],
+)
+async def test_submit_scrape_job_sync_outcomes(
+    should_timeout,
+    persisted_update,
+    sync_timeout_seconds,
+    sync_poll_delay_seconds,
+    expected_completed,
+    expected_status,
+    check_saved_run_id,
 ):
     job_store = AsyncMock()
     worker_pool = AsyncMock()
@@ -158,123 +206,29 @@ async def test_queue_handler_completion_does_not_complete_an_active_durable_run(
         nonlocal saved_job
         saved_job = job
 
-    async def _get_job(_job_id: str):
-        return saved_job.model_copy(update={"status": durable_status})
+    async def _get_job_metadata(_job_id: str):
+        assert saved_job is not None
+        return saved_job.model_copy(update=persisted_update) if persisted_update else saved_job
 
     job_store.save_job.side_effect = _save_job
-    job_store.get_job_metadata.side_effect = _get_job
-    worker_pool.enqueue.return_value = _QueuedJob()
-
-    submission = await submit_scrape_job(
-        config_yaml="project: integ",
-        config=_config(ExecutionMode.sync),
-        job_store=job_store,
-        worker_pool=worker_pool,
-        sync_timeout_seconds=5,
-        sync_poll_delay_seconds=0.1,
-    )
-
-    assert submission.completed is False
-    assert submission.status == durable_status.value
-    assert submission.run_id == saved_job.current_run_id
-
-
-@pytest.mark.asyncio
-async def test_queue_handler_completion_never_reads_artifact_for_replacement_run():
-    job_store = AsyncMock()
-    worker_pool = AsyncMock()
-    saved_job = None
-
-    async def _save_job(job):
-        nonlocal saved_job
-        saved_job = job
-
-    async def _get_job(_job_id: str):
-        return saved_job.model_copy(
-            update={
-                "status": JobStatus.running,
-                "current_run_id": "replacement-run",
-            }
-        )
-
-    job_store.save_job.side_effect = _save_job
-    job_store.get_job_metadata.side_effect = _get_job
+    job_store.get_job_metadata.side_effect = _get_job_metadata
     job_store.get_job_run.return_value = None
-    worker_pool.enqueue.return_value = _QueuedJob()
+    worker_pool.enqueue.return_value = _QueuedJob(should_timeout=should_timeout)
 
     submission = await submit_scrape_job(
         config_yaml="project: integ",
         config=_config(ExecutionMode.sync),
         job_store=job_store,
         worker_pool=worker_pool,
-        sync_timeout_seconds=5,
-        sync_poll_delay_seconds=0.1,
+        sync_timeout_seconds=sync_timeout_seconds,
+        sync_poll_delay_seconds=sync_poll_delay_seconds,
     )
 
-    assert submission.completed is False
-    assert submission.status == "running"
-    assert submission.run_id == saved_job.current_run_id
-
-
-@pytest.mark.asyncio
-async def test_submit_scrape_job_returns_queued_when_sync_wait_times_out():
-    job_store = AsyncMock()
-    worker_pool = AsyncMock()
-    worker_pool.enqueue.return_value = _QueuedJob(should_timeout=True)
-    saved_job = None
-
-    async def _save_job(job):
-        nonlocal saved_job
-        saved_job = job
-
-    async def _get_job(_job_id: str):
-        return saved_job
-
-    job_store.save_job.side_effect = _save_job
-    job_store.get_job_metadata.side_effect = _get_job
-
-    submission = await submit_scrape_job(
-        config_yaml="project: integ",
-        config=_config(ExecutionMode.sync),
-        job_store=job_store,
-        worker_pool=worker_pool,
-        sync_timeout_seconds=0,
-        sync_poll_delay_seconds=0.25,
-    )
-
-    assert submission.completed is False
-    assert submission.status == "queued"
-    assert submission.run_id == saved_job.current_run_id
-
-
-@pytest.mark.asyncio
-async def test_sync_timeout_reports_current_persisted_running_status():
-    job_store = AsyncMock()
-    worker_pool = AsyncMock()
-    worker_pool.enqueue.return_value = _QueuedJob(should_timeout=True)
-    saved_job = None
-
-    async def _save_job(job):
-        nonlocal saved_job
-        saved_job = job
-
-    async def _get_job(_job_id: str):
-        return saved_job.model_copy(update={"status": JobStatus.running})
-
-    job_store.save_job.side_effect = _save_job
-    job_store.get_job_metadata.side_effect = _get_job
-
-    submission = await submit_scrape_job(
-        config_yaml="project: integ",
-        config=_config(ExecutionMode.sync),
-        job_store=job_store,
-        worker_pool=worker_pool,
-        sync_timeout_seconds=0,
-        sync_poll_delay_seconds=0.25,
-    )
-
-    assert submission.completed is False
-    assert submission.status == "running"
+    assert submission.completed is expected_completed
+    assert submission.status == expected_status
+    if check_saved_run_id:
+        assert saved_job is not None
+        assert submission.run_id == saved_job.current_run_id
 
 
 @pytest.mark.asyncio

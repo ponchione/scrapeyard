@@ -52,9 +52,10 @@ def enrich_item_detection(
     xpath_cache: XPathCache | None = None,
 ) -> None:
     """Add pricing_visibility, display_price_text, and stock_status to *item_data* in-place."""
+    price_text = _price_text_if_non_numeric(item_data.get("price"))
     item_text: str | None = None
     normalized_item_text: str | None = None
-    if _is_numeric_price(item_data.get("price")):
+    if price_text is None:
         vis, display_text = PricingVisibility.explicit, None
     elif map_config is None:
         vis, display_text = PricingVisibility.unknown, None
@@ -64,7 +65,7 @@ def enrich_item_detection(
             item_text = _get_element_text(element)
             normalized_item_text = item_text.lower()
         vis, display_text = _detect_pricing_visibility_for_non_numeric(
-            item_data,
+            price_text,
             element,
             map_config,
             budget=budget,
@@ -115,14 +116,15 @@ def detect_pricing_visibility(
         ``(pricing_visibility, display_price_text)``.
         ``display_price_text`` is non-null only when ``pricing_visibility == 'map'``.
     """
-    if _is_numeric_price(item_data.get("price")):
+    price_text = _price_text_if_non_numeric(item_data.get("price"))
+    if price_text is None:
         return (PricingVisibility.explicit, None)
 
     if config is None:
         return (PricingVisibility.unknown, None)
 
     return _detect_pricing_visibility_for_non_numeric(
-        item_data,
+        price_text,
         element,
         config,
         budget=budget,
@@ -133,7 +135,7 @@ def detect_pricing_visibility(
 
 
 def _detect_pricing_visibility_for_non_numeric(
-    item_data: dict[str, Any],
+    price_text: str,
     element: object,
     config: MapDetectionConfig,
     *,
@@ -172,7 +174,7 @@ def _detect_pricing_visibility_for_non_numeric(
             )
 
     if config.price_value_patterns and _match_map_price_value(
-        item_data.get("price"),
+        price_text,
         config.price_value_patterns,
         budget=budget,
     ):
@@ -184,15 +186,6 @@ def _detect_pricing_visibility_for_non_numeric(
 # ---------------------------------------------------------------------------
 # Stock status detection
 # ---------------------------------------------------------------------------
-
-# Priority order for stock status detection — most restrictive first.
-_STOCK_PRIORITY = [
-    StockStatus.out_of_stock,
-    StockStatus.backorder,
-    StockStatus.preorder,
-    StockStatus.limited_stock,
-    StockStatus.in_stock,
-]
 
 
 def detect_stock_status(
@@ -224,12 +217,20 @@ def detect_stock_status(
     if config is None:
         return StockStatus.unknown
 
-    extracted_signal_text = _normalize_stock_signal_text(item_data.get("stock_signal"))
+    # Priority order for stock status detection — most restrictive first.
+    entries: tuple[tuple[StockStatus, StockPatternConfig | None], ...] = (
+        (StockStatus.out_of_stock, config.out_of_stock),
+        (StockStatus.backorder, config.backorder),
+        (StockStatus.preorder, config.preorder),
+        (StockStatus.limited_stock, config.limited_stock),
+        (StockStatus.in_stock, config.in_stock),
+    )
+
+    extracted_signal_text = _normalize_matchable_text(item_data.get("stock_signal"))
     if extracted_signal_text:
         extracted_signal_normalized = extracted_signal_text.lower()
-        for status in _STOCK_PRIORITY:
+        for status, extracted_patterns in entries:
             _check_budget(budget)
-            extracted_patterns: StockPatternConfig | None = getattr(config, status.value, None)
             if extracted_patterns is None or not extracted_patterns.text_patterns:
                 continue
             if _stock_text_patterns_match(
@@ -239,9 +240,8 @@ def detect_stock_status(
             ):
                 return status
 
-    for status in _STOCK_PRIORITY:
+    for status, patterns in entries:
         _check_budget(budget)
-        patterns: StockPatternConfig | None = getattr(config, status.value, None)
         if patterns is None:
             continue
         if patterns.text_patterns:
@@ -285,18 +285,18 @@ def _stock_text_patterns_match(
 # ---------------------------------------------------------------------------
 
 
-def _is_numeric_price(value: Any) -> bool:
-    """Return True if *value* looks like an explicit numeric price or range."""
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return False
+def _price_text_if_non_numeric(value: Any) -> str | None:
+    """Return normalized price text when *value* is not a numeric price or range, else None."""
+    if value is None or isinstance(value, bool):
+        return ""
     if isinstance(value, int | float):
-        return math.isfinite(value)
-    s = _normalize_price_text(value)
-    if not s:
-        return False
-    return _PRICE_RE.fullmatch(s) is not None
+        return None if math.isfinite(value) else ""
+    normalized = _normalize_matchable_text(value)
+    if not normalized:
+        return ""
+    if _PRICE_RE.fullmatch(normalized) is not None:
+        return None
+    return normalized
 
 
 def _slice_original_for_lower_span(text: str, lower_start: int, lower_end: int) -> str:
@@ -366,12 +366,11 @@ def _match_map_css_selectors(
 
 
 def _match_map_price_value(
-    price_raw: Any,
+    price_str: str,
     patterns: list[str],
     *,
     budget: RunBudget | None,
 ) -> bool:
-    price_str = _normalize_price_text(price_raw)
     for pattern in patterns:
         _check_budget(budget)
         normalized_pattern = _WHITESPACE_RE.sub(" ", pattern).strip() if pattern else ""
@@ -398,19 +397,12 @@ def _get_element_text(element: object) -> str:
     return _clean_element_text(element_text_content(element))
 
 
-def _clean_element_text(value: object) -> str:
+def _clean_element_text(value: str) -> str:
     """Clean Scrapling element text: collapse whitespace, filter 'None' literals."""
-    if not isinstance(value, str):
-        return ""
     text = _WHITESPACE_RE.sub(" ", value).strip()
     if not text or text == "None":
         return ""
     return text
-
-
-def _normalize_price_text(value: Any) -> str:
-    """Normalize extracted price values into comparable text for detection."""
-    return _normalize_matchable_text(value)
 
 
 def _has_usable_stock_signal(value: Any) -> bool:
@@ -420,11 +412,6 @@ def _has_usable_stock_signal(value: Any) -> bool:
     if isinstance(value, list | tuple):
         return any(isinstance(item, str) and item.strip() for item in value)
     return False
-
-
-def _normalize_stock_signal_text(value: Any) -> str:
-    """Normalize raw extracted stock signal values into matchable text."""
-    return _normalize_matchable_text(value)
 
 
 def _normalize_matchable_text(value: Any) -> str:

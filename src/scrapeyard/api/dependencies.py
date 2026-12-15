@@ -78,9 +78,6 @@ def get_result_store() -> ResultStore:
         job = await job_store.get_job_metadata(job_id)
         return job.project, job.name
 
-    async def _active_lookup(project: str, job_name: str, run_id: str) -> bool:
-        return await job_store.result_run_is_active(project, job_name, run_id)
-
     active_runs_snapshot: Callable[[], Awaitable[set[tuple[str, str, str]]]] | None = None
     if isinstance(job_store, SQLiteJobStore):
         active_runs_snapshot = job_store.list_active_run_identities
@@ -92,7 +89,7 @@ def get_result_store() -> ResultStore:
     return LocalResultStore(
         settings.storage_results_dir,
         _lookup,
-        _active_lookup,
+        job_store.result_run_is_active,
         active_runs_snapshot=active_runs_snapshot,
         max_serialized_result_bytes=settings.run_max_serialized_result_bytes,
         max_artifact_tree_bytes=(
@@ -145,44 +142,47 @@ async def close_webhook_dispatcher(*, timeout: float | None = None) -> None:
     await get_webhook_dispatcher().shutdown(timeout=timeout)
 
 
-class _RateLimiterHolder:
-    """Holds the rate limiter singleton.
+class _RedisBackedHolder[T]:
+    """Holds a runtime singleton that upgrades to Redis once lifespan connects."""
 
-    Not @lru_cache because RedisDomainRateLimiter needs an async Redis
-    connection that isn't available at import time.
-    """
+    def __init__(
+        self,
+        *,
+        redis_factory: Callable[[ArqRedis], T],
+        local_factory: Callable[[], T],
+    ) -> None:
+        self._redis_factory = redis_factory
+        self._local_factory = local_factory
+        self._instance: T | None = None
 
-    def __init__(self) -> None:
-        self._instance: DomainRateLimiter | None = None
-
-    def init(self, redis: ArqRedis | None = None) -> DomainRateLimiter:
-        """Create and store the rate limiter.
-
-        Called from lifespan after Redis is available. When
-        domain_rate_limit_shared is True and a redis handle is provided,
-        uses RedisDomainRateLimiter; otherwise LocalDomainRateLimiter.
-        """
-        settings = get_settings()
-        if settings.domain_rate_limit_shared and redis is not None:
-            self._instance = RedisDomainRateLimiter(redis)
+    def init(self, redis: ArqRedis | None = None) -> T:
+        if get_settings().domain_rate_limit_shared and redis is not None:
+            self._instance = self._redis_factory(redis)
         else:
-            self._instance = LocalDomainRateLimiter(
-                max_domains=settings.domain_rate_limit_max_domains,
-            )
+            self._instance = self._local_factory()
         return self._instance
 
-    def get(self) -> DomainRateLimiter:
-        """Return the rate limiter. Auto-initialises on first call if needed."""
+    def get(self) -> T:
         if self._instance is None:
             return self.init()
         return self._instance
 
     def reset(self) -> None:
-        """Clear the singleton (for test teardown)."""
         self._instance = None
 
 
-_rate_limiter_holder = _RateLimiterHolder()
+_rate_limiter_holder: _RedisBackedHolder[DomainRateLimiter] = _RedisBackedHolder(
+    redis_factory=RedisDomainRateLimiter,
+    local_factory=lambda: LocalDomainRateLimiter(
+        max_domains=get_settings().domain_rate_limit_max_domains,
+    ),
+)
+_domain_guard_holder: _RedisBackedHolder[DomainGuard] = _RedisBackedHolder(
+    redis_factory=RedisDomainGuard,
+    local_factory=lambda: LocalDomainGuard(
+        max_domains=get_settings().domain_rate_limit_max_domains,
+    ),
+)
 
 
 def init_rate_limiter(redis: ArqRedis | None = None) -> DomainRateLimiter:
@@ -198,34 +198,6 @@ def get_rate_limiter() -> DomainRateLimiter:
 def reset_rate_limiter() -> None:
     """Reset the rate limiter singleton (for test teardown)."""
     _rate_limiter_holder.reset()
-
-
-class _DomainGuardHolder:
-    """Holds the domain guard singleton (Redis-backed once Redis is available)."""
-
-    def __init__(self) -> None:
-        self._instance: DomainGuard | None = None
-
-    def init(self, redis: ArqRedis | None = None) -> DomainGuard:
-        settings = get_settings()
-        if settings.domain_rate_limit_shared and redis is not None:
-            self._instance = RedisDomainGuard(redis)
-        else:
-            self._instance = LocalDomainGuard(
-                max_domains=settings.domain_rate_limit_max_domains,
-            )
-        return self._instance
-
-    def get(self) -> DomainGuard:
-        if self._instance is None:
-            return self.init()
-        return self._instance
-
-    def reset(self) -> None:
-        self._instance = None
-
-
-_domain_guard_holder = _DomainGuardHolder()
 
 
 def init_domain_guard(redis: ArqRedis | None = None) -> DomainGuard:

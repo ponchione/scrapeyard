@@ -31,15 +31,6 @@ ALL_AUTH_SCOPES = frozenset(AuthScope)
 
 
 @dataclass(frozen=True, slots=True)
-class APICredential:
-    name: str
-    identity: str
-    secret: str = field(repr=False)
-    scopes: frozenset[AuthScope]
-    projects: frozenset[str] | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class AuthenticatedCaller:
     identity: str
     credential_name: str | None
@@ -48,6 +39,28 @@ class AuthenticatedCaller:
 
     def permits_project(self, project: str) -> bool:
         return self.projects is None or project in self.projects
+
+
+@dataclass(frozen=True, slots=True)
+class APICredential:
+    name: str
+    identity: str
+    secret: str = field(repr=False)
+    scopes: frozenset[AuthScope]
+    projects: frozenset[str] | None = None
+    caller: AuthenticatedCaller = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "caller",
+            AuthenticatedCaller(
+                identity=self.identity,
+                credential_name=self.name,
+                scopes=self.scopes,
+                projects=self.projects,
+            ),
+        )
 
 
 LOCAL_DEVELOPMENT_CALLER = AuthenticatedCaller(
@@ -105,23 +118,24 @@ def parse_api_credentials(
 
     digests: set[str] = set()
     names: set[str] = set()
+    # An identity owns its idempotency keys and receipts, so credentials that
+    # share one, as a rotation's old and new do, must reach the same projects.
+    projects_by_identity: dict[str, frozenset[str] | None] = {}
     for credential in credentials:
         digest = hashlib.sha256(credential.secret.encode("utf-8")).hexdigest()
         if digest in digests:
             raise ValueError("API credential secrets must be unique")
         if credential.name in names:
             raise ValueError(f"Duplicate API credential name: {credential.name!r}")
-        digests.add(digest)
-        names.add(credential.name)
-    # An identity owns its idempotency keys and receipts, so credentials that
-    # share one, as a rotation's old and new do, must reach the same projects.
-    projects_by_identity: dict[str, frozenset[str] | None] = {}
-    for credential in credentials:
-        projects = projects_by_identity.setdefault(credential.identity, credential.projects)
-        if projects != credential.projects:
+        if (
+            projects_by_identity.setdefault(credential.identity, credential.projects)
+            != credential.projects
+        ):
             raise ValueError(
                 f"Credentials with identity {credential.identity!r} must name the same projects"
             )
+        digests.add(digest)
+        names.add(credential.name)
     return tuple(credentials)
 
 
@@ -177,14 +191,7 @@ def authenticate_api_key(
             is_match = False
         if is_match:
             matched = credential
-    if matched is None:
-        return None
-    return AuthenticatedCaller(
-        identity=matched.identity,
-        credential_name=matched.name,
-        scopes=matched.scopes,
-        projects=matched.projects,
-    )
+    return None if matched is None else matched.caller
 
 
 def get_authenticated_caller(request: Request) -> AuthenticatedCaller:

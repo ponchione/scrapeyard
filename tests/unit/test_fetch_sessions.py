@@ -180,26 +180,41 @@ async def test_cleanup_retains_ownership_through_repeated_cancellation():
     assert cleanup.done()
 
 
-@pytest.mark.parametrize("ending", ["disconnect", "crash", "budget_disconnect", "cancel"])
-async def test_browser_cleanup_preserves_failure_and_settles_requests(ending):
+def _mock_browser_session(
+    *,
+    frames: list | None = None,
+    close_side_effect: object = None,
+    unroute_side_effect: object = None,
+    offline_side_effect: object = None,
+):
     browser = MagicMock()
     browser.is_connected.return_value = True
-    page = MagicMock(frames=[])
-    page.close = AsyncMock()
+    page = MagicMock(frames=[] if frames is None else frames)
+    page.is_closed.return_value = False
+    page.close = AsyncMock(side_effect=close_side_effect)
     context = MagicMock(browser=browser, pages=[page])
     context.route = AsyncMock()
+    context.unroute = AsyncMock(side_effect=unroute_side_effect)
+    context.set_offline = AsyncMock(side_effect=offline_side_effect)
     context.new_page = AsyncMock(return_value=page)
-    context.unroute = AsyncMock(side_effect=RuntimeError("closed context"))
-
-    async def offline(value):
-        if value:
-            raise RuntimeError("Target crashed")
-
-    context.set_offline = AsyncMock(side_effect=offline)
+    context.cookies = AsyncMock(return_value=[])
     session = BrowserSession(PlayWrightFetcher)
     session._context = context
     stop_driver = AsyncMock()
     session._stack.push_async_callback(stop_driver)
+    return session, context, page, browser, stop_driver
+
+
+@pytest.mark.parametrize("ending", ["disconnect", "crash", "budget_disconnect", "cancel"])
+async def test_browser_cleanup_preserves_failure_and_settles_requests(ending):
+    async def offline(value):
+        if value:
+            raise RuntimeError("Target crashed")
+
+    session, context, page, browser, stop_driver = _mock_browser_session(
+        unroute_side_effect=RuntimeError("closed context"),
+        offline_side_effect=offline,
+    )
     budget = RunBudget(max_duration_seconds=10, max_requests=100,
         max_fetched_bytes=1000, max_extracted_records=100,
         max_serialized_result_bytes=1000, max_browser_debug_bytes=1000)
@@ -230,25 +245,15 @@ async def test_browser_cleanup_preserves_failure_and_settles_requests(ending):
 
 async def test_browser_cleanup_that_is_never_answered_stops_the_session(monkeypatch):
     monkeypatch.setattr("scrapeyard.engine.browser_session._PAGE_RELEASE_SECONDS", 0.05)
-    browser = MagicMock()
-    browser.is_connected.return_value = True
-    page = MagicMock(frames=[])
-    page.close = AsyncMock()
-    context = MagicMock(browser=browser, pages=[page])
-    context.route = AsyncMock()
-    context.unroute = AsyncMock()
-    context.new_page = AsyncMock(return_value=page)
 
     async def offline(value):
         if value:
             # A crashed renderer: the driver stays connected and never answers.
             await asyncio.Event().wait()
 
-    context.set_offline = AsyncMock(side_effect=offline)
-    session = BrowserSession(PlayWrightFetcher)
-    session._context = context
-    stop_driver = AsyncMock()
-    session._stack.push_async_callback(stop_driver)
+    session, context, page, _browser, stop_driver = _mock_browser_session(
+        offline_side_effect=offline,
+    )
     budget = RunBudget(max_duration_seconds=10, max_requests=100,
         max_fetched_bytes=1000, max_extracted_records=100,
         max_serialized_result_bytes=1000, max_browser_debug_bytes=1000)
@@ -399,19 +404,10 @@ class _Frame:
 
 async def test_page_close_tolerates_frames_that_cannot_take_request_denial() -> None:
     healthy = _Frame("healthy")
-    page = MagicMock(frames=[_Frame("navigating"), _Frame("busy"), healthy])
-    page.is_closed.return_value = False
-    page.close = AsyncMock()
+    session, _context, page, _browser, _stop = _mock_browser_session(
+        frames=[_Frame("navigating"), _Frame("busy"), healthy],
+    )
     page.goto = AsyncMock(side_effect=RuntimeError("stop to trigger page cleanup"))
-    browser = MagicMock()
-    browser.is_connected.return_value = True
-    context = MagicMock(browser=browser, pages=[page])
-    context.route = AsyncMock()
-    context.unroute = AsyncMock()
-    context.set_offline = AsyncMock()
-    context.new_page = AsyncMock(return_value=page)
-    session = BrowserSession(PlayWrightFetcher)
-    session._context = context
 
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -424,9 +420,10 @@ async def test_page_close_tolerates_frames_that_cannot_take_request_denial() -> 
 
 
 async def test_page_close_still_raises_when_the_page_cannot_close() -> None:
-    page = MagicMock(frames=[_Frame("navigating")])
-    page.is_closed.return_value = False
-    page.close = AsyncMock(side_effect=RuntimeError("Target crashed"))
+    session, _context, page, _browser, _stop = _mock_browser_session(
+        frames=[_Frame("navigating")],
+        close_side_effect=RuntimeError("Target crashed"),
+    )
     page.url = "https://fixture.example/"
     nav_response = MagicMock(
         status=200,
@@ -443,16 +440,6 @@ async def test_page_close_still_raises_when_the_page_cannot_close() -> None:
     page.wait_for_load_state = AsyncMock()
     page.wait_for_timeout = AsyncMock()
     page.content = AsyncMock(return_value="<html><h1>ok</h1></html>")
-    browser = MagicMock()
-    browser.is_connected.return_value = True
-    context = MagicMock(browser=browser, pages=[page])
-    context.route = AsyncMock()
-    context.unroute = AsyncMock()
-    context.set_offline = AsyncMock()
-    context.new_page = AsyncMock(return_value=page)
-    context.cookies = AsyncMock(return_value=[])
-    session = BrowserSession(PlayWrightFetcher)
-    session._context = context
 
     with pytest.raises(RuntimeError, match="Target crashed"):
         await session.fetch("https://fixture.example/", {"wait": 0}, AsyncMock())
@@ -471,17 +458,7 @@ def _response(request: _Request, status: int) -> MagicMock:
 
 
 async def test_browser_returns_unused_redirect_capacity_when_each_chain_ends():
-    browser = MagicMock()
-    browser.is_connected.return_value = True
-    page = MagicMock(frames=[])
-    page.close = AsyncMock()
-    context = MagicMock(browser=browser, pages=[page])
-    context.route = AsyncMock()
-    context.unroute = AsyncMock()
-    context.set_offline = AsyncMock()
-    context.new_page = AsyncMock(return_value=page)
-    session = BrowserSession(PlayWrightFetcher)
-    session._context = context
+    session, context, page, _browser, _stop = _mock_browser_session()
     budget = RunBudget(max_duration_seconds=10, max_requests=100,
         max_fetched_bytes=1000, max_extracted_records=100,
         max_serialized_result_bytes=1000, max_browser_debug_bytes=1000)

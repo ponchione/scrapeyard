@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
-from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Awaitable, Callable, Protocol, cast
 
@@ -131,10 +130,15 @@ return removed
 """
 
 
-@dataclass(frozen=True, slots=True)
-class _DeliverySnapshot:
-    state: QueueDeliveryState
-    queue_name: str | None = None
+async def _gather_and_log_task_outcomes(tasks: dict[str, asyncio.Task[Any]]) -> None:
+    outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
+    for job_id, outcome in zip(list(tasks), outcomes, strict=True):
+        if isinstance(outcome, Exception):
+            logger.warning(
+                "Queue delivery %s ended with %s while the worker closed",
+                job_id,
+                type(outcome).__name__,
+            )
 
 
 class _PriorityJobHandle:
@@ -150,45 +154,42 @@ class _PriorityJobHandle:
         *,
         poll_delay: float = 0.5,
     ) -> object:
-        deadline = None if timeout is None else monotonic() + timeout
+        deadline = MonotonicDeadline(timeout)
         while True:
-            remaining = None if deadline is None else deadline - monotonic()
+            remaining = deadline.remaining
             if remaining is not None and remaining <= 0:
                 raise TimeoutError
-            snapshot_awaitable = self._pool._delivery_snapshot(self._run_id)
-            snapshot = (
-                await snapshot_awaitable
-                if remaining is None
-                else await asyncio.wait_for(snapshot_awaitable, timeout=remaining)
+            state = await asyncio.wait_for(
+                self._pool.inspect_delivery(self._run_id),
+                timeout=remaining,
             )
-            remaining = None if deadline is None else deadline - monotonic()
+            remaining = deadline.remaining
             if remaining is not None and remaining <= 0:
                 raise TimeoutError
-            if snapshot.state is QueueDeliveryState.complete:
+            if state is QueueDeliveryState.complete:
                 if self._pool.redis is None:
                     raise RuntimeError("Redis disconnected while waiting for queue result")
                 # Result keys are global to the arq job identity; queue name is
                 # irrelevant once the result exists.
-                result_awaitable = Job(
-                    self._run_id,
-                    redis=self._pool.redis,
-                    _queue_name=self._pool._queue_name,
-                ).result(timeout=0, poll_delay=poll_delay)
-                result = (
-                    await result_awaitable
-                    if remaining is None
-                    else await asyncio.wait_for(result_awaitable, timeout=remaining)
+                return cast(
+                    object,
+                    await asyncio.wait_for(
+                        Job(
+                            self._run_id,
+                            redis=self._pool.redis,
+                            _queue_name=self._pool._queue_name,
+                        ).result(timeout=0, poll_delay=poll_delay),
+                        timeout=remaining,
+                    ),
                 )
-                return cast(object, result)
-            if snapshot.state is QueueDeliveryState.missing:
+            if state is QueueDeliveryState.missing:
                 raise ResultNotFound(
                     "Not waiting for job result because the delivery is not in "
                     "any configured priority queue"
                 )
-            if remaining is None:
-                await asyncio.sleep(poll_delay)
-            else:
-                await asyncio.sleep(min(poll_delay, remaining))
+            await asyncio.sleep(
+                poll_delay if remaining is None else min(poll_delay, remaining)
+            )
 
 
 class _PriorityWorker(Worker):
@@ -213,21 +214,14 @@ class _PriorityWorker(Worker):
         self.last_poll_at = monotonic()
 
     async def close(self) -> None:
-        """Close arq 0.26.x without its deprecated redis-py compatibility call."""
+        """Close arq 0.28.x without its deprecated redis-py compatibility call."""
         if not self._handle_signals:
             self.handle_sig(signal.SIGUSR1)
         if not self._pool:
             return
         # A job whose result could not be written, because Redis went away,
         # ends with that error: it is logged, and does not fail the close.
-        outcomes = await asyncio.gather(*self.tasks.values(), return_exceptions=True)
-        for job_id, outcome in zip(list(self.tasks), outcomes, strict=True):
-            if isinstance(outcome, Exception):
-                logger.warning(
-                    "Queue delivery %s ended with %s while the worker closed",
-                    job_id,
-                    type(outcome).__name__,
-                )
+        await _gather_and_log_task_outcomes(self.tasks)
         try:
             await asyncio.wait_for(
                 self.pool.delete(self.health_check_key),
@@ -266,7 +260,7 @@ class _PriorityWorker(Worker):
                 and self.job_counter < self.max_jobs
                 and self._memory_available_for_start()
             ):
-                # arq 0.26.x keeps a running job in the execution queue until
+                # arq 0.28.x keeps a running job in the execution queue until
                 # finish_job() removes it. These ready members therefore already
                 # include job_counter and must only be counted once.
                 ready_execution_members = await self.pool.zcount(
@@ -678,18 +672,7 @@ class WorkerPool:
                 # The worker's close() first deletes its health-check key (it
                 # expires on its own), which a Redis that stopped answering
                 # holds past the deadline. Its runs' outcomes are logged here.
-                outcomes = await deadline.run(
-                    asyncio.gather(
-                        *self._worker.tasks.values(), return_exceptions=True,
-                    )
-                )
-                for job_id, outcome in zip(list(self._worker.tasks), outcomes, strict=True):
-                    if isinstance(outcome, Exception):
-                        logger.warning(
-                            "Queue delivery %s ended with %s while the worker closed",
-                            job_id,
-                            type(outcome).__name__,
-                        )
+                await _gather_and_log_task_outcomes(self._worker.tasks)
                 await deadline.run(self._redis.aclose(close_connection_pool=True))
             else:
                 await deadline.run(self._worker.close())
@@ -733,9 +716,7 @@ class WorkerPool:
     async def enqueue(
         self,
         job_id: str,
-        config_yaml: str,
         priority: str = "normal",
-        needs_browser: bool = False,
         *,
         run_id: str | None = None,
         trigger: str = "adhoc",
@@ -757,19 +738,11 @@ class WorkerPool:
         if run_id is None:
             raise RuntimeError("WorkerPool.enqueue() requires a run_id")
 
-        # The durable encrypted snapshot is already in SQLite.  Keep the
-        # accepted method argument for source compatibility, but never place
-        # secret-bearing YAML in Redis or its append-only persistence.
-        del config_yaml
-
         enqueue_time_ms = timestamp_ms()
         payload = serialize_job(
             _ARQ_FUNCTION_NAME,
             (job_id, run_id),
-            {
-                "needs_browser": needs_browser,
-                "trigger": trigger,
-            },
+            {"trigger": trigger},
             None,
             enqueue_time_ms,
             serializer=self._redis.job_serializer,
@@ -805,15 +778,6 @@ class WorkerPool:
             raise RuntimeError(
                 "WorkerPool.inspect_delivery() requires an active Redis connection"
             )
-        return (await self._delivery_snapshot(run_id)).state
-
-    async def _delivery_snapshot(self, run_id: str) -> _DeliverySnapshot:
-        """Inspect global arq keys and the fixed bounded queue set atomically."""
-
-        if self._redis is None:
-            raise RuntimeError(
-                "WorkerPool.inspect_delivery() requires an active Redis connection"
-            )
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.exists(f"{result_key_prefix}{run_id}")
             pipe.exists(f"{in_progress_key_prefix}{run_id}")
@@ -828,23 +792,21 @@ class WorkerPool:
             if score is not None
         ]
         if result_exists:
-            return _DeliverySnapshot(QueueDeliveryState.complete)
+            return QueueDeliveryState.complete
         if len(queue_members) > 1:
             raise RuntimeError(
                 f"Run {run_id!r} exists in multiple configured queues"
             )
-        located_queue = queue_members[0][0] if queue_members else None
         if in_progress:
-            return _DeliverySnapshot(QueueDeliveryState.in_progress, located_queue)
-        if not payload_exists or located_queue is None:
-            return _DeliverySnapshot(QueueDeliveryState.missing)
+            return QueueDeliveryState.in_progress
+        if not payload_exists or not queue_members:
+            return QueueDeliveryState.missing
         score = float(queue_members[0][1])
-        state = (
+        return (
             QueueDeliveryState.deferred
             if score > timestamp_ms()
             else QueueDeliveryState.queued
         )
-        return _DeliverySnapshot(state, located_queue)
 
     async def queue_depths(self) -> dict[str, int]:
         """Return waiting/deferred intake members, excluding admitted/active work."""
@@ -903,47 +865,54 @@ class WorkerPool:
     async def cancel_run(self, run_id: str) -> RunCancellationResult:
         """Abort and verify one arq delivery using only its run-scoped identity."""
 
-        if self._redis is None:
+        def _unavailable(
+            message: str,
+            phase: str,
+            *,
+            initial: QueueDeliveryState | None = None,
+            exc: Exception | None = None,
+        ) -> RunCancellationResult:
+            state_part = f" redis_state={initial.value}" if initial is not None else ""
+            err_part = f" error_type={type(exc).__name__}" if exc is not None else ""
             logger.error(
-                "Run cancellation unavailable run_id=%s queue_outcome=%s "
-                "cancellation_phase=redis_connection_check",
+                "%s run_id=%s%s queue_outcome=%s cancellation_phase=%s%s",
+                message,
                 run_id,
+                state_part,
                 QueueCancellationOutcome.unavailable.value,
+                phase,
+                err_part,
             )
             return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.unavailable,
-            )
-        try:
-            initial_snapshot = await self._delivery_snapshot(run_id)
-            initial = initial_snapshot.state
-        except Exception as exc:
-            logger.error(
-                "Run cancellation inspection unavailable run_id=%s queue_outcome=%s "
-                "cancellation_phase=initial_inspection error_type=%s",
-                run_id,
-                QueueCancellationOutcome.unavailable.value,
-                type(exc).__name__,
-            )
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.unavailable,
+                run_id, QueueCancellationOutcome.unavailable, initial
             )
 
-        if initial is QueueDeliveryState.complete:
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.complete,
-                initial,
-                initial,
+        def _terminal(
+            state: QueueDeliveryState,
+            *,
+            initial: QueueDeliveryState | None = None,
+        ) -> RunCancellationResult | None:
+            if state is QueueDeliveryState.complete:
+                return RunCancellationResult(
+                    run_id, QueueCancellationOutcome.complete, initial or state, state
+                )
+            if state is QueueDeliveryState.missing:
+                return RunCancellationResult(
+                    run_id, QueueCancellationOutcome.missing, initial or state, state
+                )
+            return None
+
+        if self._redis is None:
+            return _unavailable("Run cancellation unavailable", "redis_connection_check")
+        try:
+            initial = await self.inspect_delivery(run_id)
+        except Exception as exc:
+            return _unavailable(
+                "Run cancellation inspection unavailable", "initial_inspection", exc=exc
             )
-        if initial is QueueDeliveryState.missing:
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.missing,
-                initial,
-                initial,
-            )
+
+        if (terminal := _terminal(initial)) is not None:
+            return terminal
 
         if initial in {QueueDeliveryState.queued, QueueDeliveryState.deferred}:
             # A delivery that has not started is taken out of its queue at
@@ -952,23 +921,13 @@ class WorkerPool:
             # a run lasts (TD-95).
             try:
                 removed = await self._remove_unstarted_delivery(run_id)
-                refreshed = (
-                    None if removed else await self._delivery_snapshot(run_id)
-                )
+                refreshed = None if removed else await self.inspect_delivery(run_id)
             except Exception as exc:
-                logger.error(
-                    "Run cancellation queue removal unavailable run_id=%s "
-                    "redis_state=%s queue_outcome=%s "
-                    "cancellation_phase=unstarted_removal error_type=%s",
-                    run_id,
-                    initial.value,
-                    QueueCancellationOutcome.unavailable.value,
-                    type(exc).__name__,
-                )
-                return RunCancellationResult(
-                    run_id,
-                    QueueCancellationOutcome.unavailable,
-                    initial,
+                return _unavailable(
+                    "Run cancellation queue removal unavailable",
+                    "unstarted_removal",
+                    initial=initial,
+                    exc=exc,
                 )
             if refreshed is None:
                 outcome = (
@@ -987,18 +946,11 @@ class WorkerPool:
                 return RunCancellationResult(
                     run_id, outcome, initial, QueueDeliveryState.missing
                 )
-            if refreshed.state in {
-                QueueDeliveryState.complete,
-                QueueDeliveryState.missing,
-            }:
-                outcome = (
-                    QueueCancellationOutcome.complete
-                    if refreshed.state is QueueDeliveryState.complete
-                    else QueueCancellationOutcome.missing
-                )
-                return RunCancellationResult(run_id, outcome, initial, refreshed.state)
+            if (terminal := _terminal(refreshed, initial=initial)) is not None:
+                return terminal
             # It started in the meantime: abort it as a running delivery.
-            initial = refreshed.state
+            initial = refreshed
+
         job = Job(run_id, redis=self._redis, _queue_name=self._queue_name)
         logger.info(
             "Run abort requested run_id=%s redis_state=%s "
@@ -1030,42 +982,20 @@ class WorkerPool:
                 QueueCancellationOutcome.timeout.value,
                 self._cancellation_grace_seconds,
             )
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.timeout,
-                initial,
-            )
+            return RunCancellationResult(run_id, QueueCancellationOutcome.timeout, initial)
         except Exception as exc:
-            logger.error(
-                "Run abort unavailable run_id=%s redis_state=%s queue_outcome=%s "
-                "cancellation_phase=arq_abort error_type=%s",
-                run_id,
-                initial.value,
-                QueueCancellationOutcome.unavailable.value,
-                type(exc).__name__,
-            )
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.unavailable,
-                initial,
+            return _unavailable(
+                "Run abort unavailable", "arq_abort", initial=initial, exc=exc
             )
 
         try:
             final = await self.inspect_delivery(run_id)
         except Exception as exc:
-            logger.error(
-                "Run cancellation verification unavailable run_id=%s "
-                "redis_state=%s queue_outcome=%s "
-                "cancellation_phase=final_inspection error_type=%s",
-                run_id,
-                initial.value,
-                QueueCancellationOutcome.unavailable.value,
-                type(exc).__name__,
-            )
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.unavailable,
-                initial,
+            return _unavailable(
+                "Run cancellation verification unavailable",
+                "final_inspection",
+                initial=initial,
+                exc=exc,
             )
 
         if aborted:
@@ -1087,25 +1017,8 @@ class WorkerPool:
             )
             return RunCancellationResult(run_id, outcome, initial, final)
 
-        if final is QueueDeliveryState.complete:
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.complete,
-                initial,
-                final,
-            )
-        if final is QueueDeliveryState.missing:
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.missing,
-                initial,
-                final,
-            )
-        return RunCancellationResult(
-            run_id,
-            QueueCancellationOutcome.timeout,
-            initial,
-            final,
+        return _terminal(final, initial=initial) or RunCancellationResult(
+            run_id, QueueCancellationOutcome.timeout, initial, final
         )
 
     @property

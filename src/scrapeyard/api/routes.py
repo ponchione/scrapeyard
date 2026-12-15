@@ -8,9 +8,10 @@ import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from yaml import YAMLError
 
@@ -54,7 +55,6 @@ from scrapeyard.api.response_models import (
 )
 from scrapeyard.api.response_utils import (
     apply_paginated_list_response,
-    json_response,
     no_content_response,
     raise_json_error,
 )
@@ -111,6 +111,17 @@ logger = logging.getLogger(__name__)
 # SQLite binds OFFSET as a signed 64-bit integer; a larger value is a client
 # error, not a database failure.
 _MAX_LIST_OFFSET = 2**63 - 1
+_SCHEDULE_MUTATION_ERRORS: dict[ScheduledJobMutationAction, tuple[int, str]] = {
+    ScheduledJobMutationAction.missing: (404, "Scheduled job not found"),
+    ScheduledJobMutationAction.not_scheduled: (409, "Job is not a scheduled job"),
+    ScheduledJobMutationAction.project_conflict: (409, "A scheduled job's project cannot be changed"),
+    ScheduledJobMutationAction.active_conflict: (409, "Scheduled config cannot change while a run is queued or active"),
+    ScheduledJobMutationAction.lifecycle_conflict: (409, "Cancelled or deleting jobs cannot change schedule state"),
+}
+
+
+def _raise_duplicate_job(exc: DuplicateJobError) -> NoReturn:
+    raise_json_error(409, f"Job name {exc.name!r} already exists in project {exc.project!r}")
 
 
 def _optional_store_method(store: Any, name: str) -> Callable[..., Any] | None:
@@ -145,16 +156,8 @@ async def _apply_scheduler_mutation(
     job_store: JobStore,
     scheduler: SchedulerService,
 ) -> Job | JobMetadata:
-    if outcome.action is ScheduledJobMutationAction.missing:
-        raise_json_error(404, "Scheduled job not found")
-    if outcome.action is ScheduledJobMutationAction.not_scheduled:
-        raise_json_error(409, "Job is not a scheduled job")
-    if outcome.action is ScheduledJobMutationAction.project_conflict:
-        raise_json_error(409, "A scheduled job's project cannot be changed")
-    if outcome.action is ScheduledJobMutationAction.active_conflict:
-        raise_json_error(409, "Scheduled config cannot change while a run is queued or active")
-    if outcome.action is ScheduledJobMutationAction.lifecycle_conflict:
-        raise_json_error(409, "Cancelled or deleting jobs cannot change schedule state")
+    if (error := _SCHEDULE_MUTATION_ERRORS.get(outcome.action)) is not None:
+        raise_json_error(*error)
     previous = outcome.previous
     current = outcome.current
     if previous is None or current is None:
@@ -256,9 +259,9 @@ async def _read_valid_yaml_config(
     *,
     scope: AuthScope,
 ) -> ParsedYamlConfig:
+    caller = authorize_request(request, scope)
     if not _is_yaml_request(request):
         raise_json_error(415, "Content-Type must be application/x-yaml")
-    caller = authorize_request(request, scope)
     try:
         body = await request.body()
         parsed = await asyncio.to_thread(_decode_and_load_yaml_config, body, caller)
@@ -282,7 +285,15 @@ async def _read_valid_yaml_config(
     return parsed
 
 
-def _resolve_admin_read_limit(limit: int | None) -> int:
+def _authorize_admin_list(
+    request: Request,
+    *,
+    project: str | None,
+    limit: int | None,
+) -> int:
+    caller = authorize_request(request, AuthScope.read, project=project)
+    if caller.projects is not None and project is None:
+        raise_json_error(403, "Project-scoped callers must provide a project filter")
     settings = get_settings()
     resolved_limit = limit or settings.admin_read_default_limit
     if resolved_limit > settings.admin_read_max_limit:
@@ -294,13 +305,6 @@ def _resolve_admin_read_limit(limit: int | None) -> int:
     return resolved_limit
 
 
-async def _get_job_metadata_or_404(job_store: JobStore, job_id: str) -> JobMetadata:
-    try:
-        return await job_store.get_job_metadata(job_id)
-    except KeyError:
-        raise_json_error(404, f"Job {job_id!r} not found")
-
-
 def _require_job_project(request: Request, project: str, job_id: str) -> None:
     """Answer another project's job as an absent one.
 
@@ -308,6 +312,64 @@ def _require_job_project(request: Request, project: str, job_id: str) -> None:
     """
     if not get_authenticated_caller(request).permits_project(project):
         raise_json_error(404, f"Job {job_id!r} not found")
+
+
+async def _get_authorized_job_metadata(
+    request: Request,
+    job_store: JobStore,
+    job_id: str,
+    *,
+    scope: AuthScope | None = None,
+) -> JobMetadata:
+    if scope is not None:
+        authorize_request(request, scope)
+    try:
+        job = await job_store.get_job_metadata(job_id)
+    except KeyError:
+        raise_json_error(404, f"Job {job_id!r} not found")
+    _require_job_project(request, job.project, job_id)
+    return job
+
+
+async def _render_result(
+    request: Request,
+    *,
+    result_store: ResultStore,
+    job_id: str,
+    run_id: str | None,
+    compatibility: APICompatibility,
+    missing_message: str,
+    status: str | None = None,
+    retained_metadata: ResultMetadata | None = None,
+) -> Response:
+    pool = get_result_response_thread_pool()
+    async with pool.request_capacity() as slot:
+        fast_get_result = (
+            _optional_store_method(result_store, "get_result_for_metadata")
+            if retained_metadata is not None
+            else None
+        )
+        try:
+            if fast_get_result is not None and retained_metadata is not None:
+                payload = await fast_get_result(retained_metadata)
+            else:
+                payload = await result_store.get_result(job_id, run_id=run_id)
+        except (KeyError, FileNotFoundError, ResultArtifactReadError):
+            raise_json_error(404, missing_message)
+        try:
+            return await encoded_result_response(
+                request,
+                pool=pool,
+                slot=slot,
+                job_id=job_id,
+                run_id=run_id if status is not None and run_id is not None else payload.run_id,
+                status=payload.status if status is None else status,
+                artifact=payload.data,
+                compatibility=compatibility,
+                max_bytes=2 * get_settings().run_max_serialized_result_bytes,
+            )
+        except ResultResponseSizeExceeded:
+            raise_json_error(500, "Result response exceeds the configured response size ceiling")
 
 
 def _queued_scrape_response(
@@ -318,9 +380,9 @@ def _queued_scrape_response(
     poll_url: str,
     replayed: bool = False,
 ) -> Response:
-    response = json_response(
-        202,
-        serialize_scrape_queued(
+    response = JSONResponse(
+        status_code=202,
+        content=serialize_scrape_queued(
             job_id,
             run_id=run_id,
             status=status,
@@ -391,20 +453,14 @@ async def scrape(
     worker_pool: WorkerPool = Depends(get_worker_pool),
 ) -> Response:
     """Submit an ad-hoc scrape request."""
-    authorize_request(request, AuthScope.submit)
     parsed = await _read_valid_yaml_config(request, scope=AuthScope.submit)
-    config_yaml = parsed.config_yaml
-    config = parsed.config
 
     settings = get_settings()
-    idempotency = _idempotency_context(
-        request,
-        max_bytes=settings.idempotency_key_max_bytes,
-    )
+    idempotency = _idempotency_context(request, max_bytes=settings.idempotency_key_max_bytes)
     try:
         submission = await submit_scrape_job(
-            config_yaml=config_yaml,
-            config=config,
+            config_yaml=parsed.config_yaml,
+            config=parsed.config,
             job_store=job_store,
             worker_pool=worker_pool,
             sync_timeout_seconds=settings.sync_timeout_seconds,
@@ -416,9 +472,7 @@ async def scrape(
     except IdempotencyConflictError:
         raise_json_error(409, "Idempotency-Key was already used with different request content")
     except (AdmissionCapacityError, MemoryError):
-        raise HTTPException(
-            503, "Server at capacity — try again later", headers={"Retry-After": "5"},
-        ) from None
+        raise_json_error(503, "Server at capacity — try again later", headers={"Retry-After": "5"})
 
     if not submission.completed:
         return _queued_scrape_response(
@@ -429,29 +483,15 @@ async def scrape(
             replayed=submission.replayed,
         )
 
-    response_pool = get_result_response_thread_pool()
-    async with response_pool.request_capacity() as slot:
-        try:
-            payload = await result_store.get_result(
-                submission.job_id,
-                run_id=submission.run_id,
-            )
-        except (KeyError, FileNotFoundError, ResultArtifactReadError):
-            raise_json_error(404, "Completed result artifact is no longer available")
-        try:
-            response = await encoded_result_response(
-                request,
-                pool=response_pool,
-                slot=slot,
-                job_id=submission.job_id,
-                run_id=submission.run_id,
-                status=submission.status,
-                artifact=payload.data,
-                compatibility=compatibility,
-                max_bytes=2 * settings.run_max_serialized_result_bytes,
-            )
-        except ResultResponseSizeExceeded:
-            raise_json_error(500, "Result response exceeds the configured response size ceiling")
+    response = await _render_result(
+        request,
+        result_store=result_store,
+        job_id=submission.job_id,
+        run_id=submission.run_id,
+        compatibility=compatibility,
+        missing_message="Completed result artifact is no longer available",
+        status=submission.status,
+    )
     if submission.replayed:
         response.headers["Idempotency-Replayed"] = "true"
     return response
@@ -464,9 +504,7 @@ async def create_job(
     scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Any:
     """Create a scheduled job. Requires a schedule block in the config."""
-    authorize_request(request, AuthScope.schedule_admin)
     parsed = await _read_valid_yaml_config(request, scope=AuthScope.schedule_admin)
-    config_yaml = parsed.config_yaml
     config = parsed.config
 
     if config.schedule is None:
@@ -476,7 +514,7 @@ async def create_job(
         job_id=str(uuid.uuid4()),
         project=config.project,
         name=config.name,
-        config_yaml=config_yaml,
+        config_yaml=parsed.config_yaml,
         schedule_cron=config.schedule.cron,
         schedule_timezone=config.schedule.timezone,
         schedule_enabled=config.schedule.enabled,
@@ -484,7 +522,7 @@ async def create_job(
     try:
         await job_store.save_job(job)
     except DuplicateJobError as exc:
-        raise_json_error(409, f"Job name {exc.name!r} already exists in project {exc.project!r}")
+        _raise_duplicate_job(exc)
 
     try:
         _register_schedule_snapshot(scheduler, job)
@@ -518,9 +556,7 @@ async def update_job(
 ) -> Any:
     """Replace a scheduled job's future-run config and schedule atomically."""
 
-    authorize_request(request, AuthScope.schedule_admin)
-    existing = await _get_job_metadata_or_404(job_store, job_id)
-    _require_job_project(request, existing.project, job_id)
+    await _get_authorized_job_metadata(request, job_store, job_id, scope=AuthScope.schedule_admin)
     parsed = await _read_valid_yaml_config(request, scope=AuthScope.schedule_admin)
     config = parsed.config
     if config.schedule is None:
@@ -537,12 +573,8 @@ async def update_job(
             updated_at=utc_now(),
         )
     except DuplicateJobError as exc:
-        raise_json_error(409, f"Job name {exc.name!r} already exists in project {exc.project!r}")
-    current = await _apply_scheduler_mutation(
-        outcome,
-        job_store=job_store,
-        scheduler=scheduler,
-    )
+        _raise_duplicate_job(exc)
+    current = await _apply_scheduler_mutation(outcome, job_store=job_store, scheduler=scheduler)
     return serialize_schedule_state(current)
 
 
@@ -554,19 +586,9 @@ async def _set_schedule_enabled(
     job_store: JobStore,
     scheduler: SchedulerService,
 ) -> dict[str, Any]:
-    authorize_request(request, AuthScope.schedule_admin)
-    job = await _get_job_metadata_or_404(job_store, job_id)
-    _require_job_project(request, job.project, job_id)
-    outcome = await job_store.set_schedule_enabled(
-        job_id,
-        enabled=enabled,
-        updated_at=utc_now(),
-    )
-    current = await _apply_scheduler_mutation(
-        outcome,
-        job_store=job_store,
-        scheduler=scheduler,
-    )
+    await _get_authorized_job_metadata(request, job_store, job_id, scope=AuthScope.schedule_admin)
+    outcome = await job_store.set_schedule_enabled(job_id, enabled=enabled, updated_at=utc_now())
+    current = await _apply_scheduler_mutation(outcome, job_store=job_store, scheduler=scheduler)
     return serialize_schedule_state(current)
 
 
@@ -619,17 +641,13 @@ async def trigger_job(
 ) -> Any:
     """Queue an immediate manual run using the current persisted config version."""
 
-    authorize_request(request, AuthScope.schedule_admin)
-    job = await _get_job_metadata_or_404(job_store, job_id)
-    _require_job_project(request, job.project, job_id)
+    await _get_authorized_job_metadata(request, job_store, job_id, scope=AuthScope.schedule_admin)
     try:
         run_id, config_hash = await scheduler.trigger_job_now(job_id)
     except KeyError:
         raise_json_error(404, f"Job {job_id!r} not found")
     except (AdmissionCapacityError, MemoryError):
-        raise HTTPException(
-            503, "Server at capacity — try again later", headers={"Retry-After": "5"},
-        ) from None
+        raise_json_error(503, "Server at capacity — try again later", headers={"Retry-After": "5"})
     except SchedulerUnavailableError as exc:
         raise_json_error(503, str(exc))
     except (ManualTriggerConflictError, ScheduledJobLifecycleError) as exc:
@@ -668,10 +686,7 @@ async def list_jobs(
     job_store: JobStore = Depends(get_job_store),
 ) -> Any:
     """List jobs, optionally filtered by project."""
-    caller = authorize_request(request, AuthScope.read, project=project)
-    if caller.projects is not None and project is None:
-        raise_json_error(403, "Project-scoped callers must provide a project filter")
-    resolved_limit = _resolve_admin_read_limit(limit)
+    resolved_limit = _authorize_admin_list(request, project=project, limit=limit)
 
     rows = await job_store.list_jobs_with_stats(project, limit=resolved_limit + 1, offset=offset)
     rows = apply_paginated_list_response(response, rows=rows, limit=resolved_limit, offset=offset)
@@ -829,8 +844,7 @@ async def cancel_job(
         # Before the lookup: a caller that may cancel nothing learns nothing.
         # submit is the least scope that may cancel an exact run.
         authorize_request(request, AuthScope.submit)
-    job = await _get_job_metadata_or_404(job_store, job_id)
-    _require_job_project(request, job.project, job_id)
+    job = await _get_authorized_job_metadata(request, job_store, job_id)
     scope = AuthScope.delete
     if (
         run_id is not None
@@ -909,36 +923,15 @@ async def get_results(
             raise_json_error(404, f"No results found for job {job_id!r}")
         retained_metadata = metadata
         result_run_id = metadata.run_id
-    settings = get_settings()
-    response_pool = get_result_response_thread_pool()
-    async with response_pool.request_capacity() as slot:
-        fast_get_result = (
-            _optional_store_method(result_store, "get_result_for_metadata")
-            if retained_metadata is not None
-            else None
-        )
-        try:
-            if fast_get_result is not None and retained_metadata is not None:
-                payload = await fast_get_result(retained_metadata)
-            else:
-                payload = await result_store.get_result(job_id, run_id=result_run_id)
-        except (KeyError, FileNotFoundError, ResultArtifactReadError):
-            raise_json_error(404, f"No results found for job {job_id!r}")
-
-        try:
-            return await encoded_result_response(
-                request,
-                pool=response_pool,
-                slot=slot,
-                job_id=job_id,
-                run_id=payload.run_id,
-                status=payload.status,
-                artifact=payload.data,
-                compatibility=compatibility,
-                max_bytes=2 * settings.run_max_serialized_result_bytes,
-            )
-        except ResultResponseSizeExceeded:
-            raise_json_error(500, "Result response exceeds the configured response size ceiling")
+    return await _render_result(
+        request,
+        result_store=result_store,
+        job_id=job_id,
+        run_id=result_run_id,
+        compatibility=compatibility,
+        missing_message=f"No results found for job {job_id!r}",
+        retained_metadata=retained_metadata,
+    )
 
 
 @router.get(
@@ -958,10 +951,7 @@ async def get_errors(
     error_store: ErrorStore = Depends(get_error_store),
 ) -> Any:
     """Query error records with optional filters."""
-    caller = authorize_request(request, AuthScope.read, project=project)
-    if caller.projects is not None and project is None:
-        raise_json_error(403, "Project-scoped callers must provide a project filter")
-    resolved_limit = _resolve_admin_read_limit(limit)
+    resolved_limit = _authorize_admin_list(request, project=project, limit=limit)
     filters = parse_error_filters(
         project=project,
         job_id=job_id,

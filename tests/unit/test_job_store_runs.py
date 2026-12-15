@@ -3,24 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 
 import pytest
 
-from scrapeyard.models.job import Job, JobRun, JobStatus, JobSummary
+from scrapeyard.models.job import JobRun, JobStatus, JobSummary
 from scrapeyard.storage.database import get_db
 from scrapeyard.storage.secret_envelope import SecretDecryptionError
 from tests.factories import make_job_model
-
-
-def _make_job(**overrides: Any) -> Job:
-    return make_job_model(
-        job_id=overrides.pop("job_id", "j-1"),
-        project=overrides.pop("project", "acme"),
-        name=overrides.pop("name", "scrape-prices"),
-        config_yaml=overrides.pop("config_yaml", "target: https://example.com"),
-        **overrides,
-    )
 
 
 async def _insert_run(
@@ -63,58 +52,11 @@ async def _insert_run(
 # ---------------------------------------------------------------------------
 
 
-async def test_get_job_runs_empty(store):
-    await store.save_job(_make_job())
-    runs = await store.get_job_runs("j-1")
-    assert runs == []
+async def test_get_job_runs_empty_and_scoped_to_target_job(store):
+    await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
+    await store.save_job(make_job_model(job_id="j-2", project="acme", name="b"))
+    assert await store.get_job_runs("j-1") == []
 
-
-async def test_get_job_runs_returns_only_target_job(store):
-    await store.save_job(_make_job(job_id="j-1", name="a"))
-    await store.save_job(_make_job(job_id="j-2", name="b"))
-
-    await _insert_run("r-1", "j-1", "complete", "adhoc", "aaa", "2026-03-01T10:00:00")
-    await _insert_run("r-2", "j-2", "complete", "adhoc", "bbb", "2026-03-01T11:00:00")
-
-    runs = await store.get_job_runs("j-1")
-    assert len(runs) == 1
-    assert runs[0].run_id == "r-1"
-    assert runs[0].job_id == "j-1"
-
-
-async def test_get_job_runs_ordered_newest_first(store):
-    await store.save_job(_make_job())
-
-    await _insert_run("r-old", "j-1", "complete", "scheduled", "aaa", "2026-03-01T08:00:00")
-    await _insert_run("r-mid", "j-1", "complete", "scheduled", "aaa", "2026-03-01T12:00:00")
-    await _insert_run("r-new", "j-1", "complete", "scheduled", "aaa", "2026-03-01T18:00:00")
-
-    runs = await store.get_job_runs("j-1")
-    assert [r.run_id for r in runs] == ["r-new", "r-mid", "r-old"]
-
-
-async def test_get_job_runs_respects_limit(store):
-    await store.save_job(_make_job())
-
-    for i in range(5):
-        await _insert_run(
-            f"r-{i}",
-            "j-1",
-            "complete",
-            "adhoc",
-            "aaa",
-            f"2026-03-01T{10 + i:02d}:00:00",
-        )
-
-    runs = await store.get_job_runs("j-1", limit=2)
-    assert len(runs) == 2
-    # Newest first — r-4 (14:00) then r-3 (13:00)
-    assert runs[0].run_id == "r-4"
-    assert runs[1].run_id == "r-3"
-
-
-async def test_get_job_runs_returns_job_run_objects(store):
-    await store.save_job(_make_job())
     await _insert_run(
         "r-1",
         "j-1",
@@ -126,10 +68,10 @@ async def test_get_job_runs_returns_job_run_objects(store):
         42,
         3,
     )
+    await _insert_run("r-2", "j-2", "complete", "adhoc", "bbb", "2026-03-10T11:00:00")
 
     runs = await store.get_job_runs("j-1")
     assert len(runs) == 1
-
     run = runs[0]
     assert isinstance(run, JobRun)
     assert run.run_id == "r-1"
@@ -143,16 +85,36 @@ async def test_get_job_runs_returns_job_run_objects(store):
     assert run.error_count == 3
 
 
+async def test_get_job_runs_orders_newest_first_and_respects_limit(store):
+    await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
+
+    for i in range(5):
+        await _insert_run(
+            f"r-{i}",
+            "j-1",
+            "complete",
+            "scheduled",
+            "aaa",
+            f"2026-03-01T{10 + i:02d}:00:00",
+        )
+
+    all_runs = await store.get_job_runs("j-1")
+    assert [r.run_id for r in all_runs] == ["r-4", "r-3", "r-2", "r-1", "r-0"]
+
+    limited = await store.get_job_runs("j-1", limit=2)
+    assert [r.run_id for r in limited] == ["r-4", "r-3"]
+
+
 # ---------------------------------------------------------------------------
-# get_job_with_stats and get_job_project
+# get_job_with_stats, get_job_project, and list_jobs_with_stats
 # ---------------------------------------------------------------------------
 
 
 async def test_get_job_with_stats_returns_job_count_and_last_run(store):
-    await store.save_job(_make_job())
+    await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
     assert await store.get_job_with_stats("j-1") == (await store.get_job("j-1"), 0, None)
 
-    await store.save_job(_make_job(job_id="j-2", name="b"))
+    await store.save_job(make_job_model(job_id="j-2", project="acme", name="b"))
     await _insert_run("r-1", "j-1", "complete", "adhoc", "aaa", "2026-03-01T10:00:00")
     await _insert_run("r-2", "j-1", "failed", "adhoc", "aaa", "2026-03-04T10:00:00")
     await _insert_run("r-3", "j-2", "complete", "adhoc", "bbb", "2026-03-05T10:00:00")
@@ -171,140 +133,88 @@ async def test_get_job_with_stats_and_project_reject_unknown_jobs(store):
         await store.get_job_project("missing")
 
 
-async def test_get_job_project_does_not_decrypt_the_config(store):
-    await store.save_job(_make_job())
+async def test_project_and_summary_queries_do_not_decrypt_configs(store):
+    await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
     async with get_db("jobs.db") as db:
         await db.execute("UPDATE jobs SET config_yaml = 'syenc:v1:test-v1:AAAA'")
         await db.commit()
 
     assert await store.get_job_project("j-1") == "acme"
+    [(summary, run_count, last_run_at)] = await store.list_jobs_with_stats()
+    assert summary.job_id == "j-1"
+    assert (run_count, last_run_at) == (0, None)
     with pytest.raises(SecretDecryptionError):
         await store.get_job("j-1")
 
 
-async def test_list_jobs_with_stats_does_not_decrypt_configs(store):
-    await store.save_job(_make_job())
-    async with get_db("jobs.db") as db:
-        await db.execute("UPDATE jobs SET config_yaml = 'syenc:v1:test-v1:AAAA'")
-        await db.commit()
-
-    [(summary, run_count, last_run_at)] = await store.list_jobs_with_stats()
-
-    assert summary.job_id == "j-1"
-    assert (run_count, last_run_at) == (0, None)
-
-
-# ---------------------------------------------------------------------------
-# list_jobs_with_stats
-# ---------------------------------------------------------------------------
-
-
-async def test_list_jobs_with_stats_all_jobs(store):
-    await store.save_job(_make_job(job_id="j-1", project="acme", name="a"))
-    await store.save_job(_make_job(job_id="j-2", project="other", name="b"))
-
-    results = await store.list_jobs_with_stats()
-    assert len(results) == 2
-    ids = {r[0].job_id for r in results}
-    assert ids == {"j-1", "j-2"}
-
-
-async def test_list_jobs_with_stats_filters_by_project(store):
-    await store.save_job(_make_job(job_id="j-1", project="acme", name="a"))
-    await store.save_job(_make_job(job_id="j-2", project="acme", name="b"))
-    await store.save_job(_make_job(job_id="j-3", project="other", name="c"))
-
-    results = await store.list_jobs_with_stats(project="acme")
-    assert len(results) == 2
-    assert {r[0].job_id for r in results} == {"j-1", "j-2"}
-
-
-async def test_list_jobs_with_stats_returns_tuples(store):
-    await store.save_job(_make_job(job_id="j-1", name="a"))
-    await _insert_run("r-1", "j-1", "complete", "adhoc", "aaa", "2026-03-01T10:00:00")
-
-    results = await store.list_jobs_with_stats()
-    assert len(results) == 1
-
-    job, run_count, last_run_at = results[0]
-    assert isinstance(job, JobSummary)
-    assert job.job_id == "j-1"
-    assert run_count == 1
-    assert last_run_at == datetime(2026, 3, 1, 10, 0, 0)
-
-
-async def test_list_jobs_with_stats_no_runs(store):
-    await store.save_job(_make_job(job_id="j-1", name="a"))
-
-    results = await store.list_jobs_with_stats()
-    assert len(results) == 1
-
-    job, run_count, last_run_at = results[0]
-    assert job.job_id == "j-1"
-    assert run_count == 0
-    assert last_run_at is None
-
-
-async def test_list_jobs_with_stats_aggregated(store):
-    await store.save_job(_make_job(job_id="j-1", name="a"))
-    await store.save_job(_make_job(job_id="j-2", name="b"))
+async def test_list_jobs_with_stats_filters_projects_and_aggregates_runs(store):
+    await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
+    await store.save_job(make_job_model(job_id="j-2", project="acme", name="b"))
+    await store.save_job(make_job_model(job_id="j-3", project="other", name="c"))
 
     await _insert_run("r-1", "j-1", "complete", "adhoc", "aaa", "2026-03-01T10:00:00")
     await _insert_run("r-2", "j-1", "complete", "adhoc", "aaa", "2026-03-05T15:00:00")
-    await _insert_run("r-3", "j-2", "complete", "adhoc", "bbb", "2026-03-03T12:00:00")
+    await _insert_run("r-3", "j-3", "complete", "adhoc", "bbb", "2026-03-03T12:00:00")
 
-    results = await store.list_jobs_with_stats()
-    by_id = {r[0].job_id: (r[1], r[2]) for r in results}
+    all_results = await store.list_jobs_with_stats()
+    assert all(isinstance(job, JobSummary) for job, _, _ in all_results)
+    by_id = {job.job_id: (count, last) for job, count, last in all_results}
+    assert by_id == {
+        "j-1": (2, datetime(2026, 3, 5, 15, 0, 0)),
+        "j-2": (0, None),
+        "j-3": (1, datetime(2026, 3, 3, 12, 0, 0)),
+    }
 
-    assert by_id["j-1"] == (2, datetime(2026, 3, 5, 15, 0, 0))
-    assert by_id["j-2"] == (1, datetime(2026, 3, 3, 12, 0, 0))
+    acme_results = await store.list_jobs_with_stats(project="acme")
+    assert {job.job_id for job, _, _ in acme_results} == {"j-1", "j-2"}
 
 
-async def test_list_jobs_with_stats_orders_by_latest_activity_desc(store):
+async def test_list_jobs_with_stats_orders_by_latest_activity_and_paginates(store):
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-1",
+            project="acme",
             name="run-newest",
             created_at=datetime(2026, 3, 1, 8, 0, 0),
         )
     )
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-2",
+            project="acme",
             name="updated-no-run",
             created_at=datetime(2026, 3, 1, 7, 0, 0),
             updated_at=datetime(2026, 3, 5, 9, 0, 0),
         )
     )
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-3",
+            project="acme",
             name="run-older",
             created_at=datetime(2026, 3, 1, 6, 0, 0),
+        )
+    )
+    await store.save_job(
+        make_job_model(
+            job_id="j-4",
+            project="acme",
+            name="oldest",
+            created_at=datetime(2026, 3, 1, 5, 0, 0),
         )
     )
 
     await _insert_run("r-1", "j-1", "complete", "adhoc", "aaa", "2026-03-06T12:00:00")
     await _insert_run("r-2", "j-3", "complete", "adhoc", "bbb", "2026-03-04T12:00:00")
 
-    results = await store.list_jobs_with_stats()
+    ordered = await store.list_jobs_with_stats()
+    assert [job.job_id for job, _, _ in ordered] == ["j-1", "j-2", "j-3", "j-4"]
 
-    assert [job.job_id for job, _, _ in results] == ["j-1", "j-2", "j-3"]
+    paged = await store.list_jobs_with_stats(limit=2, offset=1)
+    assert [job.job_id for job, _, _ in paged] == ["j-2", "j-3"]
 
-
-async def test_list_jobs_with_stats_respects_limit_and_offset(store):
-    for i in range(4):
-        await store.save_job(
-            _make_job(
-                job_id=f"j-{i}",
-                name=f"job-{i}",
-                created_at=datetime(2026, 3, 1, 8 + i, 0, 0),
-            )
-        )
-
-    results = await store.list_jobs_with_stats(limit=2, offset=1)
-
-    assert [job.job_id for job, _, _ in results] == ["j-2", "j-1"]
+    offset_only = await store.list_jobs_with_stats(limit=None, offset=2)
+    assert [job.job_id for job, _, _ in offset_only] == ["j-3", "j-4"]
 
 
 # ---------------------------------------------------------------------------
@@ -316,8 +226,9 @@ async def test_recover_stale_running_jobs_fails_stale_run_and_matching_job(store
     cutoff = datetime(2026, 3, 10, 12, 0, 0)
     recovered_at = datetime(2026, 3, 10, 12, 5, 0)
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-stale",
+            project="acme",
             name="stale",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 10, 0, 0),
@@ -325,8 +236,9 @@ async def test_recover_stale_running_jobs_fails_stale_run_and_matching_job(store
         )
     )
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-fresh",
+            project="acme",
             name="fresh",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 12, 30, 0),
@@ -361,8 +273,9 @@ async def test_recover_stale_running_jobs_applies_deterministic_batch_limit(stor
         run_id = f"r-stale-{index}"
         heartbeat = f"2026-03-10T{index + 8:02d}:00:00"
         await store.save_job(
-            _make_job(
+            make_job_model(
                 job_id=job_id,
+                project="acme",
                 name=job_id,
                 status=JobStatus.running,
                 updated_at=datetime(2026, 3, 10, index + 8, 0, 0),
@@ -390,8 +303,9 @@ async def test_recovery_uses_run_heartbeat_not_parent_job_timestamp(store):
     cutoff = datetime(2026, 3, 10, 12, 0, 0)
     recovered_at = datetime(2026, 3, 10, 12, 5, 0)
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-fresh-heartbeat",
+            project="acme",
             name="fresh-heartbeat",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 10, 0, 0),
@@ -399,8 +313,9 @@ async def test_recovery_uses_run_heartbeat_not_parent_job_timestamp(store):
         )
     )
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-stale-heartbeat",
+            project="acme",
             name="stale-heartbeat",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 12, 30, 0),
@@ -437,8 +352,9 @@ async def test_recover_stale_running_jobs_fails_running_job_without_matching_run
     cutoff = datetime(2026, 3, 10, 12, 0, 0)
     recovered_at = datetime(2026, 3, 10, 12, 5, 0)
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-missing-run",
+            project="acme",
             name="missing-run",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 10, 0, 0),
@@ -446,8 +362,9 @@ async def test_recover_stale_running_jobs_fails_running_job_without_matching_run
         )
     )
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-recent-missing-run",
+            project="acme",
             name="recent-missing-run",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 12, 30, 0),
@@ -472,8 +389,9 @@ async def test_recover_stale_running_jobs_uses_terminal_run_status(store):
     cutoff = datetime(2026, 3, 10, 12, 0, 0)
     recovered_at = datetime(2026, 3, 10, 12, 5, 0)
     await store.save_job(
-        _make_job(
+        make_job_model(
             job_id="j-finalized",
+            project="acme",
             name="finalized",
             status=JobStatus.running,
             updated_at=datetime(2026, 3, 10, 10, 0, 0),

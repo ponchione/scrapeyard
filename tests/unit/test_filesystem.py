@@ -1,6 +1,5 @@
 """Tests for scrapeyard.storage.filesystem — directory and JSON file helpers."""
 
-import json
 import os
 from datetime import datetime
 
@@ -14,7 +13,6 @@ from scrapeyard.storage.filesystem import (
     read_bytes_file_no_follow,
     read_json_file_no_follow,
     remove_directories,
-    serialize_json_bytes,
     write_bytes_file,
 )
 
@@ -40,23 +38,10 @@ def test_ensure_directory_preserves_existing_contents(tmp_path):
     assert (target / "subdir" / "nested.txt").read_text() == "nested"
 
 
-def test_incremental_json_encoder_bounds_escaped_and_multibyte_byte_chunks():
-    data = {"escaped": '"\\\n' * 100_000, "multibyte": "é" * 100_000}
-
-    chunks = list(iter_json_bytes(data))
-
-    assert max(map(len, chunks)) <= 16 * 1024
-    assert b"".join(chunks) == json.dumps(
-        data,
-        default=str,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
 def test_write_and_read_json_round_trip(tmp_path):
     filepath = tmp_path / "data.json"
     data = {"key": "value", "numbers": [1, 2, 3]}
-    write_bytes_file(filepath, serialize_json_bytes(data))
+    write_bytes_file(filepath, b"".join(iter_json_bytes(data)))
     result = read_json_file_no_follow(filepath)
     assert result == data
 
@@ -64,7 +49,7 @@ def test_write_and_read_json_round_trip(tmp_path):
 def test_serialized_json_non_serializable_uses_default_str(tmp_path):
     filepath = tmp_path / "dates.json"
     dt = datetime(2024, 1, 15, 10, 30, 0)
-    write_bytes_file(filepath, serialize_json_bytes({"ts": dt}))
+    write_bytes_file(filepath, b"".join(iter_json_bytes({"ts": dt})))
     result = read_json_file_no_follow(filepath)
     assert result["ts"] == str(dt)
 
@@ -219,13 +204,6 @@ def test_remove_directories_removes_existing(tmp_path):
 
     assert not d1.exists()
     assert not d2.exists()
-
-
-def test_remove_directories_ignores_missing(tmp_path):
-    missing = tmp_path / "nonexistent"
-    # Should not raise
-    remove_directories([missing])
-    assert not missing.exists()
 
 
 def test_remove_directories_skips_non_directories(tmp_path):

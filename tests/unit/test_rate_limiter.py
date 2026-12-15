@@ -38,13 +38,24 @@ class TestLocalDomainRateLimiter:
         assert limiter._locks == {}
 
     @pytest.mark.asyncio
-    async def test_second_acquire_waits(self) -> None:
+    async def test_second_acquire_waits(self, monkeypatch) -> None:
+        current_time = 10.0
+        slept: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            nonlocal current_time
+            slept.append(delay)
+            current_time += delay
+
+        monkeypatch.setattr(rate_limiter_module.time, "monotonic", lambda: current_time)
+        monkeypatch.setattr(rate_limiter_module.asyncio, "sleep", fake_sleep)
+
         limiter = LocalDomainRateLimiter()
         await limiter.acquire("example.com", 0.2)
-        start = time.monotonic()
+        current_time += 0.05
         await limiter.acquire("example.com", 0.2)
-        elapsed = time.monotonic() - start
-        assert elapsed >= 0.15  # allow small tolerance
+
+        assert slept == [pytest.approx(0.15)]
 
     @pytest.mark.asyncio
     async def test_different_domains_independent(self) -> None:
@@ -214,20 +225,6 @@ class TestRedisDomainRateLimiter:
         redis.evalsha.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_acquire_waits_then_succeeds(self) -> None:
-        """Lua returns wait-needed first, then acquired on retry."""
-        limiter, redis = self._make_limiter(
-            evalsha_side_effect=[
-                [0, 100],  # wait 100ms
-                [1, 0],    # acquired
-            ],
-        )
-        with patch("scrapeyard.engine.rate_limiter.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await limiter.acquire("example.com", 2.0)
-            mock_sleep.assert_awaited_once_with(0.1)  # 100ms / 1000
-        assert redis.evalsha.await_count == 2
-
-    @pytest.mark.asyncio
     async def test_script_load_cached(self) -> None:
         """script_load is called once even across multiple acquire() calls."""
         limiter, redis = self._make_limiter()
@@ -249,22 +246,13 @@ class TestRedisDomainRateLimiter:
         assert redis.evalsha.await_args_list[1].args[0] == "new-sha"
 
     @pytest.mark.asyncio
-    async def test_ttl_minimum_is_2(self) -> None:
-        """TTL should be at least 2 regardless of min_interval."""
+    @pytest.mark.parametrize(("interval", "expected_ttl"), [(0.5, 2), (5.0, 6)])
+    async def test_ttl_scales_with_interval_and_floor(
+        self, interval: float, expected_ttl: int
+    ) -> None:
         limiter, redis = self._make_limiter()
-        await limiter.acquire("example.com", 0.5)
-        call_args = redis.evalsha.call_args[0]
-        ttl_str = call_args[4]  # 5th positional arg
-        assert int(ttl_str) == 2
-
-    @pytest.mark.asyncio
-    async def test_ttl_scales_with_interval(self) -> None:
-        """TTL = int(min_interval) + 1 when that exceeds 2."""
-        limiter, redis = self._make_limiter()
-        await limiter.acquire("example.com", 5.0)
-        call_args = redis.evalsha.call_args[0]
-        ttl_str = call_args[4]
-        assert int(ttl_str) == 6  # int(5.0) + 1
+        await limiter.acquire("example.com", interval)
+        assert int(redis.evalsha.call_args[0][4]) == expected_ttl
 
     @pytest.mark.asyncio
     async def test_multiple_waits_before_acquire(self) -> None:

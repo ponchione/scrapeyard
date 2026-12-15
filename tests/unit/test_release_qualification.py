@@ -12,7 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 from scrapeyard.common.qualification import (
     QUALIFICATION_CRASH_POINTS,
@@ -28,15 +27,7 @@ from scripts.qualification_backup import (
     restore_backup,
     validate_backup,
 )
-from tests.qualification.run_qualification import (
-    CRASH_EXPECTATIONS,
-    Thresholds,
-    percentile,
-)
-
-
-def _yaml(path: str) -> dict:
-    return yaml.load(Path(path).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+from tests.qualification.run_qualification import CRASH_EXPECTATIONS
 
 
 @contextmanager
@@ -451,104 +442,3 @@ def test_restore_rolls_back_partial_directory_install_for_safe_retry(
     with _sqlite(destination / "db/results_meta.db") as db:
         restored_path = db.execute("SELECT file_path FROM results_meta").fetchone()[0]
     assert restored_path == str((destination / "results/project/job/run-1").resolve())
-
-
-def test_threshold_percentiles_are_nearest_rank_and_profile_is_host_sized() -> None:
-    assert percentile([1, 2, 3, 4, 100], 95) == 100
-    thresholds = Thresholds()
-    assert thresholds.cpu_percent == 400
-    assert thresholds.memory_peak_mib == 6144
-    assert thresholds.read_p95_ms == 750
-    assert thresholds.memory_growth_mib < thresholds.memory_peak_mib
-
-
-def test_qualification_compose_inherits_security_and_declares_aof_and_limits() -> None:
-    production = _yaml("docker-compose.yml")
-    smoke = _yaml("docker-compose.smoke.yml")
-    qualification = _yaml("docker-compose.qualification.yml")
-    production_app = production["services"]["scrapeyard"]
-    assert production_app["security_opt"] == [
-        "no-new-privileges:true",
-        "apparmor:scrapeyard-chromium",
-        "seccomp:./security/seccomp/chromium.json",
-    ]
-    assert production_app["cap_add"] == ["SYS_CHROOT"]
-    assert production_app["read_only"] == "true"
-    assert production_app["cap_drop"] == ["ALL"]
-    assert smoke["networks"]["fixture-public"]["internal"] == "true"
-    redis_command = qualification["services"]["redis"]["command"]
-    assert redis_command == [
-        "redis-server",
-        "--appendonly",
-        "yes",
-        "--appendfsync",
-        "everysec",
-        "--aof-use-rdb-preamble",
-        "yes",
-    ]
-    app = qualification["services"]["scrapeyard"]
-    assert app["cpus"].endswith("4}")
-    assert app["mem_limit"].endswith("8g}")
-    assert app["environment"]["SCRAPEYARD_WORKERS_MAX_CONCURRENT"] == "4"
-    assert app["environment"]["SCRAPEYARD_WORKERS_MAX_BROWSERS"] == "2"
-    assert app["environment"]["SCRAPEYARD_RUN_MAX_EXTRACTED_RECORDS"] == "1000"
-    assert app["environment"]["SCRAPEYARD_RUN_MAX_SERIALIZED_RESULT_BYTES"] == "2097152"
-
-
-def test_runner_has_scoped_cleanup_signal_timeout_and_secret_scan_contracts() -> None:
-    runner = Path("scripts/run_release_qualification.sh")
-    subprocess.run([str(runner), "--help"], check=True, capture_output=True, text=True)
-    text = runner.read_text(encoding="utf-8")
-    for contract in (
-        "trap on_exit EXIT",
-        "trap 'exit 130' INT TERM HUP",
-        "down -v --remove-orphans",
-        "--filter \"label=com.docker.compose.project=$PROJECT\"",
-        'timeout "$GLOBAL_TIMEOUT"',
-        'timeout "$BUILD_TIMEOUT"',
-        'SCRAPEYARD_EXIT_CODE" == "0" || "$SCRAPEYARD_EXIT_CODE" == "143"',
-        "scan_diagnostics",
-        "SQLite format 3",
-        "SCRAPEYARD_BIND_ADDRESS=\"127.0.0.1\"",
-    ):
-        assert contract in text
-    for destructive in ("docker system prune", "docker builder prune", "volume prune", "network prune"):
-        assert destructive not in text
-
-    harness = Path("tests/qualification/run_qualification.py").read_text(encoding="utf-8")
-    assert 'last = self.request("/health/ready", timeout=3)' in harness
-    assert 'last = self.request("/health", authenticated=False' not in harness
-    # The backup container runs as the data owner with the host backup
-    # directory's group, whichever account owns it.
-    assert 'backup_user = f"10001:{self.backup_dir.stat().st_gid}"' in harness
-    assert harness.count('"--user", backup_user') == 2
-    assert '"--user", "1000:1000"' not in harness
-    assert '"10001:1000"' not in harness
-    assert "chmod -R g+rwX /qualification-backup/set" in harness
-    assert "--sql-dir /app/sql" in harness
-    assert '"--sql-dir", "/app/sql"' in harness
-
-
-def test_release_workflow_triggers_permissions_jobs_and_no_mutable_cache() -> None:
-    workflow = _yaml(".github/workflows/release-qualification.yml")
-    assert set(workflow["on"]) == {"pull_request", "schedule", "workflow_dispatch"}
-    assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["on"]["schedule"] == [{"cron": "41 7 * * 6"}]
-    assert "github.event_name == 'pull_request'" in workflow["concurrency"]["cancel-in-progress"]
-    assert set(workflow["jobs"]) == {"quick-recovery-restore", "full-load-soak"}
-    qualification_paths = set(workflow["on"]["pull_request"]["paths"])
-    assert "src/scrapeyard/**" in qualification_paths
-    assert "sql/**" in qualification_paths
-    quick = workflow["jobs"]["quick-recovery-restore"]
-    full = workflow["jobs"]["full-load-soak"]
-    assert quick["timeout-minutes"] == "60"
-    assert full["timeout-minutes"] == "120"
-    quick_commands = "\n".join(step.get("run", "") for step in quick["steps"])
-    full_commands = "\n".join(step.get("run", "") for step in full["steps"])
-    assert "--profile quick --no-cache" in quick_commands
-    assert "--profile full --no-cache" in full_commands
-    for job in (quick, full):
-        assert not any(step.get("uses", "").startswith("actions/cache@") for step in job["steps"])
-        artifact = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
-        assert artifact["if"] == "always()"
-        assert artifact["with"]["retention-days"] == "7"

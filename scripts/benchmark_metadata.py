@@ -77,22 +77,18 @@ async def measure(args, layout, root):
                     existing_pool = manager._read_pools.pop(name, None)
                     if existing_pool is not None:
                         await database._close_all(existing_pool.all_connections)
-                    db = await database._connect(root / "db" / "jobs.db")
-                    try:
-                        db.row_factory = aiosqlite.Row
-                        await database._apply_connection_pragmas(db)
-                    except BaseException:
-                        await db.close()
-                        raise
+                    db = await manager._open_connection("jobs.db", database._CONNECTION_PRAGMAS)
                     manager._connections[name] = db
 
         waits = {key: [] for key in ("reader", "writer")}
         holds = {key: [] for key in waits}
         original_get = manager.get
-        original_open_read = manager._open_read_connection
+        original_open_connection = manager._open_connection
 
-        async def shared_file_open_read(_name: str) -> aiosqlite.Connection:
-            return await original_open_read("jobs.db")
+        async def shared_file_open_connection(
+            _name: str, pragmas: tuple[str, ...]
+        ) -> aiosqlite.Connection:
+            return await original_open_connection("jobs.db", pragmas)
 
         @asynccontextmanager
         async def measured_get(name: str, *, readonly: bool = False):
@@ -114,7 +110,9 @@ async def measure(args, layout, root):
             stack.enter_context(patch.object(manager, "get", measured_get))
             if layout == "shared_file":
                 stack.enter_context(
-                    patch.object(manager, "_open_read_connection", shared_file_open_read)
+                    patch.object(
+                        manager, "_open_connection", shared_file_open_connection
+                    )
                 )
             return await workload(args, layout, waits, holds)
     finally:

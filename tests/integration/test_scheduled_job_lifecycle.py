@@ -84,21 +84,19 @@ async def test_scheduled_job_create_list_delete(client):
 
 
 @pytest.mark.asyncio
-async def test_scheduler_respects_priority_and_browser(client, monkeypatch):
+async def test_scheduler_respects_priority(client, monkeypatch):
     scheduler = get_scheduler()
     pool = get_worker_pool()
-    enqueued: list[tuple[str, str, bool, str | None, str]] = []
+    enqueued: list[tuple[str, str, str | None, str]] = []
 
     async def capture_enqueue(
         job_id: str,
-        config_yaml: str,
         priority: str = "normal",
-        needs_browser: bool = False,
         *,
         run_id: str | None = None,
         trigger: str = "adhoc",
     ):
-        enqueued.append((job_id, priority, needs_browser, run_id, trigger))
+        enqueued.append((job_id, priority, run_id, trigger))
 
     monkeypatch.setattr(pool, "enqueue", capture_enqueue)
 
@@ -127,10 +125,9 @@ target:
     await scheduler._trigger_job(job_id)
 
     assert len(enqueued) == 1
-    enqueued_job_id, priority, needs_browser, run_id, trigger = enqueued[0]
+    enqueued_job_id, priority, run_id, trigger = enqueued[0]
     assert enqueued_job_id == job_id
     assert priority == "high"
-    assert needs_browser is True
     assert run_id is not None
     assert trigger == "scheduled"
 
@@ -143,14 +140,12 @@ async def test_scheduler_assigns_distinct_run_ids_per_completed_trigger(client, 
 
     async def capture_enqueue(
         job_id: str,
-        config_yaml: str,
         priority: str = "normal",
-        needs_browser: bool = False,
         *,
         run_id: str | None = None,
         trigger: str = "adhoc",
     ):
-        del job_id, config_yaml, priority, needs_browser, trigger
+        del job_id, priority, trigger
         run_ids.append(run_id)
 
     monkeypatch.setattr(pool, "enqueue", capture_enqueue)

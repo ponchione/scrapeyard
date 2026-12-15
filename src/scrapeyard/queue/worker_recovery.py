@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -31,121 +33,134 @@ logger = logging.getLogger(__name__)
 _OWNER_FINALIZED_STATUSES = frozenset({JobStatus.complete, JobStatus.partial})
 
 
+@dataclass(slots=True)
+class RunRecovery:
+    """Shared worker dependencies and run identity for recovery paths."""
+
+    job_id: str
+    run_id: str | None
+    context: JobExecutionContext | None
+    heartbeat: RunHeartbeat | None
+    job_store: JobStore
+    result_store: ResultStore
+    error_store: ErrorStore
+    webhook_dispatcher: WebhookNotifier | None
+    now_fn: Callable[[], datetime] = utc_now
+
+
 def exception_detail(exc: Exception) -> str:
     detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
     return redact_userinfo_in_text(detail)
 
 
-def heartbeat_cutoff(
-    context: JobExecutionContext | None,
-    *,
-    now_fn: Callable[[], datetime] = utc_now,
-) -> datetime | None:
-    if context is None:
-        return None
-    return now_fn() - timedelta(
+def heartbeat_cutoff(context: JobExecutionContext, now: datetime) -> datetime:
+    return now - timedelta(
         seconds=context.settings.workers_running_heartbeat_timeout_seconds
     )
 
 
-async def error_count_snapshot(
-    error_store: ErrorStore,
-    *,
-    job_id: str,
-    run_id: str | None,
-) -> int:
-    if run_id is None:
+async def error_count_snapshot(recovery: RunRecovery) -> int:
+    if recovery.run_id is None:
         return 0
     try:
-        return await error_store.count_errors_for_run(run_id)
+        return await recovery.error_store.count_errors_for_run(recovery.run_id)
     except Exception as exc:
         logger.warning(
             "Terminal error-count snapshot unavailable "
             "job_id=%s run_id=%s terminal_status=%s "
             "recovery_action=use_zero_error_count error_type=%s",
-            job_id,
-            run_id,
+            recovery.job_id,
+            recovery.run_id,
             JobStatus.failed.value,
             type(exc).__name__,
         )
         return 0
 
 
-def failed_webhook_delivery(
+async def finalize_owned_terminal_run(
     *,
-    context: JobExecutionContext | None,
-    job_id: str,
-    run_id: str | None,
+    context: JobExecutionContext,
+    job_store: JobStore,
+    status: JobStatus,
+    record_count: int,
     error_count: int,
-    failed_at: datetime,
+    completed_at: datetime,
+    result_path: str | None,
+    result_count: int | None,
+    before_finalize: Callable[[], None] | None = None,
 ) -> WebhookDeliveryCreate | None:
-    if context is None or run_id is None:
-        return None
-    return build_terminal_webhook_delivery(
+    """Persist terminal run status and durable webhook intent under ownership CAS."""
+    webhook_delivery = build_terminal_webhook_delivery(
         config=context.config,
         config_hash=context.config_hash,
-        job_id=job_id,
-        status=JobStatus.failed,
-        run_id=run_id,
-        result_path=None,
-        result_count=0,
+        job_id=context.job_id,
+        status=status,
+        run_id=context.run_id,
+        result_path=result_path,
+        result_count=result_count,
         error_count=error_count,
         started_at=context.started_at,
-        completed_at=failed_at,
+        completed_at=completed_at,
     )
+    if before_finalize is not None:
+        before_finalize()
+    context.finalized_completed_at = completed_at
+    await job_store.finalize_owned_run(
+        context.job_id,
+        context.run_id,
+        status.value,
+        record_count,
+        error_count,
+        completed_at,
+        heartbeat_cutoff(context, completed_at),
+        webhook_delivery=webhook_delivery,
+    )
+    context.committed_status = status.value
+    return webhook_delivery
 
 
-async def run_finalized_by_owner(
-    job_store: JobStore,
-    job_id: str,
-    run_id: str,
-    context: JobExecutionContext | None,
-) -> bool:
+async def run_finalized_by_owner(recovery: RunRecovery, run_id: str) -> bool:
     """Whether this run's own finalization committed despite the caller's error."""
     try:
-        run = await job_store.get_job_run(job_id, run_id)
+        run = await recovery.job_store.get_job_run(recovery.job_id, run_id)
     except Exception as exc:
         logger.warning(
             "Run status unavailable before discarding result artifact "
             "job_id=%s run_id=%s error_type=%s",
-            job_id,
+            recovery.job_id,
             run_id,
             type(exc).__name__,
         )
         return False
     if run is None:
         return False
-    owner_completed_at = None if context is None else context.finalization.completed_at
+    owner_completed_at = (
+        None if recovery.context is None else recovery.context.finalized_completed_at
+    )
     return run.status in _OWNER_FINALIZED_STATUSES or (
         owner_completed_at is not None and run.completed_at == owner_completed_at
     )
 
 
-async def discard_unowned_result(
-    result_store: ResultStore,
-    job_id: str,
-    run_id: str | None,
-    *,
-    job_store: JobStore,
-    context: JobExecutionContext | None,
-) -> None:
+async def discard_unowned_result(recovery: RunRecovery) -> None:
+    run_id = recovery.run_id
     if run_id is None:
         return
-    if await run_finalized_by_owner(job_store, job_id, run_id, context):
+    if await run_finalized_by_owner(recovery, run_id):
         logger.warning(
             "Kept result artifact of a run finalized before the worker stopped "
             "job_id=%s run_id=%s",
-            job_id,
+            recovery.job_id,
             run_id,
         )
         return
     try:
-        deleted = await result_store.delete_result(job_id, run_id)
+        deleted = await recovery.result_store.delete_result(recovery.job_id, run_id)
     except Exception as exc:
         logger.error(
             "Failed to discard unowned result artifact job_id=%s run_id=%s "
             "error_type=%s",
-            job_id,
+            recovery.job_id,
             run_id,
             type(exc).__name__,
         )
@@ -153,213 +168,142 @@ async def discard_unowned_result(
         if deleted:
             logger.warning(
                 "Discarded result artifact after ownership loss job_id=%s run_id=%s",
-                job_id,
+                recovery.job_id,
                 run_id,
             )
 
 
-async def handle_execution_crash(
-    *,
-    context: JobExecutionContext | None,
-    job_id: str,
-    run_id: str | None,
-    job_store: JobStore,
-    error_store: ErrorStore,
-    webhook_dispatcher: WebhookNotifier | None,
-    now_fn: Callable[[], datetime] = utc_now,
-) -> bool:
-    failed_at = now_fn()
-    error_count = await error_count_snapshot(
-        error_store,
-        job_id=job_id,
-        run_id=run_id,
-    )
-    delivery = failed_webhook_delivery(
-        context=context,
-        job_id=job_id,
-        run_id=run_id,
-        error_count=error_count,
-        failed_at=failed_at,
+async def handle_execution_crash(recovery: RunRecovery) -> bool:
+    failed_at = recovery.now_fn()
+    error_count = await error_count_snapshot(recovery)
+    context = recovery.context
+    delivery = (
+        None
+        if context is None or recovery.run_id is None
+        else build_terminal_webhook_delivery(
+            config=context.config,
+            config_hash=context.config_hash,
+            job_id=recovery.job_id,
+            status=JobStatus.failed,
+            run_id=recovery.run_id,
+            result_path=None,
+            result_count=0,
+            error_count=error_count,
+            started_at=context.started_at,
+            completed_at=failed_at,
+        )
     )
     committed = await handle_crash(
-        job_id,
-        run_id,
-        job_store,
+        recovery.job_id,
+        recovery.run_id,
+        recovery.job_store,
         failed_at=failed_at,
-        heartbeat_cutoff=heartbeat_cutoff(context, now_fn=now_fn),
+        heartbeat_cutoff=None if context is None else heartbeat_cutoff(context, failed_at),
         error_count=error_count,
         webhook_delivery=delivery,
     )
-    if committed and context is not None:
-        context.finalization.committed_status = JobStatus.failed.value
+    if committed:
+        if context is not None:
+            context.committed_status = JobStatus.failed.value
         await dispatch_webhook(
-            webhook_dispatcher=webhook_dispatcher,
-            config=context.config,
+            webhook_dispatcher=recovery.webhook_dispatcher,
             delivery=delivery,
         )
     return committed
 
 
 async def handle_budget_stop(
-    *,
-    job_id: str,
-    run_id: str | None,
-    context: JobExecutionContext | None,
-    heartbeat: RunHeartbeat | None,
-    job_store: JobStore,
-    result_store: ResultStore,
-    error_store: ErrorStore,
-    webhook_dispatcher: WebhookNotifier | None,
+    recovery: RunRecovery,
     error: BudgetExceeded,
-    now_fn: Callable[[], datetime] = utc_now,
 ) -> bool:
     """Fail a run that hit a hard run limit, falling back to crash handling."""
+    context = recovery.context
     if context is None:
         logger.error(
-            "Run budget exceeded before context load job_id=%s run_id=%s "
-            "limit_name=%s configured_limit=%s observed_amount=%s",
-            job_id,
-            run_id,
+            "Budget limit exceeded without execution context "
+            "job_id=%s run_id=%s limit_name=%s configured_limit=%s observed_amount=%s",
+            recovery.job_id,
+            recovery.run_id,
             error.limit_name.value,
             error.configured_limit,
             error.observed_amount,
         )
-        return await handle_execution_crash(
-            context=None,
-            job_id=job_id,
-            run_id=run_id,
-            job_store=job_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-            now_fn=now_fn,
-        )
+        return await handle_execution_crash(recovery)
     try:
-        return await handle_budget_exhaustion(
-            context=context,
-            job_id=job_id,
-            run_id=context.run_id,
-            error=error,
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-            heartbeat=heartbeat,
-            now_fn=now_fn,
-        )
+        return await handle_budget_exhaustion(recovery, context, error)
     except Exception as handler_exc:
-        if heartbeat is not None:
-            await heartbeat.stop()
+        if recovery.heartbeat is not None:
+            await recovery.heartbeat.stop()
         logger.error(
             "Budget failure handling crashed job_id=%s run_id=%s error_type=%s",
-            job_id,
+            recovery.job_id,
             context.run_id,
             type(handler_exc).__name__,
         )
-        await discard_unowned_result(
-            result_store, job_id, context.run_id, job_store=job_store, context=context
-        )
-        return await handle_execution_crash(
-            context=context,
-            job_id=job_id,
-            run_id=context.run_id,
-            job_store=job_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-            now_fn=now_fn,
-        )
+        await discard_unowned_result(recovery)
+        return await handle_execution_crash(recovery)
 
 
-async def handle_worker_cancellation(
-    *,
-    job_id: str,
-    run_id: str | None,
-    context: JobExecutionContext | None,
-    heartbeat: RunHeartbeat | None,
-    job_store: JobStore,
-    result_store: ResultStore,
-    error_store: ErrorStore,
-    webhook_dispatcher: WebhookNotifier | None,
-    now_fn: Callable[[], datetime] = utc_now,
-) -> bool:
+async def handle_worker_cancellation(recovery: RunRecovery) -> bool:
     """Record the outcome of a cancelled run; return whether to propagate cancellation."""
+    heartbeat = recovery.heartbeat
     lease_lost = heartbeat is not None and heartbeat.ownership_lost
     if heartbeat is not None:
         await heartbeat.stop()
     if lease_lost:
         logger.error(
             "Stopping scrape after heartbeat lease loss job_id=%s run_id=%s reason=%s",
-            job_id,
-            run_id,
+            recovery.job_id,
+            recovery.run_id,
             heartbeat.lost_reason if heartbeat is not None else None,
         )
-        await discard_unowned_result(
-            result_store, job_id, run_id, job_store=job_store, context=context
-        )
+        await discard_unowned_result(recovery)
         return False
     active = False
-    if run_id is not None:
+    if recovery.run_id is not None:
         try:
-            active = await job_store.run_is_active(job_id, run_id)
+            active = await recovery.job_store.run_is_active(recovery.job_id, recovery.run_id)
         except Exception as exc:
             logger.warning(
                 "Cancellation ownership check unavailable job_id=%s run_id=%s "
                 "cancellation_phase=worker_cancel_handler error_type=%s",
-                job_id,
-                run_id,
+                recovery.job_id,
+                recovery.run_id,
                 type(exc).__name__,
             )
             active = True
-    logger.warning("scrape_task cancelled for job_id=%s run_id=%s", job_id, run_id)
-    await discard_unowned_result(
-        result_store, job_id, run_id, job_store=job_store, context=context
+    logger.warning(
+        "scrape_task cancelled for job_id=%s run_id=%s",
+        recovery.job_id,
+        recovery.run_id,
     )
+    await discard_unowned_result(recovery)
     if not active:
         logger.info(
             "Cooperative worker cancellation completed job_id=%s run_id=%s "
             "cancellation_checkpoint=task_cancel_handler "
             "recovery_action=skip_failed_finalization",
-            job_id,
-            run_id,
+            recovery.job_id,
+            recovery.run_id,
         )
         return True
-    recovery = asyncio.create_task(
-        handle_execution_crash(
-            context=context,
-            job_id=job_id,
-            run_id=run_id,
-            job_store=job_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-            now_fn=now_fn,
-        )
-    )
-    try:
-        await await_cleanup(recovery)
-    except asyncio.CancelledError:
-        pass
+    with suppress(asyncio.CancelledError):
+        await await_cleanup(handle_execution_crash(recovery))
     return True
 
 
 async def handle_budget_exhaustion(
-    *,
+    recovery: RunRecovery,
     context: JobExecutionContext,
-    job_id: str,
-    run_id: str,
     error: BudgetExceeded,
-    job_store: JobStore,
-    result_store: ResultStore,
-    error_store: ErrorStore,
-    webhook_dispatcher: WebhookNotifier | None,
-    heartbeat: RunHeartbeat | None,
-    now_fn: Callable[[], datetime] = utc_now,
 ) -> bool:
     """Persist a controlled, queryable failed outcome for any hard run limit."""
+    job_id = recovery.job_id
+    run_id = context.run_id
     try:
         await context.activity.checkpoint("before_budget_failure_persistence")
     except RunOwnershipError:
-        await discard_unowned_result(
-            result_store, job_id, run_id, job_store=job_store, context=context
-        )
+        await discard_unowned_result(recovery)
         return False
     details = BudgetErrorDetails(
         limit_name=error.limit_name.value,
@@ -391,11 +335,9 @@ async def handle_budget_exhaustion(
     )
     try:
         await context.activity.checkpoint("before_budget_error_flush")
-        await error_store.log_error(budget_record)
+        await recovery.error_store.log_error(budget_record)
     except RunOwnershipError:
-        await discard_unowned_result(
-            result_store, job_id, run_id, job_store=job_store, context=context
-        )
+        await discard_unowned_result(recovery)
         return False
     except Exception as exc:
         logger.error(
@@ -405,7 +347,7 @@ async def handle_budget_exhaustion(
             type(exc).__name__,
         )
 
-    completed_at = now_fn()
+    completed_at = recovery.now_fn()
     output_data: dict[str, Any] = {
         "project": context.config.project,
         "name": context.config.name,
@@ -426,7 +368,7 @@ async def handle_budget_exhaustion(
             job_id=job_id,
             run_id=run_id,
             config_hash=context.config_hash,
-            result_store=result_store,
+            result_store=recovery.result_store,
             output_data=output_data,
             final_status=JobStatus.failed,
             record_count=0,
@@ -434,9 +376,7 @@ async def handle_budget_exhaustion(
         )
         await context.activity.checkpoint("after_budget_result_persistence")
     except RunOwnershipError:
-        await discard_unowned_result(
-            result_store, job_id, run_id, job_store=job_store, context=context
-        )
+        await discard_unowned_result(recovery)
         return False
     except Exception as exc:
         logger.error(
@@ -447,84 +387,38 @@ async def handle_budget_exhaustion(
             type(exc).__name__,
         )
 
-    if heartbeat is not None:
+    if recovery.heartbeat is not None:
         try:
-            heartbeat.ensure_owned()
+            recovery.heartbeat.ensure_owned()
         except RunHeartbeatLeaseLost:
-            await heartbeat.stop()
-            await discard_unowned_result(
-                result_store, job_id, run_id, job_store=job_store, context=context
-            )
+            await recovery.heartbeat.stop()
+            await discard_unowned_result(recovery)
             return False
-        await heartbeat.stop()
+        await recovery.heartbeat.stop()
 
-    error_count = await error_count_snapshot(
-        error_store,
-        job_id=job_id,
-        run_id=run_id,
-    )
-    webhook_delivery = build_terminal_webhook_delivery(
-        config=context.config,
-        config_hash=context.config_hash,
-        job_id=job_id,
-        status=JobStatus.failed,
-        run_id=run_id,
-        result_path=save_meta.file_path if save_meta is not None else None,
-        result_count=save_meta.record_count if save_meta is not None else 0,
-        error_count=error_count,
-        started_at=context.started_at,
-        completed_at=completed_at,
-    )
+    error_count = await error_count_snapshot(recovery)
     try:
-        context.finalization.completed_at = completed_at
-        await job_store.finalize_owned_run(
-            job_id,
-            run_id,
-            JobStatus.failed.value,
-            0,
-            error_count,
-            completed_at,
-            completed_at
-            - timedelta(
-                seconds=context.settings.workers_running_heartbeat_timeout_seconds
-            ),
-            webhook_delivery=webhook_delivery,
+        webhook_delivery = await finalize_owned_terminal_run(
+            context=context,
+            job_store=recovery.job_store,
+            status=JobStatus.failed,
+            record_count=0,
+            error_count=error_count,
+            completed_at=completed_at,
+            result_path=save_meta.file_path if save_meta is not None else None,
+            result_count=save_meta.record_count if save_meta is not None else 0,
         )
-        context.finalization.committed_status = JobStatus.failed.value
     except RunOwnershipError:
         logger.info(
             "Budget finalization rejected job_id=%s run_id=%s ownership_outcome=lost",
             job_id,
             run_id,
         )
-        await discard_unowned_result(
-            result_store, job_id, run_id, job_store=job_store, context=context
-        )
+        await discard_unowned_result(recovery)
         return False
-    except Exception as exc:
-        logger.error(
-            "Failed to finalize terminal budget status job_id=%s run_id=%s "
-            "error_type=%s",
-            job_id,
-            run_id,
-            type(exc).__name__,
-        )
-        await discard_unowned_result(
-            result_store, job_id, run_id, job_store=job_store, context=context
-        )
-        return await handle_execution_crash(
-            context=context,
-            job_id=job_id,
-            run_id=run_id,
-            job_store=job_store,
-            error_store=error_store,
-            webhook_dispatcher=webhook_dispatcher,
-            now_fn=now_fn,
-        )
 
     await dispatch_webhook(
-        webhook_dispatcher=webhook_dispatcher,
-        config=context.config,
+        webhook_dispatcher=recovery.webhook_dispatcher,
         delivery=webhook_delivery,
     )
     return True

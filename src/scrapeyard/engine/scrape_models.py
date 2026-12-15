@@ -25,6 +25,20 @@ def drop_self_reference(page: object) -> None:
         delattr(page, "adaptor")
 
 
+def build_html_response(html: str, response_kwargs: dict[str, Any]) -> Response:
+    """Construct a Scrapling Response from HTML without redundant UTF-8 encoding."""
+    from scrapling.engines.toolbelt.custom import Response
+
+    response = Response(text=html, body=b"", **response_kwargs)
+    drop_self_reference(response)
+    return response
+
+
+def utf8_byte_length(text: str) -> int:
+    """Return the UTF-8 byte length of *text* without copying ASCII strings."""
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
+
+
 class TargetStatus(str, Enum):
     """Possible states of a single target scrape attempt."""
 
@@ -32,7 +46,7 @@ class TargetStatus(str, Enum):
     failed = "failed"
 
 
-@dataclass
+@dataclass(slots=True)
 class TargetResult:
     """Result of scraping a single target URL."""
 
@@ -69,13 +83,13 @@ class TargetResult:
         return TargetStatus(self.status).value
 
 
-@dataclass
+@dataclass(slots=True)
 class FetchOutcome:
     page: object
     debug: dict[str, Any]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClickPaginationSpec:
     """Click-pagination instructions for one live browser fetch."""
 
@@ -86,7 +100,7 @@ class ClickPaginationSpec:
     max_pages: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClickSnapshot:
     """One rendered click-pagination page, kept as compressed HTML until extraction.
 
@@ -110,14 +124,11 @@ class ClickSnapshot:
     @contextmanager
     def parsed(self) -> Iterator[Response]:
         """Parse the page, and free its tree on exit rather than at a later GC pass."""
-        from scrapling.engines.toolbelt.custom import Response
-
-        response = Response(text=self.html, body=b"", **self.response_kwargs)
-        drop_self_reference(response)
+        response = build_html_response(self.html, self.response_kwargs)
         yield response
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClickPaginationResult:
     """Rendered follow-on pages captured by clicking the next element."""
 

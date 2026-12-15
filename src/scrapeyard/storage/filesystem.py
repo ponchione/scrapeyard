@@ -8,13 +8,13 @@ import os
 import shutil
 import stat
 import uuid
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, BinaryIO, TypeVar
 
 from scrapeyard.common.async_tools import shield
-from scrapeyard.common.json_encoding import compact_json_bytes, iter_json_bytes
+from scrapeyard.common.json_encoding import iter_json_bytes
 
 T = TypeVar("T")
 _READ_CHUNK_SIZE = 64 * 1024
@@ -50,22 +50,14 @@ def ensure_directory(path: str | Path) -> None:
     Path(path).mkdir(parents=True, exist_ok=True)
 
 
-def serialize_json_bytes(data: Any) -> bytes:
-    """Serialize using the exact compact representation persisted on disk."""
-    return compact_json_bytes(data)
-
-
-def write_bytes_file(path: str | Path, payload: bytes) -> None:
-    """Atomically write *payload* to *path* through a sibling temp file.
-
-    A crash or ``ENOSPC`` mid-write leaves the target either unchanged or
-    fully valid. The temporary file is removed on every exception path.
-    """
+@contextmanager
+def _atomic_temp_write(path: str | Path) -> Iterator[BinaryIO]:
+    """Yield a sibling temp file, then fsync, atomically replace, and fsync dir."""
     target = Path(path)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         with open(tmp, "wb") as fh:
-            fh.write(payload)
+            yield fh
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, target)
@@ -77,6 +69,16 @@ def write_bytes_file(path: str | Path, payload: bytes) -> None:
     finally:
         with suppress(FileNotFoundError):
             tmp.unlink()
+
+
+def write_bytes_file(path: str | Path, payload: bytes) -> None:
+    """Atomically write *payload* to *path* through a sibling temp file.
+
+    A crash or ``ENOSPC`` mid-write leaves the target either unchanged or
+    fully valid. The temporary file is removed on every exception path.
+    """
+    with _atomic_temp_write(path) as fh:
+        fh.write(payload)
 
 
 def write_json_file_bounded(
@@ -94,33 +96,19 @@ def write_json_file_bounded(
 
     if max_bytes < 0:
         raise ValueError("max_bytes must not be negative")
-    target = Path(path)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     serialized_bytes = 0
-    try:
-        with open(tmp, "wb") as fh:
-            for chunk in iter_json_bytes(data):
-                if checkpoint is not None:
-                    checkpoint()
-                observed = serialized_bytes + len(chunk)
-                if observed > max_bytes:
-                    raise JsonFileSizeLimitExceeded(max_bytes, observed)
-                fh.write(chunk)
-                serialized_bytes = observed
+    with _atomic_temp_write(path) as fh:
+        for chunk in iter_json_bytes(data):
             if checkpoint is not None:
                 checkpoint()
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target)
-        directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-        return serialized_bytes
-    finally:
-        with suppress(FileNotFoundError):
-            tmp.unlink()
+            observed = serialized_bytes + len(chunk)
+            if observed > max_bytes:
+                raise JsonFileSizeLimitExceeded(max_bytes, observed)
+            fh.write(chunk)
+            serialized_bytes = observed
+        if checkpoint is not None:
+            checkpoint()
+    return serialized_bytes
 
 
 async def cleanup_safe_to_thread(

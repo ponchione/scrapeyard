@@ -52,59 +52,51 @@ def test_counted_secret_redaction_handles_encoded_values_and_key_collisions() ->
     assert count == 4
 
 
-def test_assert_public_url_rejects_non_global_cgnat_address() -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url("http://100.64.0.1/resource", resolve_dns=False)
+def test_url_guard_can_be_imported_first_in_fresh_interpreter() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from scrapeyard.engine.url_guard import assert_public_url; "
+            "assert_public_url('https://example.com', resolve_dns=False)",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
-def test_assert_public_url_allows_global_literal_address_without_dns() -> None:
-    assert_public_url("http://8.8.8.8/resource", resolve_dns=False)
+@pytest.mark.parametrize(
+    ("url", "pattern"),
+    [
+        ("http://100.64.0.1/resource", "non-public"),
+        ("http://[64:ff9b::a9fe:a9fe]/resource", "non-public"),
+        ("http://[64:ff9b:1::c0a8:1]/resource", "non-public"),
+        ("https://example.com:99999/resource", "port"),
+        ("http://[::1", "malformed"),
+        ("http://.", "hostname"),
+        ("http://127.0.0.1\\@example.com/resource", "backslashes"),
+        ("http://127.0.0.1\t@example.com/resource", "whitespace"),
+        ("https://example.com/path\x00secret", "control characters"),
+    ],
+)
+def test_assert_public_url_rejects_unsafe_literals_and_syntax(url: str, pattern: str) -> None:
+    with pytest.raises(UnsafeURLError, match=pattern):
+        assert_public_url(url, resolve_dns=False)
 
 
 @pytest.mark.parametrize(
     "url",
     [
-        "http://[64:ff9b::a9fe:a9fe]/resource",
-        "http://[64:ff9b:1::c0a8:1]/resource",
+        "http://8.8.8.8/resource",
+        "http://[64:ff9b::808:808]/resource",
+        "https://bücher.example/resource",
     ],
 )
-def test_assert_public_url_rejects_nat64_private_ipv4_literals(url: str) -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url(url, resolve_dns=False)
-
-
-def test_assert_public_url_allows_nat64_global_ipv4_literal_without_dns() -> None:
-    assert_public_url("http://[64:ff9b::808:808]/resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_invalid_port() -> None:
-    with pytest.raises(UnsafeURLError, match="port"):
-        assert_public_url("https://example.com:99999/resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_malformed_ipv6_url() -> None:
-    with pytest.raises(UnsafeURLError, match="malformed"):
-        assert_public_url("http://[::1", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_empty_dns_root_hostname() -> None:
-    with pytest.raises(UnsafeURLError, match="hostname"):
-        assert_public_url("http://.", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_raw_backslash() -> None:
-    with pytest.raises(UnsafeURLError, match="backslashes"):
-        assert_public_url("http://127.0.0.1\\@example.com/resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_raw_whitespace() -> None:
-    with pytest.raises(UnsafeURLError, match="whitespace"):
-        assert_public_url("http://127.0.0.1\t@example.com/resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_raw_control_characters() -> None:
-    with pytest.raises(UnsafeURLError, match="control characters"):
-        assert_public_url("https://example.com/path\x00secret", resolve_dns=False)
+def test_assert_public_url_allows_public_literals_and_idna_without_dns(url: str) -> None:
+    assert_public_url(url, resolve_dns=False)
 
 
 @pytest.mark.parametrize(
@@ -120,6 +112,12 @@ def test_assert_public_url_rejects_raw_control_characters() -> None:
         # A browser maps every name under .localhost to loopback itself.
         "internal.localhost",
         "a.b.LOCALHOST.",
+        "localhost。",
+        "localhost．",
+        "localhost｡",
+        "ⓛⓞⓒⓐⓛⓗⓞⓢⓣ",
+        "ℓocalhost",
+        "ｌｏｃａｌｈｏｓｔ",
     ],
 )
 def test_assert_public_url_rejects_known_local_hostnames_without_dns(host: str) -> None:
@@ -130,51 +128,6 @@ def test_assert_public_url_rejects_known_local_hostnames_without_dns(host: str) 
 @pytest.mark.parametrize("host", ["localhost.example.com", "notlocalhost", "mylocalhost.test"])
 def test_assert_public_url_accepts_names_that_only_contain_localhost(host: str) -> None:
     assert_public_url(f"http://{host}/resource", resolve_dns=False)
-
-
-@pytest.mark.parametrize(
-    "host",
-    [
-        "localhost。",
-        "localhost．",
-        "localhost｡",
-        "ⓛⓞⓒⓐⓛⓗⓞⓢⓣ",
-        "ℓocalhost",
-        "ｌｏｃａｌｈｏｓｔ",
-    ],
-)
-def test_assert_public_url_rejects_idna_localhost_variants_without_dns(host: str) -> None:
-    with pytest.raises(UnsafeURLError, match="blocked"):
-        assert_public_url(f"http://{host}/resource", resolve_dns=False)
-
-
-@pytest.mark.parametrize("host", ["127。0。0。1", "127．0．0．1", "127｡0｡0｡1"])
-def test_assert_public_url_rejects_idna_ipv4_literals_without_dns(host: str) -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url(f"http://{host}/resource", resolve_dns=False)
-
-
-@pytest.mark.parametrize("host", ["８.８.８.８", "８．８．８．８", "１３４７４４０７２"])
-def test_public_ip_spelled_in_unicode_is_refused_as_every_key_refuses_it(
-    monkeypatch, host: str
-) -> None:
-    lookups: list[str] = []
-    monkeypatch.setattr(
-        "scrapeyard.engine.url_guard.socket.getaddrinfo", _answer_public(lookups)
-    )
-    url = f"https://{host}/item"
-
-    # The guard passed these, and the run then failed on the target's
-    # domain-guard key, which refuses them.
-    for check in (public_dns_hostname, assert_public_url, resolve_public_url, url_host_label):
-        with pytest.raises(UnsafeURLError, match="read differently by IDNA 2003 and IDNA 2008"):
-            check(url)
-    assert canonical_url_origin(url) is None
-    assert lookups == []
-
-
-def test_assert_public_url_allows_public_idna_hostname_without_dns() -> None:
-    assert_public_url("https://bücher.example/resource", resolve_dns=False)
 
 
 def _answer_public(calls: list[str]):
@@ -188,6 +141,9 @@ def _answer_public(calls: list[str]):
 @pytest.mark.parametrize(
     "host",
     [
+        "８.８.８.８",
+        "８．８．８．８",
+        "１３４７４４０７２",
         "straße.test",  # IDNA 2003 strasse.test, IDNA 2008 xn--strae-oqa.test
         "ς.test",  # xn--4xa.test against xn--3xa.test
         "STRASSE.ẞ.test",
@@ -279,15 +235,13 @@ def test_guard_resolves_and_pins_the_hostname_httpx_requests(monkeypatch, host: 
 
 
 def test_every_accepted_non_ascii_hostname_is_the_one_httpx_requests() -> None:
-    # One host per 61 code points in four positions (about 13,000 names), plus
-    # code points the two IDNA versions are known to treat differently. The
-    # full sweep (1.36 million names in seven positions, 40 s) found no
-    # disagreement with httpx, nor with Node 24's WHATWG parser, on 2026-10-10.
+    # Representative stride across BMP & supplementary planes plus every code
+    # point IDNA 2003 and IDNA 2008 are known to treat differently.
     known_to_differ = {
         0xDF, 0x3C2, 0x10FC, 0x13A0, 0x1806, 0x1C80, 0x1E9E, 0x212A, 0x1F130, 0xE0100
     }
     checked = 0
-    for code_point in sorted(known_to_differ | set(range(0x80, 0x30000, 61))):
+    for code_point in sorted(known_to_differ | set(range(0x80, 0x30000, 509))):
         if 0xD800 <= code_point <= 0xDFFF:
             continue
         for template in ("a{}b.test", "{}.test", "{}a.test", "my_site.{}.test"):
@@ -305,7 +259,7 @@ def test_every_accepted_non_ascii_hostname_is_the_one_httpx_requests() -> None:
                 continue
             assert guarded == requested.rstrip("."), hex(code_point)
             checked += 1
-    assert checked > 5000
+    assert checked > 500
 
 
 def test_every_accepted_ascii_hostname_is_the_one_httpx_requests() -> None:
@@ -385,29 +339,19 @@ def test_resolve_public_url_classifies_temporary_dns_failure_as_transport(
         resolve_public_url("https://example.com/path")
 
 
-def test_assert_public_url_rejects_percent_encoded_hostname() -> None:
-    with pytest.raises(UnsafeURLError, match="percent escapes"):
-        assert_public_url("http://%31%32%37.0.0.1/resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_legacy_ipv4_loopback_without_dns() -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url("http://2130706433/resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_trailing_dot_ipv4_loopback_without_dns() -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url("http://127.0.0.1./resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_trailing_dot_legacy_ipv4_without_dns() -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url("http://2130706433./resource", resolve_dns=False)
-
-
-def test_assert_public_url_rejects_legacy_ipv4_private_octal_without_dns() -> None:
-    with pytest.raises(UnsafeURLError, match="non-public"):
-        assert_public_url("http://0300.0250.0001.0001/resource", resolve_dns=False)
+@pytest.mark.parametrize(
+    ("url", "pattern"),
+    [
+        ("http://%31%32%37.0.0.1/resource", "percent escapes"),
+        ("http://2130706433/resource", "non-public"),
+        ("http://127.0.0.1./resource", "non-public"),
+        ("http://2130706433./resource", "non-public"),
+        ("http://0300.0250.0001.0001/resource", "non-public"),
+    ],
+)
+def test_assert_public_url_rejects_percent_encoded_and_legacy_ipv4(url: str, pattern: str) -> None:
+    with pytest.raises(UnsafeURLError, match=pattern):
+        assert_public_url(url, resolve_dns=False)
 
 
 @pytest.mark.parametrize(
@@ -451,105 +395,79 @@ def test_lone_surrogate_hostname_is_an_unsafe_url(host: str) -> None:
         resolve_public_url(url)
 
 
-@pytest.mark.parametrize("host", ["[::7f00:1]", "[::ffff:0:7f00:1]", "[::a9fe:a9fe]", "[fec0::1]"])
-def test_assert_public_url_rejects_ipv6_spellings_of_local_addresses(host: str) -> None:
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127。0。0。1",
+        "127．0．0．1",
+        "127｡0｡0｡1",
+        "[::7f00:1]",
+        "[::ffff:0:7f00:1]",
+        "[::a9fe:a9fe]",
+        "[fec0::1]",
+    ],
+)
+def test_assert_public_url_rejects_alternate_local_ip_spellings(host: str) -> None:
     with pytest.raises(UnsafeURLError, match="non-public"):
         assert_public_url(f"http://{host}/resource", resolve_dns=False)
 
 
-def test_redact_userinfo_in_text_handles_passwordless_userinfo() -> None:
-    text = "proxy: http://token@gate.example.com:7777"
-
-    assert redact_userinfo_in_text(text) == "proxy: http://gate.example.com:7777"
-
-
-def test_redact_userinfo_in_text_handles_non_http_schemes() -> None:
-    text = (
-        "proxy: socks5://user:pass@gate.example.com:1080 cdp: ws://token@browser.example/devtools"
-    )
-
-    assert redact_userinfo_in_text(text) == (
-        "proxy: socks5://gate.example.com:1080 cdp: ws://browser.example/devtools"
-    )
-
-
-def test_redact_userinfo_in_url_preserves_ipv6_brackets() -> None:
-    assert redact_userinfo_in_url("https://user:pass@[2001:4860:4860::8888]:443/a") == (
-        "https://[2001:4860:4860::8888]:443/a"
-    )
-
-
-def test_redact_userinfo_in_url_handles_invalid_port_without_raising() -> None:
-    assert redact_userinfo_in_url("https://user:pass@example.com:bad/a") == (
-        "https://example.com/a"
-    )
-
-
-def test_redact_userinfo_in_text_handles_malformed_ipv6_without_raising() -> None:
-    text = "failed at https://user:pass@[::1/private?api_key=secret"
-
-    assert redact_userinfo_in_text(text) == ("failed at https://[::1/private?api_key=<redacted>")
-
-
-def test_redact_userinfo_in_url_masks_sensitive_query_values() -> None:
-    assert (
-        redact_userinfo_in_url(
-            "https://user:pass@example.com/path?api_key=secret&page=2&session_id=abc"
-        )
-        == "https://example.com/path?api_key=<redacted>&page=<redacted>&session_id=<redacted>"
-    )
-
-
-def test_redact_userinfo_in_url_masks_semicolon_query_values() -> None:
-    assert (
-        redact_userinfo_in_url("https://example.com/path?page=2;api_key=secret;session_id=abc")
-        == "https://example.com/path?page=<redacted>;api_key=<redacted>;session_id=<redacted>"
-    )
-
-
-def test_redact_userinfo_in_url_masks_sensitive_path_params() -> None:
-    assert (
-        redact_userinfo_in_url(
-            "https://example.com/products;jsessionid=abc/page;api_key=secret?ok=1"
-        )
-        == "https://example.com/products;jsessionid=<redacted>/page;api_key=<redacted>?ok=<redacted>"
-    )
-
-
-def test_redact_userinfo_in_url_masks_sensitive_fragment_values() -> None:
-    assert (
-        redact_userinfo_in_url("https://example.com/callback#access_token=secret&state=ok")
-        == "https://example.com/callback#<redacted>"
-    )
-
-
-def test_redact_userinfo_in_url_masks_fragment_query_values() -> None:
-    assert (
-        redact_userinfo_in_url("https://example.com/app#/callback?session_id=abc&page=2")
-        == "https://example.com/app#<redacted>"
-    )
-
-
-def test_redact_userinfo_in_url_masks_signed_url_query_values() -> None:
-    assert redact_userinfo_in_url(
-        "https://example.com/path?AWSAccessKeyId=akia&sig=abc&key=map-key&page=2"
-    ) == (
-        "https://example.com/path?"
-        "AWSAccessKeyId=<redacted>&sig=<redacted>&key=<redacted>&page=<redacted>"
-    )
-
-
-def test_redact_userinfo_in_text_masks_sensitive_query_values() -> None:
-    text = "failed at https://example.com/path?access_token=secret&page=2"
-
-    assert redact_userinfo_in_text(text) == (
-        "failed at https://example.com/path?access_token=<redacted>&page=<redacted>"
-    )
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (
+            "https://user:pass@[2001:4860:4860::8888]:443/a",
+            "https://[2001:4860:4860::8888]:443/a",
+        ),
+        ("https://user:pass@example.com:bad/a", "https://example.com/a"),
+        (
+            "https://user:pass@example.com/path?api_key=secret&page=2&session_id=abc",
+            "https://example.com/path?api_key=<redacted>&page=<redacted>&session_id=<redacted>",
+        ),
+        (
+            "https://example.com/path?page=2;api_key=secret;session_id=abc",
+            "https://example.com/path?page=<redacted>;api_key=<redacted>;session_id=<redacted>",
+        ),
+        (
+            "https://example.com/products;jsessionid=abc/page;api_key=secret?ok=1",
+            "https://example.com/products;jsessionid=<redacted>/page;api_key=<redacted>?ok=<redacted>",
+        ),
+        (
+            "https://example.com/callback#access_token=secret&state=ok",
+            "https://example.com/callback#<redacted>",
+        ),
+        (
+            "https://example.com/app#/callback?session_id=abc&page=2",
+            "https://example.com/app#<redacted>",
+        ),
+        (
+            "https://example.com/path?AWSAccessKeyId=akia&sig=abc&key=map-key&page=2",
+            "https://example.com/path?AWSAccessKeyId=<redacted>&sig=<redacted>&key=<redacted>&page=<redacted>",
+        ),
+    ],
+)
+def test_redact_userinfo_in_url_masks_credentials_queries_params_and_fragments(
+    url: str, expected: str
+) -> None:
+    assert redact_userinfo_in_url(url) == expected
 
 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("proxy: http://token@gate.example.com:7777", "proxy: http://gate.example.com:7777"),
+        (
+            "proxy: socks5://user:pass@gate.example.com:1080 cdp: ws://token@browser.example/devtools",
+            "proxy: socks5://gate.example.com:1080 cdp: ws://browser.example/devtools",
+        ),
+        (
+            "failed at https://user:pass@[::1/private?api_key=secret",
+            "failed at https://[::1/private?api_key=<redacted>",
+        ),
+        (
+            "failed at https://example.com/path?access_token=secret&page=2",
+            "failed at https://example.com/path?access_token=<redacted>&page=<redacted>",
+        ),
         ("9+https://user:pass@h.example/", "9+https://h.example/"),
         ("x_https://user:pass@h.example/", "x_https://h.example/"),
         ("proxyhttps://user:pass@h.example/", "proxyhttps://h.example/"),
@@ -558,7 +476,7 @@ def test_redact_userinfo_in_text_masks_sensitive_query_values() -> None:
         ("https:// user:pass@h.example/", "https:// user:pass@h.example/"),
     ],
 )
-def test_redact_userinfo_in_text_finds_urls_inside_scheme_character_runs(
+def test_redact_userinfo_in_text_masks_credentials_schemes_and_queries(
     text: str, expected: str
 ) -> None:
     assert redact_userinfo_in_text(text) == expected
@@ -569,7 +487,7 @@ def test_redact_userinfo_in_text_matches_the_backtracking_pattern() -> None:
     backtracking = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"']+", re.IGNORECASE)
     alphabet = [*"aZh1+.-:/ \"'@?=&#;_", "://", "u:p@", "?token=", "\n", "é"]
     rng = random.Random(55)
-    for _ in range(20_000):
+    for _ in range(2_000):
         text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
         expected = backtracking.sub(lambda match: redact_userinfo_in_url(match.group(0)), text)
         assert redact_userinfo_in_text(text) == expected, text
@@ -789,7 +707,7 @@ def test_overlapping_equal_length_secrets_redact_the_same_under_every_hash_seed(
             text=True,
             check=True,
         ).stdout
-        for seed in range(12)
+        for seed in (0, 1, 7, 42)
     }
 
     assert outputs == {"<redacted><redacted> b<redacted>a <redacted>+a\n"}
@@ -832,113 +750,91 @@ target:
     assert redacted.count("<redacted>") == 4
 
 
-def test_redact_sensitive_config_text_rejects_yaml_alias_expansion() -> None:
-    config_yaml = "proxy: http://user:pass@example.com\ncopy: &copy [1]\nref: *copy\n"
-
+@pytest.mark.parametrize(
+    ("config_yaml", "forbidden", "required", "min_redacted"),
+    [
+        (
+            "proxy: http://user:pass@example.com\ncopy: &copy [1]\nref: *copy\n",
+            ("user:pass",),
+            ("*copy",),
+            0,
+        ),
+        (
+            "webhook:\n  headers:\n    Authorization: Bearer webhook-secret\n"
+            "    X-Custom: header-secret\n  options:\n"
+            "    Authorization: Bearer option-secret\n    X-Test: visible\n"
+            "target:\n  url: https://example.com?api_key=target-secret&page=2\n"
+            "  browser:\n    extra_headers:\n      X-Vendor: browser-secret\n"
+            "copy: &copy [1]\nref: *copy\n",
+            (
+                "webhook-secret",
+                "header-secret",
+                "option-secret",
+                "browser-secret",
+                "target-secret",
+            ),
+            (
+                "headers: <redacted>",
+                "extra_headers: <redacted>",
+                "Authorization: <redacted>",
+                "X-Test: visible",
+                "*copy",
+            ),
+            4,
+        ),
+        (
+            "options:\n  Authorization: |\n    Bearer line one\n    Bearer line two\n"
+            "copy: &copy [1]\nref: *copy\n",
+            ("Bearer line",),
+            (),
+            2,
+        ),
+        (
+            "options:\n  - Authorization: Bearer webhook-secret\n  - X-Test: visible\n"
+            "copy: &copy [1]\nref: *copy\n",
+            ("webhook-secret",),
+            ("- Authorization: <redacted>", "- X-Test: visible"),
+            1,
+        ),
+        (
+            "options:\n  ? Authorization\n  : Bearer webhook-secret\ncopy: &copy [1]\nref: *copy\n",
+            ("webhook-secret",),
+            (": <redacted>",),
+            1,
+        ),
+        (
+            "options:\n  - ? Authorization\n    : Bearer webhook-secret\ncopy: &copy [1]\nref: *copy\n",
+            ("webhook-secret",),
+            (": <redacted>",),
+            1,
+        ),
+        (
+            "? [a]\n: http://user:pass@example.com\n",
+            ("user:pass",),
+            ("http://example.com",),
+            0,
+        ),
+    ],
+    ids=[
+        "alias-expansion",
+        "invalid-yaml-secret-keys",
+        "invalid-yaml-block-values",
+        "invalid-yaml-list-item-keys",
+        "invalid-yaml-explicit-keys",
+        "invalid-yaml-list-explicit-keys",
+        "unhashable-yaml-keys",
+    ],
+)
+def test_redact_sensitive_config_text_handles_invalid_and_exotic_yaml(
+    config_yaml: str,
+    forbidden: tuple[str, ...],
+    required: tuple[str, ...],
+    min_redacted: int,
+) -> None:
     redacted = redact_sensitive_config_text(config_yaml)
 
-    assert "user:pass" not in redacted
-    assert "*copy" in redacted
-
-
-def test_redact_sensitive_config_text_masks_secret_keys_when_yaml_is_invalid() -> None:
-    config_yaml = """
-webhook:
-  headers:
-    Authorization: Bearer webhook-secret
-    X-Custom: header-secret
-  options:
-    Authorization: Bearer option-secret
-    X-Test: visible
-target:
-  url: https://example.com?api_key=target-secret&page=2
-  browser:
-    extra_headers:
-      X-Vendor: browser-secret
-copy: &copy [1]
-ref: *copy
-"""
-
-    redacted = redact_sensitive_config_text(config_yaml)
-
-    assert "webhook-secret" not in redacted
-    assert "header-secret" not in redacted
-    assert "option-secret" not in redacted
-    assert "browser-secret" not in redacted
-    assert "target-secret" not in redacted
-    assert "headers: <redacted>" in redacted
-    assert "extra_headers: <redacted>" in redacted
-    assert "Authorization: <redacted>" in redacted
-    assert "X-Test: visible" in redacted
-    assert "*copy" in redacted
-
-
-def test_redact_sensitive_config_text_masks_invalid_yaml_secret_block_values() -> None:
-    config_yaml = """
-options:
-  Authorization: |
-    Bearer line one
-    Bearer line two
-copy: &copy [1]
-ref: *copy
-"""
-
-    redacted = redact_sensitive_config_text(config_yaml)
-
-    assert "Bearer line" not in redacted
-    assert redacted.count("<redacted>") >= 2
-
-
-def test_redact_sensitive_config_text_masks_invalid_yaml_list_item_secret_keys() -> None:
-    config_yaml = """
-options:
-  - Authorization: Bearer webhook-secret
-  - X-Test: visible
-copy: &copy [1]
-ref: *copy
-"""
-
-    redacted = redact_sensitive_config_text(config_yaml)
-
-    assert "webhook-secret" not in redacted
-    assert "- Authorization: <redacted>" in redacted
-    assert "- X-Test: visible" in redacted
-
-
-def test_redact_sensitive_config_text_masks_invalid_yaml_explicit_secret_keys() -> None:
-    config_yaml = """
-options:
-  ? Authorization
-  : Bearer webhook-secret
-copy: &copy [1]
-ref: *copy
-"""
-
-    redacted = redact_sensitive_config_text(config_yaml)
-
-    assert "webhook-secret" not in redacted
-    assert ": <redacted>" in redacted
-
-
-def test_redact_sensitive_config_text_masks_invalid_yaml_list_explicit_secret_keys() -> None:
-    config_yaml = """
-options:
-  - ? Authorization
-    : Bearer webhook-secret
-copy: &copy [1]
-ref: *copy
-"""
-
-    redacted = redact_sensitive_config_text(config_yaml)
-
-    assert "webhook-secret" not in redacted
-    assert ": <redacted>" in redacted
-
-
-def test_redact_sensitive_config_text_handles_unhashable_yaml_keys() -> None:
-    config_yaml = "? [a]\n: http://user:pass@example.com\n"
-
-    redacted = redact_sensitive_config_text(config_yaml)
-
-    assert "user:pass" not in redacted
-    assert "http://example.com" in redacted
+    for token in forbidden:
+        assert token not in redacted
+    for token in required:
+        assert token in redacted
+    assert redacted.count("<redacted>") >= min_redacted

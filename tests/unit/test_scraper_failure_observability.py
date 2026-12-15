@@ -118,93 +118,102 @@ async def test_near_limit_detection_work_obeys_deadline_without_blocking_event_l
 
 
 @pytest.mark.asyncio
-async def test_scrape_target_classifies_http_not_found(monkeypatch, tmp_path):
-    async def _raise_fetch_error(*_args, **_kwargs):
-        raise FetchError(404, debug={"page_title": "Not Found", "final_url": "https://example.com/missing"})
+@pytest.mark.parametrize(
+    ("fetcher", "exc", "expected_type", "expected_status", "detail_match", "expected_title"),
+    [
+        (
+            FetcherType.basic,
+            FetchError(
+                404,
+                debug={"page_title": "Not Found", "final_url": "https://example.com/missing"},
+            ),
+            ErrorType.http_not_found,
+            404,
+            None,
+            "Not Found",
+        ),
+        (
+            FetcherType.dynamic,
+            TimeoutError(),
+            ErrorType.navigation_timeout,
+            None,
+            "TimeoutError",
+            None,
+        ),
+        (
+            FetcherType.dynamic,
+            RuntimeError("Executable doesn't exist at /ms-playwright/chromium"),
+            ErrorType.browser_error,
+            None,
+            "Executable doesn't exist",
+            None,
+        ),
+    ],
+    ids=["http-not-found", "navigation-timeout", "browser-error"],
+)
+async def test_scrape_target_classifies_fetch_failures(
+    monkeypatch,
+    tmp_path,
+    fetcher,
+    exc,
+    expected_type,
+    expected_status,
+    detail_match,
+    expected_title,
+):
+    async def _raise(*_args, **_kwargs):
+        raise exc
 
-    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _raise_fetch_error)
+    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _raise)
 
     result = await scrape_target(
-        _target(FetcherType.basic),
+        _target(fetcher),
         adaptive=False,
         retry=RetryConfig(max_attempts=1),
         adaptive_dir=str(tmp_path),
     )
 
     assert result.status == "failed"
-    assert result.error_type == ErrorType.http_not_found
-    assert result.http_status == 404
-    assert result.debug["page_title"] == "Not Found"
+    assert result.error_type == expected_type
+    assert result.http_status == expected_status
+    if detail_match is not None:
+        assert detail_match in (result.error_detail or "")
+    if expected_title is not None:
+        assert result.debug["page_title"] == expected_title
 
 
-@pytest.mark.asyncio
-async def test_scrape_target_classifies_navigation_timeout_for_browser_fetchers(monkeypatch, tmp_path):
-    async def _raise_timeout(*_args, **_kwargs):
-        raise TimeoutError()
-
-    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _raise_timeout)
-
-    result = await scrape_target(
-        _target(FetcherType.dynamic),
-        adaptive=False,
-        retry=RetryConfig(max_attempts=1),
-        adaptive_dir=str(tmp_path),
-    )
-
-    assert result.status == "failed"
-    assert result.error_type == ErrorType.navigation_timeout
-    assert result.http_status is None
-    assert result.error_detail == "TimeoutError"
-
-
-@pytest.mark.asyncio
-async def test_scrape_target_classifies_browser_failures(monkeypatch, tmp_path):
-    async def _raise_browser_error(*_args, **_kwargs):
-        raise RuntimeError("Executable doesn't exist at /ms-playwright/chromium")
-
-    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _raise_browser_error)
-
-    result = await scrape_target(
-        _target(FetcherType.dynamic),
-        adaptive=False,
-        retry=RetryConfig(max_attempts=1),
-        adaptive_dir=str(tmp_path),
-    )
-
-    assert result.status == "failed"
-    assert result.error_type == ErrorType.browser_error
-    assert result.http_status is None
-    assert "Executable doesn't exist" in result.error_detail
-
-
-@pytest.mark.asyncio
-async def test_scrape_target_collects_debug_for_rendered_empty(monkeypatch, tmp_path):
-    page = _FakeNode(
-        text="<html><title>Category</title><main>No products yet</main></html>",
-        css_map={".product-card": [], "h2": [], ".price": []},
-    )
+async def _scrape_with_debug(
+    monkeypatch,
+    tmp_path,
+    *,
+    page: _FakeNode,
+    debug_overrides: dict[str, Any] | None = None,
+):
     page.status = 200
     page.url = "https://example.com/category"
+    debug: dict[str, Any] = {
+        "fetcher": "dynamic",
+        "final_url": "https://example.com/category",
+        "page_title": "Category",
+        "main_document_status": 200,
+        "html_excerpt": "<main>Products</main>",
+        "screenshot_path": None,
+        "console_messages": [],
+        "request_failures": [],
+        "browser_settings": {
+            "timeout_ms": 60000,
+            "disable_resources": True,
+            "network_idle": False,
+        },
+    }
+    if debug_overrides:
+        debug.update(debug_overrides)
 
     async def _return_page(*_args, **_kwargs):
-        return FetchOutcome(
-            page=page,
-            debug={
-                "fetcher": "dynamic",
-                "final_url": "https://example.com/category",
-                "page_title": "Category",
-                "main_document_status": 200,
-                "html_excerpt": "<main>No products yet</main>",
-                "screenshot_path": None,
-                "console_messages": [],
-                "request_failures": [],
-                "browser_settings": {"timeout_ms": 60000, "disable_resources": True, "network_idle": False},
-            },
-        )
+        return FetchOutcome(page=page, debug=debug)
 
     monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _return_page)
-
-    result = await scrape_target(
+    return await scrape_target(
         _target(
             FetcherType.dynamic,
             item_selector=".product-card",
@@ -213,6 +222,20 @@ async def test_scrape_target_collects_debug_for_rendered_empty(monkeypatch, tmp_
         adaptive=False,
         retry=RetryConfig(max_attempts=1),
         adaptive_dir=str(tmp_path),
+    )
+
+
+@pytest.mark.asyncio
+async def test_scrape_target_collects_debug_for_rendered_empty(monkeypatch, tmp_path):
+    page = _FakeNode(
+        text="<html><title>Category</title><main>No products yet</main></html>",
+        css_map={".product-card": [], "h2": [], ".price": []},
+    )
+    result = await _scrape_with_debug(
+        monkeypatch,
+        tmp_path,
+        page=page,
+        debug_overrides={"html_excerpt": "<main>No products yet</main>"},
     )
 
     assert result.status == "success"
@@ -230,36 +253,15 @@ async def test_scrape_target_classifies_akamai_interstitial_as_challenge_page(mo
         text="<html><title>Bass Pro Shops</title><main>Powered and protected by Akamai</main></html>",
         css_map={".product-card": [], "h2": [], ".price": []},
     )
-    page.status = 200
-    page.url = "https://example.com/category"
-
-    async def _return_page(*_args, **_kwargs):
-        return FetchOutcome(
-            page=page,
-            debug={
-                "fetcher": "dynamic",
-                "final_url": "https://example.com/category",
-                "page_title": "Bass Pro Shops",
-                "main_document_status": 200,
-                "html_excerpt": "Powered and protected by Akamai akam-sw.js install script sec-if-cpt-container",
-                "screenshot_path": None,
-                "console_messages": [{"type": "info", "text": "akam-sw.js install script booting"}],
-                "request_failures": [],
-                "browser_settings": {"timeout_ms": 60000, "disable_resources": True, "network_idle": False},
-            },
-        )
-
-    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _return_page)
-
-    result = await scrape_target(
-        _target(
-            FetcherType.dynamic,
-            item_selector=".product-card",
-            selectors={"title": "h2", "price": ".price"},
-        ),
-        adaptive=False,
-        retry=RetryConfig(max_attempts=1),
-        adaptive_dir=str(tmp_path),
+    result = await _scrape_with_debug(
+        monkeypatch,
+        tmp_path,
+        page=page,
+        debug_overrides={
+            "page_title": "Bass Pro Shops",
+            "html_excerpt": "Powered and protected by Akamai akam-sw.js install script sec-if-cpt-container",
+            "console_messages": [{"type": "info", "text": "akam-sw.js install script booting"}],
+        },
     )
 
     assert result.status == "success"
@@ -275,37 +277,7 @@ async def test_scrape_target_classifies_selector_miss_when_items_exist(monkeypat
         text="<html><title>Category</title><main>Products</main></html>",
         css_map={".product-card": [item], "h2": [], ".price": []},
     )
-    page.status = 200
-    page.url = "https://example.com/category"
-
-    async def _return_page(*_args, **_kwargs):
-        return FetchOutcome(
-            page=page,
-            debug={
-                "fetcher": "dynamic",
-                "final_url": "https://example.com/category",
-                "page_title": "Category",
-                "main_document_status": 200,
-                "html_excerpt": "<main>Products</main>",
-                "screenshot_path": None,
-                "console_messages": [],
-                "request_failures": [],
-                "browser_settings": {"timeout_ms": 60000, "disable_resources": True, "network_idle": False},
-            },
-        )
-
-    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _return_page)
-
-    result = await scrape_target(
-        _target(
-            FetcherType.dynamic,
-            item_selector=".product-card",
-            selectors={"title": "h2", "price": ".price"},
-        ),
-        adaptive=False,
-        retry=RetryConfig(max_attempts=1),
-        adaptive_dir=str(tmp_path),
-    )
+    result = await _scrape_with_debug(monkeypatch, tmp_path, page=page)
 
     assert result.status == "success"
     assert len(result.data) == 1
@@ -317,42 +289,16 @@ async def test_scrape_target_classifies_selector_miss_when_items_exist(monkeypat
 
 @pytest.mark.asyncio
 async def test_scrape_target_distinguishes_selector_engine_failures_from_empty_results(monkeypatch, tmp_path):
-    item = _FakeNode(text="product card", css_map={"h2": []}, css_errors={".price": RuntimeError("selector engine failed")})
+    item = _FakeNode(
+        text="product card",
+        css_map={"h2": []},
+        css_errors={".price": RuntimeError("selector engine failed")},
+    )
     page = _FakeNode(
         text="<html><title>Category</title><main>Products</main></html>",
         css_map={".product-card": [item]},
     )
-    page.status = 200
-    page.url = "https://example.com/category"
-
-    async def _return_page(*_args, **_kwargs):
-        return FetchOutcome(
-            page=page,
-            debug={
-                "fetcher": "dynamic",
-                "final_url": "https://example.com/category",
-                "page_title": "Category",
-                "main_document_status": 200,
-                "html_excerpt": "<main>Products</main>",
-                "screenshot_path": None,
-                "console_messages": [],
-                "request_failures": [],
-                "browser_settings": {"timeout_ms": 60000, "disable_resources": True, "network_idle": False},
-            },
-        )
-
-    monkeypatch.setattr("scrapeyard.engine.scraper._fetch_page", _return_page)
-
-    result = await scrape_target(
-        _target(
-            FetcherType.dynamic,
-            item_selector=".product-card",
-            selectors={"title": "h2", "price": ".price"},
-        ),
-        adaptive=False,
-        retry=RetryConfig(max_attempts=1),
-        adaptive_dir=str(tmp_path),
-    )
+    result = await _scrape_with_debug(monkeypatch, tmp_path, page=page)
 
     assert result.status == "failed"
     assert result.error_type == ErrorType.selector_engine_error

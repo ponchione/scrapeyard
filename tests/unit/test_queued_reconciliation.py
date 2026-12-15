@@ -346,9 +346,7 @@ async def test_missing_adhoc_delivery_reenqueues_original_run_id_idempotently(
     assert second.inspected == 0
     pool.enqueue.assert_awaited_once_with(
         "job-adhoc",
-        CONFIG_YAML,
-        "high",
-        True,
+        priority="high",
         run_id="run-adhoc",
         trigger="adhoc",
     )
@@ -375,9 +373,7 @@ async def test_missing_scheduled_delivery_recovers_accepted_run_when_disabled() 
     assert summary.recovered == 1
     pool.enqueue.assert_awaited_once_with(
         job.job_id,
-        CONFIG_YAML,
-        "high",
-        True,
+        priority="high",
         run_id=job.run_id,
         trigger="scheduled",
     )
@@ -406,9 +402,7 @@ async def test_missing_manual_delivery_preserves_trigger_for_scheduled_job(
     assert summary.recovered == 1
     pool.enqueue.assert_awaited_once_with(
         "job-manual",
-        CONFIG_YAML,
-        "high",
-        True,
+        priority="high",
         run_id="run-manual",
         trigger="manual",
     )
@@ -433,7 +427,7 @@ async def test_redis_inspection_failure_aborts_reconciliation() -> None:
         enqueue=AsyncMock(),
     )
 
-    with pytest.raises(QueuedReconciliationError, match="startup aborted"):
+    with pytest.raises(QueuedReconciliationError, match="Redis delivery inspection failed"):
         await reconcile_stale_queued_jobs(
             job_store=store,
             worker_pool=pool,

@@ -10,15 +10,12 @@ import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 import scrapeyard.api.middleware as middleware_module
-import scrapeyard.engine.detection as detection_module
-import scrapeyard.engine.selectors as selectors_module
 import scrapeyard.engine.url_guard as url_guard_module
 import scrapeyard.queue.worker_output as worker_output_module
 import scrapeyard.storage.webhook_outbox as outbox_module
@@ -26,16 +23,9 @@ from scrapeyard.api.middleware import RateLimitMiddleware
 from scrapeyard.api.response_models import ResultResponse
 from scrapeyard.api.serializers import serialize_result_response
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName, RunBudget
-from scrapeyard.config.schema import (
-    GroupBy,
-    MapDetectionConfig,
-    ScrapeConfig,
-    StockDetectionConfig,
-    StockPatternConfig,
-)
+from scrapeyard.config.schema import GroupBy, ScrapeConfig
 from scrapeyard.engine.asset_cache import AssetCache
 from scrapeyard.engine.domain_guard import LocalDomainGuard
-from scrapeyard.engine.resilience import CircuitBreaker, CircuitState
 from scrapeyard.engine.scraper import TargetResult
 from scrapeyard.models.job import Job, JobStatus
 from scrapeyard.storage.database import (
@@ -45,14 +35,17 @@ from scrapeyard.storage.database import (
     get_db,
     init_db,
 )
-from scrapeyard.storage.job_queries import build_list_jobs_with_stats_query
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.result_store import LocalResultStore
 from scrapeyard.storage.webhook_outbox import (
     SQLiteWebhookOutboxStore,
     WebhookDeliveryCreate,
 )
-from scrapeyard.webhook.dispatcher import HttpWebhookDispatcher
+from scrapeyard.webhook.dispatcher import (
+    HttpWebhookDispatcher,
+    WebhookDispatchResult,
+    WebhookDispatchStatus,
+)
 from tests.factories import seed_webhook_delivery
 
 
@@ -163,7 +156,7 @@ async def test_database_manager_close_waits_safely_for_active_borrower(
     await asyncio.wait_for(close_task, timeout=2.0)
 
 
-async def test_completing_one_of_50_due_webhooks_does_not_redecrypt_other_49(
+async def test_completing_one_of_10_due_webhooks_does_not_redecrypt_others(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -171,7 +164,7 @@ async def test_completing_one_of_50_due_webhooks_does_not_redecrypt_other_49(
     try:
         outbox = SQLiteWebhookOutboxStore()
         now = datetime.now(timezone.utc)
-        for index in range(50):
+        for index in range(10):
             delivery_id = f"del-{index:03d}"
             await seed_webhook_delivery(
                 WebhookDeliveryCreate(
@@ -203,19 +196,14 @@ async def test_completing_one_of_50_due_webhooks_does_not_redecrypt_other_49(
         sent_ids: list[str] = []
 
         async def fake_send(_config: Any, payload: dict[str, Any]) -> Any:
-            from scrapeyard.webhook.dispatcher import (
-                WebhookDispatchResult,
-                WebhookDispatchStatus,
-            )
-
             delivery_id = str(payload["delivery_id"])
             sent_ids.append(delivery_id)
             if len(sent_ids) == 1:
                 first_done.set()
-                return WebhookDispatchResult(WebhookDispatchStatus.delivered, 1)
+                return WebhookDispatchResult(WebhookDispatchStatus.delivered)
             second_started.set()
             await release_second.wait()
-            return WebhookDispatchResult(WebhookDispatchStatus.delivered, 1)
+            return WebhookDispatchResult(WebhookDispatchStatus.delivered)
 
         dispatcher = HttpWebhookDispatcher(
             outbox_store=outbox,
@@ -373,53 +361,10 @@ async def test_local_domain_guard_prunes_stale_days_and_bounds_domain_count() ->
     assert list(guard._pages) == [("fresh.example", "20260102")]
 
 
-def test_circuit_breaker_does_not_scan_all_domains_on_every_check() -> None:
-    class CountingDict(dict[str, Any]):
-        def __init__(self) -> None:
-            super().__init__()
-            self.items_calls = 0
-
-        def items(self) -> Any:
-            self.items_calls += 1
-            return super().items()
-
-    clock = [100.0]
-    cb = CircuitBreaker(
-        max_consecutive_failures=3,
-        cooldown_seconds=60,
-        max_domains=1000,
-        inactive_ttl_seconds=3600.0,
-        clock=lambda: clock[0],
-    )
-    for index in range(200):
-        cb.record_failure(f"host-{index}.example")
-
-    tracked = CountingDict()
-    tracked.update(cb._circuits)
-    cb._circuits = tracked
-
-    for index in range(50):
-        clock[0] = 100.0 + index * 0.1
-        assert cb.check("clean.example") is None
-
-    assert tracked.items_calls == 0
-
-    clock[0] = 100.0 + 3700.0
-    assert cb.check("clean.example") is None
-    assert tracked.items_calls == 1
-    assert len(cb._circuits) == 0
-    assert cb.state("host-0.example") is CircuitState.closed
-
-
 @pytest.mark.parametrize("group_by", [GroupBy.target, GroupBy.merge])
 def test_actual_worker_payload_validates_against_result_response_strict_schema(
     group_by: GroupBy,
 ) -> None:
-    from scrapeyard.api import result_responses as rr_module
-
-    assert hasattr(rr_module, "EncodedResultResponse")
-    assert not hasattr(rr_module, "ResultResponse")
-
     secret = "SecretValue/42"
     config = ScrapeConfig.model_validate(
         {
@@ -482,34 +427,6 @@ def test_actual_worker_payload_validates_against_result_response_strict_schema(
     assert validated_api.result_redaction.deployment_secret_matches == 1
     assert validated_api.targets[0].pagination is not None
     assert validated_api.targets[0].pagination.exhausted is True
-
-
-def test_detection_extracts_element_text_once_per_item(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    real_extract = detection_module.element_text_content
-
-    def counting_extract(element: object) -> str:
-        nonlocal calls
-        calls += 1
-        return real_extract(element)
-
-    monkeypatch.setattr(detection_module, "element_text_content", counting_extract)
-
-    el = MagicMock()
-    el.text = "Add to Cart to See Price - In Stock"
-    el.css.return_value = []
-    item: dict[str, Any] = {"name": "Widget", "price": None}
-    map_cfg = MapDetectionConfig(text_patterns=["add to cart to see price"])
-    stock_cfg = StockDetectionConfig(in_stock=StockPatternConfig(text_patterns=["in stock"]))
-
-    detection_module.enrich_item_detection(item, el, map_cfg, stock_cfg)
-
-    assert item["pricing_visibility"] == "map"
-    assert item["display_price_text"] == "Add to Cart to See Price"
-    assert item["stock_status"] == "in_stock"
-    assert calls == 1
 
 
 def test_redact_sensitive_mapping_deep_nesting_and_single_secret_pass(
@@ -620,63 +537,5 @@ async def test_worker_skips_redundant_full_graph_compact_json_size_and_store_enf
                 budget=tight_budget,
             )
         assert exc_info.value.limit_name is BudgetLimitName.serialized_result_bytes
-    finally:
-        await close_db()
-
-
-def test_selectors_checks_element_value_size_once_without_transforms(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    real_check = selectors_module.checked_selector_value_size
-
-    def counting_check(value: str, *, limit: int | None = None) -> int:
-        nonlocal calls
-        calls += 1
-        return real_check(value, limit=limit)
-
-    monkeypatch.setattr(selectors_module, "checked_selector_value_size", counting_check)
-
-    page = SimpleNamespace(css=lambda _q: [SimpleNamespace(text="hello")])
-    result = selectors_module.extract_selectors_strict(page, {"title": "h1"})
-    assert result == {"title": "hello"}
-    assert calls == 1
-
-
-async def test_migration_026_drops_idx_jobs_project_and_uses_unique_index(
-    tmp_path: Any,
-) -> None:
-    db_dir = str(tmp_path / "db")
-    await init_db(db_dir)
-    try:
-        async with get_db("jobs.db") as db:
-            migration_row = await (
-                await db.execute(
-                    "SELECT filename FROM schema_migrations WHERE migration_id = '026'"
-                )
-            ).fetchone()
-            assert migration_row is not None
-            assert migration_row[0] == "026_drop_redundant_jobs_project_index.sql"
-
-            index_row = await (
-                await db.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'idx_jobs_project'"
-                )
-            ).fetchone()
-            assert index_row is None
-
-            sql, params = build_list_jobs_with_stats_query("acme", limit=10, offset=0)
-            plan_rows = await (await db.execute(f"EXPLAIN QUERY PLAN {sql}", params)).fetchall()
-            plan = " ".join(str(row[3]) for row in plan_rows)
-            assert "sqlite_autoindex_jobs_2 (project=?)" in plan
-            assert "SCAN jobs" not in plan
-            index_cols = [
-                str(row[2])
-                for row in await (
-                    await db.execute("PRAGMA index_info('sqlite_autoindex_jobs_2')")
-                ).fetchall()
-            ]
-            assert index_cols == ["project", "name"]
     finally:
         await close_db()

@@ -30,6 +30,7 @@ from scrapeyard.engine.url_guard import canonical_url_origin
 
 _STREAM_CHUNK_BYTES = 64 * 1024
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_SURROGATE_FREE_CODECS = frozenset({"utf-8", "ascii", "iso8859-1", "cp1252"})
 # Response attribute carrying the encoded body bytes received for the traffic report.
 RECEIVED_BYTES_ATTRIBUTE = "_scrapeyard_received_bytes"
 
@@ -55,6 +56,9 @@ class BasicSession:
 
     def __init__(self) -> None:
         self.cookies = httpx.Cookies()
+        self.cookies.jar.set_policy(
+            DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrict)
+        )
         self._client: httpx.AsyncClient | None = None
         self._key: tuple[Any, ...] | None = None
 
@@ -127,9 +131,9 @@ def _decode_body(body: bytes, encoding: str) -> str:
         # Not a text encoding (zlib), or one that rejects replacement (idna).
         return body.decode("utf-8", errors="replace")
     # utf-7 and the unicode_escape codecs can decode to surrogate code points,
-    # which no encoder accepts, so parsing the page would fail. UTF-8, nearly
-    # every page, never decodes to one and skips the scan.
-    if codec.name != "utf-8" and _SURROGATE_RE.search(text):
+    # which no encoder accepts, so parsing the page would fail. Common codecs
+    # never decode to surrogates and skip the scan.
+    if codec.name not in _SURROGATE_FREE_CODECS and _SURROGATE_RE.search(text):
         return body.decode("utf-8", errors="replace")
     return text
 
@@ -137,6 +141,15 @@ def _decode_body(body: bytes, encoding: str) -> str:
 def _parsed_response(body: bytes, encoding: str, response_kwargs: dict[str, Any]) -> Response:
     text = _decode_body(body, encoding)
     return Response(text=text, body=b"", encoding="", **response_kwargs)
+
+
+def _has_strict_cookie_policy(cookie_jar: httpx.Cookies) -> bool:
+    policy = getattr(cookie_jar.jar, "_policy", None)
+    return (
+        isinstance(policy, DefaultCookiePolicy)
+        and (policy.strict_ns_domain & DefaultCookiePolicy.DomainStrict)
+        == DefaultCookiePolicy.DomainStrict
+    )
 
 
 def _apply_cookie_jar(
@@ -147,7 +160,11 @@ def _apply_cookie_jar(
     """Apply RFC cookie matching against the logical URL, not a pinned IP."""
 
     logical_request = httpx.Request("GET", logical_url)
-    if cookie_jar.jar and "cookie" not in {name.lower() for name in headers}:
+    if not cookie_jar.jar or any(name.lower() == "cookie" for name in headers):
+        return logical_request
+    if _has_strict_cookie_policy(cookie_jar):
+        target_jar = cookie_jar
+    else:
         strict_jar = CookieJar(
             policy=DefaultCookiePolicy(
                 strict_ns_domain=DefaultCookiePolicy.DomainStrict,
@@ -155,10 +172,11 @@ def _apply_cookie_jar(
         )
         for cookie in cookie_jar.jar:
             strict_jar.set_cookie(cookie)
-        httpx.Cookies(strict_jar).set_cookie_header(logical_request)
-        cookie_header = logical_request.headers.get("cookie")
-        if cookie_header is not None:
-            headers["Cookie"] = cookie_header
+        target_jar = httpx.Cookies(strict_jar)
+    target_jar.set_cookie_header(logical_request)
+    cookie_header = logical_request.headers.get("cookie")
+    if cookie_header is not None:
+        headers["Cookie"] = cookie_header
     return logical_request
 
 
@@ -246,7 +264,7 @@ async def fetch_streaming_response(
                 declared = _declared_content_length(response)
                 if declared is not None:
                     await budget.check_fetched_capacity(declared)
-            body = bytearray()
+            chunks: list[bytes] = []
 
             async def keep(pieces: Iterator[tuple[bytes, bool]]) -> None:
                 # Each piece is bounded, so the budget stops a body that
@@ -257,15 +275,17 @@ async def fetch_streaming_response(
                     if budget is not None:
                         await budget.consume_fetched_bytes(len(piece))
                     if kept:
-                        body.extend(piece)
+                        chunks.append(piece)
                     await asyncio.sleep(0)
 
             decoder = content_decoder(response.headers)
             async for chunk in response.aiter_raw(chunk_size=_STREAM_CHUNK_BYTES):
                 await keep(decoder.decode(chunk))
             await keep(decoder.flush())
+            body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            chunks.clear()
             downloaded = (
-                bytes(body),
+                body,
                 response.encoding or "utf-8",
                 {
                     "url": str(response.url),

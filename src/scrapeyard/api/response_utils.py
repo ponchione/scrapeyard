@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any, NoReturn, TypeVar
 
 from fastapi import HTTPException, Response
-from fastapi.responses import JSONResponse
 
 _Row = TypeVar("_Row")
 
@@ -44,12 +43,13 @@ def error_content(
     }
 
 
-def json_response(status_code: int, content: Any) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content=content)
-
-
-def raise_json_error(status_code: int, message: str) -> NoReturn:
-    raise HTTPException(status_code=status_code, detail=message)
+def raise_json_error(
+    status_code: int,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> NoReturn:
+    raise HTTPException(status_code=status_code, detail=message, headers=headers)
 
 
 def apply_paginated_list_response(

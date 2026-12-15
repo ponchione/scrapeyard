@@ -2,14 +2,10 @@
 
 from scrapeyard.config.loader import load_config
 from scrapeyard.config.schema import (
-    BrowserActionConfig,
     BrowserActionType,
     MapDetectionConfig,
-    PricingVisibility,
     ScrapeConfig,
     StockDetectionConfig,
-    StockPatternConfig,
-    StockStatus,
     TargetConfig,
     WebhookConfig,
     WebhookStatus,
@@ -21,14 +17,10 @@ from scrapeyard.config.transforms import (
 )
 
 __all__ = [
-    "BrowserActionConfig",
     "BrowserActionType",
     "MapDetectionConfig",
-    "PricingVisibility",
     "ScrapeConfig",
     "StockDetectionConfig",
-    "StockPatternConfig",
-    "StockStatus",
     "TargetConfig",
     "WebhookConfig",
     "WebhookStatus",

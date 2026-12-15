@@ -19,7 +19,6 @@ from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.common.time import utc_now
 from scrapeyard.config.schema import ExecutionMode, FetcherType
 from scrapeyard.models.job import Job, JobStatus
-from scrapeyard.queue.delivery import queue_delivery_metadata
 from scrapeyard.queue.pool import QueueJobHandle, WorkerPool
 from scrapeyard.storage.job_store import DuplicateJobError
 from scrapeyard.storage.protocols import JobStore
@@ -78,15 +77,11 @@ async def submit_scrape_job(
 
     queued_job: QueueJobHandle | None = None
     if should_enqueue:
-        delivery = queue_delivery_metadata(config)
         try:
             queued_job = await worker_pool.enqueue(
                 job.job_id,
-                config_yaml,
-                delivery.priority,
-                needs_browser=delivery.needs_browser,
+                priority=config.execution.priority.value,
                 run_id=submitted_run_id,
-                trigger="adhoc",
             )
             qualification_checkpoint("after_enqueue_before_claim")
         except Exception:
@@ -154,20 +149,11 @@ async def submit_scrape_job(
         and durable_status in _RESULT_BEARING_STATUSES
         and (same_current_run or exact_historical_run)
     )
-    if not result_is_authoritative:
-        return ScrapeSubmission(
-            job_id=job.job_id,
-            run_id=submitted_run_id,
-            status=durable_status.value,
-            completed=False,
-            replayed=replayed,
-        )
-
     return ScrapeSubmission(
         job_id=job.job_id,
         run_id=submitted_run_id,
         status=durable_status.value,
-        completed=True,
+        completed=result_is_authoritative,
         replayed=replayed,
     )
 
@@ -250,12 +236,11 @@ def should_wait_for_completion(config: Any) -> bool:
     if config.execution.mode == ExecutionMode.async_:
         return False
     targets = config.resolved_targets()
-    if len(targets) != 1:
-        return False
-    target = targets[0]
-    if target.pagination is not None:
-        return False
-    return bool(target.fetcher == FetcherType.basic)
+    return bool(
+        len(targets) == 1
+        and targets[0].pagination is None
+        and targets[0].fetcher == FetcherType.basic
+    )
 
 
 async def wait_for_queued_job(
@@ -303,7 +288,7 @@ async def wait_for_persisted_job(
             job = await job_store.get_job_metadata(job_id)
         except KeyError:
             return False
-        if job.status in {JobStatus.complete, JobStatus.partial, JobStatus.failed}:
+        if job.status in _RESULT_BEARING_STATUSES:
             return True
         if job.status in {JobStatus.cancelled, JobStatus.deleting}:
             return False

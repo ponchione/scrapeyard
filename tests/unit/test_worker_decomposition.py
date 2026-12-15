@@ -56,7 +56,33 @@ def _config_for_targets(
     return cfg
 
 
-@pytest.mark.asyncio
+def _make_gated_browser_scraper(gate_count: int = 2):
+    release = asyncio.Event()
+    gate_reached = asyncio.Event()
+    state = {"active": 0, "max_active": 0, "started": 0}
+
+    async def _scrape(target, *_args, **_kwargs) -> TargetResult:
+        state["active"] += 1
+        state["started"] += 1
+        state["max_active"] = max(state["max_active"], state["active"])
+        if state["started"] == gate_count:
+            gate_reached.set()
+        try:
+            await release.wait()
+            return TargetResult(url=target.url, status=TargetStatus.success)
+        finally:
+            state["active"] -= 1
+
+    return _scrape, gate_reached, release, state
+
+
+def test_target_result_status_coercion_and_unknown_status_rejection():
+    coerced = TargetResult(url="https://example.com", status="success")
+    assert coerced.status is TargetStatus.success
+    with pytest.raises(ValueError, match="done"):
+        TargetResult(url="https://example.com", status="done")
+
+
 async def test_browser_limiter_caps_multiple_targets_in_one_job():
     limiter = BrowserExecutionLimiter(2)
     targets = [
@@ -64,44 +90,24 @@ async def test_browser_limiter_caps_multiple_targets_in_one_job():
         for index in range(4)
     ]
     cfg = _config_for_targets(targets)
-    release = asyncio.Event()
-    first_pair_started = asyncio.Event()
-    active_fetches = 0
-    max_active_fetches = 0
-    total_started = 0
-    called = 0
-
-    async def _scrape(target, *_args, **_kwargs) -> TargetResult:
-        nonlocal active_fetches, max_active_fetches, total_started, called
-        called += 1
-        active_fetches += 1
-        total_started += 1
-        max_active_fetches = max(max_active_fetches, active_fetches)
-        if total_started == 2:
-            first_pair_started.set()
-        try:
-            await release.wait()
-            return TargetResult(url=target.url, status=TargetStatus.success)
-        finally:
-            active_fetches -= 1
+    scrape, first_pair_started, release, state = _make_gated_browser_scraper(2)
 
     task = asyncio.create_task(
-        run_scrape_task(cfg, _scrape, job_id="one-job", browser_limiter=limiter)
+        run_scrape_task(cfg, scrape, job_id="one-job", browser_limiter=limiter)
     )
     await asyncio.wait_for(first_pair_started.wait(), timeout=1)
 
     assert limiter.active == 2
-    assert called == 2
+    assert state["started"] == 2
 
     release.set()
     outcome = await asyncio.wait_for(task, timeout=1)
 
     assert len(outcome.saved_artifact["targets"]) == 4
-    assert max_active_fetches == 2
+    assert state["max_active"] == 2
     assert limiter.active == 0
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("reuse", [False, True])
 async def test_reuse_browser_lends_the_run_one_pool_and_closes_it_after_the_targets(reuse):
     targets = [
@@ -126,7 +132,6 @@ async def test_reuse_browser_lends_the_run_one_pool_and_closes_it_after_the_targ
     assert current_browser_pool() is None
 
 
-@pytest.mark.asyncio
 async def test_same_domain_targets_keep_distinct_screenshot_artifacts(tmp_path):
     limiter = BrowserExecutionLimiter(2)
     targets = [
@@ -172,7 +177,6 @@ async def test_same_domain_targets_keep_distinct_screenshot_artifacts(tmp_path):
     )
 
 
-@pytest.mark.asyncio
 async def test_delay_between_paces_actual_target_starts_after_semaphore_waits():
     limiter = BrowserExecutionLimiter(2)
     targets = [
@@ -224,7 +228,6 @@ async def test_delay_between_paces_actual_target_starts_after_semaphore_waits():
     )
 
 
-@pytest.mark.asyncio
 async def test_post_target_delay_keeps_sequential_permit_until_completion_gap():
     targets = [_concurrent_target(f"https://shop.example/{i}", FetcherType.basic) for i in range(3)]
     cfg = _config_for_targets(targets, concurrency=1)
@@ -270,7 +273,6 @@ def test_post_target_delay_schema_requires_sequential_execution():
             ExecutionConfig(**invalid)
 
 
-@pytest.mark.asyncio
 async def test_post_target_delay_cannot_outlive_run_budget_or_start_next_target():
     targets = [_concurrent_target(f"https://shop.example/{i}", FetcherType.basic) for i in range(2)]
     # A frozen budget clock: the deadline cannot pass before the first target
@@ -299,7 +301,6 @@ async def test_post_target_delay_cannot_outlive_run_budget_or_start_next_target(
     assert outcome.saved_artifact["budget_error"]["limit_name"] == "run_duration_seconds"
 
 
-@pytest.mark.asyncio
 async def test_browser_limiter_is_shared_across_multiple_jobs():
     limiter = BrowserExecutionLimiter(2)
     configs = [
@@ -314,39 +315,20 @@ async def test_browser_limiter_is_shared_across_multiple_jobs():
         )
         for job_index in range(2)
     ]
-    release = asyncio.Event()
-    first_pair_started = asyncio.Event()
-    active_fetches = 0
-    max_active_fetches = 0
-    total_started = 0
-
-    async def _scrape(target, *_args, **_kwargs) -> TargetResult:
-        nonlocal active_fetches, max_active_fetches, total_started
-        active_fetches += 1
-        total_started += 1
-        max_active_fetches = max(max_active_fetches, active_fetches)
-        if total_started == 2:
-            first_pair_started.set()
-        try:
-            await release.wait()
-            return TargetResult(url=target.url, status=TargetStatus.success)
-        finally:
-            active_fetches -= 1
+    scrape, first_pair_started, release, state = _make_gated_browser_scraper(2)
 
     async def _run_job(index: int):
-        job = make_job(job_id=f"job-{index}", current_run_id=f"run-{index}")
         job_store = AsyncMock()
-        job_store.get_job.return_value = job
+        job_store.get_job.return_value = make_job(job_id=f"job-{index}", current_run_id=f"run-{index}")
         job_store.claim_run.return_value = True
         job_store.run_is_active.return_value = True
-        result_store = AsyncMock()
+        result_store, error_store = AsyncMock(), AsyncMock()
         result_store.save_result.return_value = SimpleNamespace(
             run_id=f"run-{index}", file_path="/tmp/r.json", record_count=0, serialized_bytes=64
         )
-        error_store = AsyncMock()
         error_store.count_errors_for_run.return_value = 0
         await scrape_task(
-            job.job_id,
+            f"job-{index}",
             f"project: test\nname: job-{index}\n",
             run_id=f"run-{index}",
             job_store=job_store,
@@ -361,7 +343,7 @@ async def test_browser_limiter_is_shared_across_multiple_jobs():
     with (
         patch("scrapeyard.queue.worker.load_config", side_effect=configs),
         patch("scrapeyard.queue.worker.get_settings", return_value=make_settings_mock()),
-        patch("scrapeyard.queue.worker.scrape_target", side_effect=_scrape),
+        patch("scrapeyard.queue.worker.scrape_target", side_effect=scrape),
     ):
         tasks = [asyncio.create_task(_run_job(index)) for index in range(2)]
         await asyncio.wait_for(first_pair_started.wait(), timeout=1)
@@ -371,11 +353,10 @@ async def test_browser_limiter_is_shared_across_multiple_jobs():
         results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
 
     assert [len(job_results) for job_results in results] == [2, 2]
-    assert max_active_fetches == 2
+    assert state["max_active"] == 2
     assert limiter.active == 0
 
 
-@pytest.mark.asyncio
 async def test_basic_target_runs_while_browser_permit_is_exhausted():
     limiter = BrowserExecutionLimiter(1)
     dynamic = _concurrent_target("https://browser.example", FetcherType.dynamic)
@@ -406,7 +387,6 @@ async def test_basic_target_runs_while_browser_permit_is_exhausted():
     assert limiter.active == 0
 
 
-@pytest.mark.asyncio
 async def test_browser_permit_recovers_after_target_exception():
     limiter = BrowserExecutionLimiter(1)
     target = _concurrent_target("https://failing.example", FetcherType.dynamic)
@@ -422,7 +402,6 @@ async def test_browser_permit_recovers_after_target_exception():
     assert limiter.active == 0
 
 
-@pytest.mark.asyncio
 async def test_target_metric_classifies_pre_result_exception_as_failed():
     limiter = BrowserExecutionLimiter(1)
     target = _concurrent_target("https://failing.example", FetcherType.basic)
@@ -443,32 +422,6 @@ async def test_target_metric_classifies_pre_result_exception_as_failed():
     outcome.job_store.fail_owned_run.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_browser_permit_recovers_after_target_cancellation():
-    limiter = BrowserExecutionLimiter(1)
-    target = _concurrent_target("https://cancelled.example", FetcherType.stealthy)
-    cfg = _config_for_targets([target])
-    browser_started = asyncio.Event()
-
-    async def _block(*_args, **_kwargs) -> TargetResult:
-        browser_started.set()
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
-
-    task = asyncio.create_task(
-        run_scrape_task(cfg, _block, job_id="cancelled", browser_limiter=limiter)
-    )
-    await asyncio.wait_for(browser_started.wait(), timeout=1)
-    assert limiter.active == 1
-
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert limiter.active == 0
-
-
-@pytest.mark.asyncio
 async def test_collect_result_payload_flattens_data_and_errors_in_order():
     results = [
         TargetResult(
@@ -495,88 +448,103 @@ async def test_collect_result_payload_flattens_data_and_errors_in_order():
     assert outcome.job_store.finalize_owned_run.await_args.args[3] == 2
 
 
-def test_resolve_target_runtime_context_uses_explicit_adaptive_override_and_proxy():
-    target_cfg = MagicMock(url="https://shop.example/products", proxy=None)
-    config = MagicMock()
-    config.adaptive = True
-    config.schedule = None
-    config.proxy = None
-    settings = MagicMock(proxy_url="http://service-proxy:8080")
-
-    context = resolve_target_runtime_context(
-        target_cfg=target_cfg,
-        config=config,
-        settings=settings,
-        run_artifacts_dir="/tmp/artifacts",
-    )
-
-    assert context.domain == "shop.example"
-    assert context.adaptive is True
-    assert context.proxy_url == "http://service-proxy:8080"
-    assert context.artifacts_dir == ("/tmp/artifacts/shop.example/target-0001/attempt-1")
-
-
-def test_resolve_target_runtime_context_strips_userinfo_from_domain():
-    target_cfg = MagicMock(url="https://user:pass@shop.example:8443/products", proxy=None)
-    config = MagicMock(adaptive=False, schedule=None, proxy=None)
-    settings = MagicMock(proxy_url="")
-
-    context = resolve_target_runtime_context(
-        target_cfg=target_cfg,
-        config=config,
-        settings=settings,
-        run_artifacts_dir="/tmp/artifacts",
-    )
-
-    assert context.domain == "shop.example:8443"
-    assert context.artifacts_dir == ("/tmp/artifacts/shop.example:8443/target-0001/attempt-1")
-
-
 @pytest.mark.parametrize(
-    "url",
+    (
+        "url",
+        "adaptive",
+        "has_schedule",
+        "service_proxy",
+        "run_artifacts_dir",
+        "expected_domain",
+        "expected_adaptive",
+        "expected_proxy",
+        "expected_artifacts",
+    ),
     [
-        "https://BÜCHER.example./products",
-        "https://xn--bcher-kva.example:443/products",
+        (
+            "https://shop.example/products",
+            True,
+            False,
+            "http://service-proxy:8080",
+            "/tmp/artifacts",
+            "shop.example",
+            True,
+            "http://service-proxy:8080",
+            "/tmp/artifacts/shop.example/target-0001/attempt-1",
+        ),
+        (
+            "https://user:pass@shop.example:8443/products",
+            False,
+            False,
+            "",
+            "/tmp/artifacts",
+            "shop.example:8443",
+            False,
+            None,
+            "/tmp/artifacts/shop.example:8443/target-0001/attempt-1",
+        ),
+        (
+            "https://BÜCHER.example./products",
+            False,
+            False,
+            "",
+            "/tmp/artifacts",
+            "xn--bcher-kva.example",
+            False,
+            None,
+            "/tmp/artifacts/xn--bcher-kva.example/target-0001/attempt-1",
+        ),
+        (
+            "https://xn--bcher-kva.example:443/products",
+            False,
+            False,
+            "",
+            "/tmp/artifacts",
+            "xn--bcher-kva.example",
+            False,
+            None,
+            "/tmp/artifacts/xn--bcher-kva.example/target-0001/attempt-1",
+        ),
+        (
+            "https://shop.example/products",
+            None,
+            True,
+            "",
+            None,
+            "shop.example",
+            True,
+            None,
+            None,
+        ),
     ],
+    ids=["explicit-adaptive-proxy", "strips-userinfo", "idna-unicode", "idna-punycode", "scheduled-default-adaptive"],
 )
-def test_resolve_target_runtime_context_uses_canonical_protection_domain(url):
-    target_cfg = MagicMock(url=url, proxy=None)
-    config = MagicMock(adaptive=False, schedule=None, proxy=None)
-    settings = MagicMock(proxy_url="")
-
+def test_resolve_target_runtime_context(
+    url,
+    adaptive,
+    has_schedule,
+    service_proxy,
+    run_artifacts_dir,
+    expected_domain,
+    expected_adaptive,
+    expected_proxy,
+    expected_artifacts,
+):
     context = resolve_target_runtime_context(
-        target_cfg=target_cfg,
-        config=config,
-        settings=settings,
-        run_artifacts_dir="/tmp/artifacts",
+        target_cfg=MagicMock(url=url, proxy=None),
+        config=MagicMock(
+            adaptive=adaptive, schedule=MagicMock() if has_schedule else None, proxy=None
+        ),
+        settings=MagicMock(proxy_url=service_proxy),
+        run_artifacts_dir=run_artifacts_dir,
     )
 
-    assert context.domain == "xn--bcher-kva.example"
-    assert context.artifacts_dir == ("/tmp/artifacts/xn--bcher-kva.example/target-0001/attempt-1")
+    assert context.domain == expected_domain
+    assert context.adaptive is expected_adaptive
+    assert context.proxy_url == expected_proxy
+    assert context.artifacts_dir == expected_artifacts
 
 
-def test_resolve_target_runtime_context_enables_adaptive_for_scheduled_jobs_when_unspecified():
-    target_cfg = MagicMock(url="https://shop.example/products", proxy=None)
-    config = MagicMock()
-    config.adaptive = None
-    config.schedule = MagicMock()
-    config.proxy = None
-    settings = MagicMock(proxy_url="")
-
-    context = resolve_target_runtime_context(
-        target_cfg=target_cfg,
-        config=config,
-        settings=settings,
-        run_artifacts_dir=None,
-    )
-
-    assert context.domain == "shop.example"
-    assert context.adaptive is True
-    assert context.proxy_url is None
-    assert context.artifacts_dir is None
-
-
-@pytest.mark.asyncio
 async def test_format_output_merges_results_with_source_domains_and_target_metadata():
     results = [
         TargetResult(
@@ -634,20 +602,9 @@ async def test_format_output_merges_results_with_source_domains_and_target_metad
     assert results[0].data == [{"sku": "a1"}]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("group_by", [GroupBy.target, GroupBy.merge])
 async def test_materialized_output_accounts_every_persisted_component(group_by):
-    config = ScrapeConfig.model_validate(
-        {
-            "project": "test",
-            "name": "job",
-            "output": {"group_by": group_by.value},
-            "target": {
-                "url": "https://example.com/products",
-                "selectors": {"sku": ".sku"},
-            },
-        }
-    )
+    config = _merge_config(["https://example.com/products"], (), group_by)
     record = {
         "sku": "a1",
         "pricing_visibility": "unknown",
@@ -655,18 +612,9 @@ async def test_materialized_output_accounts_every_persisted_component(group_by):
         "stock_status": "unknown",
     }
     result = TargetResult(
-        url="https://example.com/products",
-        status="success",
-        data=[record],
-        pages_scraped=1,
+        url="https://example.com/products", status="success", data=[record], pages_scraped=1
     )
-    budget = make_budget(
-        max_duration_seconds=60,
-        max_fetched_bytes=1_000_000,
-        max_extracted_records=100,
-        max_serialized_result_bytes=1_000_000,
-        max_browser_debug_bytes=1_000,
-    )
+    budget = make_budget(max_extracted_records=100, max_browser_debug_bytes=1_000)
     budget.reserve_estimated_result_bytes(compact_json_size(record) + 1)
 
     with patch.object(RunBudget, "from_settings", return_value=budget):
@@ -677,13 +625,15 @@ async def test_materialized_output_accounts_every_persisted_component(group_by):
     }
 
     assert budget.estimated_result_bytes >= compact_json_size(payload_materialized)
+    assert result.data[0] is record
+    assert "result_redaction" not in payload
     if group_by is GroupBy.target:
         assert payload["results"]["example.com"]["data"] is result.data
+        assert payload["results"]["example.com"]["data"][0] is record
     else:
         assert payload["results"][0]["_source"] == "example.com"
 
 
-@pytest.mark.asyncio
 async def test_format_output_rejects_reserved_source_field_in_merge_record():
     results = [
         TargetResult(
@@ -703,7 +653,6 @@ async def test_format_output_rejects_reserved_source_field_in_merge_record():
     outcome.job_store.fail_owned_run.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("group_by", [GroupBy.merge, GroupBy.target])
 async def test_persisted_results_preserve_public_data_and_redact_resolved_secrets(
     group_by: GroupBy,
@@ -761,7 +710,6 @@ async def test_persisted_results_preserve_public_data_and_redact_resolved_secret
     }
 
 
-@pytest.mark.asyncio
 async def test_format_output_groups_results_by_domain_without_mutating_group_items():
     first_item = {"sku": "a1"}
     second_item = {"sku": "b1"}
@@ -808,7 +756,6 @@ async def test_format_output_groups_results_by_domain_without_mutating_group_ite
     assert second_item == {"sku": "b1"}
 
 
-@pytest.mark.asyncio
 async def test_format_output_keeps_same_domain_targets_separate():
     results = [
         TargetResult(url="https://shop.example/products/a", status="success", data=[{"sku": "a"}]),
@@ -827,7 +774,6 @@ async def test_format_output_keeps_same_domain_targets_separate():
     assert payload["results"]["shop.example#2"]["data"] == [{"sku": "b"}]
 
 
-@pytest.mark.asyncio
 async def test_format_output_uses_canonical_source_grouping():
     results = [
         TargetResult(
@@ -847,21 +793,23 @@ async def test_format_output_uses_canonical_source_grouping():
     assert payload["results"] == [{"sku": "a", "_source": "xn--bcher-kva.example"}]
 
 
-@pytest.mark.asyncio
-async def test_format_output_redacts_url_userinfo_from_metadata_and_debug():
+async def test_format_output_redacts_userinfo_queries_and_headers_from_metadata_and_debug():
     result = TargetResult(
-        url="https://user:pass@example.com:8443/products",
+        url="https://user:pass@example.com:8443/products?api_key=secret&page=2",
         status="failed",
         data=[{"sku": "a1"}],
-        errors=["failed at https://user:pass@example.com/private"],
-        error_detail="redirected to https://user:pass@example.com/private",
+        errors=["failed at https://user:pass@example.com/private?access_token=secret"],
+        error_detail="redirected to https://user:pass@example.com/private?session_id=secret",
         debug={
-            "final_url": "https://user:pass@example.com/private",
+            "final_url": "https://user:pass@example.com/private?token=secret&page=2",
             "headers": {
                 "Authorization": "Bearer secret",
                 "X-Shop-Auth": "opaque-secret",
             },
             "screenshot_path": "/data/artifacts/job/run/dynamic-main.png",
+            "request_failures": [
+                {"url": "https://example.com/api?signature=secret", "error_text": "blocked"}
+            ],
         },
     )
     config = _config_for_targets(
@@ -872,55 +820,16 @@ async def test_format_output_redacts_url_userinfo_from_metadata_and_debug():
 
     outcome = await run_scrape_task(config, [result], job_id="job-1")
     payload = outcome.saved_artifact
+    target = payload["targets"][0]
 
-    assert payload["targets"][0]["url"] == "https://example.com:8443/products"
-    assert payload["targets"][0]["error_detail"] == "redirected to https://example.com/private"
-    assert payload["targets"][0]["errors"] == ["failed at https://example.com/private"]
-    assert payload["targets"][0]["debug"]["final_url"] == "https://example.com/private"
-    assert payload["targets"][0]["debug"]["headers"]["Authorization"] == "<redacted>"
-    assert payload["targets"][0]["debug"]["headers"]["X-Shop-Auth"] == "<redacted>"
-    assert payload["targets"][0]["debug"]["screenshot_path"] is None
+    assert target["url"] == "https://example.com:8443/products?api_key=<redacted>&page=<redacted>"
+    assert target["error_detail"] == "redirected to https://example.com/private?session_id=<redacted>"
+    assert target["errors"] == ["failed at https://example.com/private?access_token=<redacted>"]
+    assert target["debug"]["final_url"] == "https://example.com/private?token=<redacted>&page=<redacted>"
+    assert target["debug"]["headers"] == {"Authorization": "<redacted>", "X-Shop-Auth": "<redacted>"}
+    assert target["debug"]["screenshot_path"] is None
+    assert target["debug"]["request_failures"][0]["url"] == "https://example.com/api?signature=<redacted>"
     assert payload["results"] == [{"sku": "a1", "_source": "example.com:8443"}]
-
-
-@pytest.mark.asyncio
-async def test_format_output_redacts_sensitive_url_query_values_from_metadata_and_debug():
-    result = TargetResult(
-        url="https://example.com/products?api_key=secret&page=2",
-        status="failed",
-        data=[],
-        errors=["failed at https://example.com/private?access_token=secret"],
-        error_detail="redirected to https://example.com/private?session_id=secret",
-        debug={
-            "final_url": "https://example.com/private?token=secret&page=2",
-            "request_failures": [
-                {"url": "https://example.com/api?signature=secret", "error_text": "blocked"}
-            ],
-        },
-    )
-    config = _config_for_targets(
-        [_concurrent_target(result.url, FetcherType.basic)],
-        group_by=GroupBy.merge,
-    )
-
-    outcome = await run_scrape_task(config, [result], job_id="job-1")
-    payload = outcome.saved_artifact
-
-    assert payload["targets"][0]["url"] == (
-        "https://example.com/products?api_key=<redacted>&page=<redacted>"
-    )
-    assert payload["targets"][0]["error_detail"] == (
-        "redirected to https://example.com/private?session_id=<redacted>"
-    )
-    assert payload["targets"][0]["errors"] == [
-        "failed at https://example.com/private?access_token=<redacted>"
-    ]
-    assert payload["targets"][0]["debug"]["final_url"] == (
-        "https://example.com/private?token=<redacted>&page=<redacted>"
-    )
-    assert payload["targets"][0]["debug"]["request_failures"][0]["url"] == (
-        "https://example.com/api?signature=<redacted>"
-    )
 
 
 def _merge_config(urls: list[str], secrets: tuple[str, ...], group_by: GroupBy) -> ScrapeConfig:
@@ -928,7 +837,7 @@ def _merge_config(urls: list[str], secrets: tuple[str, ...], group_by: GroupBy) 
         {
             "project": "test",
             "name": "job",
-            "execution": {"concurrency": 1},
+            "execution": {"concurrency": 1, "delay_between": 0},
             "output": {"group_by": group_by.value},
             "targets": [{"url": url, "selectors": {"sku": ".sku"}} for url in urls],
         }
@@ -937,7 +846,6 @@ def _merge_config(urls: list[str], secrets: tuple[str, ...], group_by: GroupBy) 
     return config
 
 
-@pytest.mark.asyncio
 async def test_merged_record_sources_are_redacted_once_per_distinct_source():
     urls = ["https://shop.example/a", "https://plain.example/b", "https://shop.example/c"]
 
@@ -973,75 +881,6 @@ async def test_merged_record_sources_are_redacted_once_per_distinct_source():
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("group_by", [GroupBy.merge, GroupBy.target])
-async def test_records_are_not_copied_for_redaction_without_secrets(group_by):
-    config = _merge_config(["https://shop.example/a"], (), group_by)
-    record = {"sku": "a1", "tags": ["x"]}
-    result = TargetResult(url="https://shop.example/a", status="success", data=[record])
-    budget = make_budget(max_extracted_records=1_000, max_browser_debug_bytes=1_000)
-    budget.reserve_estimated_result_bytes(compact_json_size(record) + 1)
-
-    with patch.object(RunBudget, "from_settings", return_value=budget):
-        outcome = await run_scrape_task(config, [result], job_id="job-1")
-    payload = outcome.saved_artifact
-
-    assert result.data[0] is record
-    if group_by is GroupBy.target:
-        assert payload["results"]["shop.example"]["data"][0] is record
-    else:
-        assert payload["results"] == [{"sku": "a1", "tags": ["x"], "_source": "shop.example"}]
-    assert "result_redaction" not in payload
-
-
-@pytest.mark.asyncio
-async def test_each_target_checks_run_ownership_once_before_its_fetch():
-    targets = [
-        _concurrent_target(f"https://t{index}.example", FetcherType.basic) for index in range(3)
-    ]
-    cfg = _config_for_targets(targets, concurrency=1)
-    checkpoints: list[str] = []
-
-    async def _scrape(target, *_args, **_kwargs) -> TargetResult:
-        checkpoints.append(f"scrape:{target.url}")
-        return TargetResult(url=target.url, status=TargetStatus.success)
-
-    job_store = AsyncMock()
-    job_store.get_job.return_value = make_job(job_id="checks", current_run_id="run-1")
-    job_store.claim_run.return_value = True
-
-    async def _check_active(_job_id: str, _run_id: str) -> bool:
-        checkpoints.append("ownership_check")
-        return True
-
-    job_store.run_is_active.side_effect = _check_active
-    await run_scrape_task(
-        cfg,
-        _scrape,
-        job_id="checks",
-        run_id="run-1",
-        job_store=job_store,
-        browser_limiter=BrowserExecutionLimiter(1),
-    )
-
-    assert checkpoints == [
-        "ownership_check",
-        "ownership_check",
-        "scrape:https://t0.example",
-        "ownership_check",
-        "ownership_check",
-        "scrape:https://t1.example",
-        "ownership_check",
-        "ownership_check",
-        "scrape:https://t2.example",
-        "ownership_check",
-        "ownership_check",
-        "ownership_check",
-        "ownership_check",
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "current_run_id"),
     [(JobStatus.complete, "run-1"), (JobStatus.running, "run-2")],

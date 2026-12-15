@@ -20,6 +20,13 @@ _ENCODE_MAX_BATCH = 256
 _SIZE_RECURSE_THRESHOLD = 16
 # Same output as iter_json_bytes' defaults; ASCII-only, so characters are bytes.
 _SIZE_ENCODER = json.JSONEncoder(default=str, separators=(",", ":"))
+# Strict /results response options.
+_RESPONSE_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    allow_nan=False,
+    default=None,
+    separators=(",", ":"),
+)
 
 
 def iter_json_bytes(
@@ -38,12 +45,17 @@ def iter_json_bytes(
     characters.
     """
 
-    encoder = json.JSONEncoder(
-        ensure_ascii=ensure_ascii,
-        allow_nan=allow_nan,
-        default=default,
-        separators=(",", ":"),
-    )
+    if ensure_ascii and allow_nan and default is str:
+        encoder = _SIZE_ENCODER
+    elif not ensure_ascii and not allow_nan and default is None:
+        encoder = _RESPONSE_ENCODER
+    else:
+        encoder = json.JSONEncoder(
+            ensure_ascii=ensure_ascii,
+            allow_nan=allow_nan,
+            default=default,
+            separators=(",", ":"),
+        )
     # Small pieces are joined into full chunks, and a large piece is sliced
     # without copying it whole again.
     pending: list[str] = []
@@ -161,9 +173,3 @@ def _compact_json_size(value: Any, depth: int) -> int:
                 size += len(_SIZE_ENCODER.encode({key: item})) - 2
         return size
     return len(_SIZE_ENCODER.encode(value))
-
-
-def compact_json_bytes(data: Any) -> bytes:
-    """Build the persisted compact JSON representation when bytes are required."""
-
-    return b"".join(iter_json_bytes(data))

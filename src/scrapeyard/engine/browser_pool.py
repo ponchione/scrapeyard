@@ -26,9 +26,16 @@ BrowserGroupKey = tuple[str | None, str, str | None, str]
 RECYCLE_AFTER_REQUESTS = 250
 
 
+_DEFAULT_BROWSER_JSON = BrowserConfig().model_dump_json()
+
+
 def browser_group_key(target: TargetConfig, proxy_url: str | None) -> BrowserGroupKey:
-    browser = target.browser or BrowserConfig()
-    return (url_site(target.url), target.fetcher.value, proxy_url, browser.model_dump_json())
+    browser_json = (
+        _DEFAULT_BROWSER_JSON
+        if target.browser is None
+        else target.browser.model_dump_json()
+    )
+    return (url_site(target.url), target.fetcher.value, proxy_url, browser_json)
 
 
 class BrowserPool:

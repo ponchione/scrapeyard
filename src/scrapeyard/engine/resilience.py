@@ -83,7 +83,6 @@ class RetryHandler:
 
     async def execute(self, fn: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any) -> T:
         """Call *fn* with retries on configured HTTP and transport failures."""
-        last_exc: Exception | None = None
         for attempt in range(self._max_attempts):
             await cancellation_checkpoint(
                 self._cancellation_guard,
@@ -103,29 +102,38 @@ class RetryHandler:
             ) as exc:
                 if isinstance(exc, RetryableError) and exc.status in {401, 403, 407}:
                     raise
-                last_exc = exc
-                if attempt < self._max_attempts - 1:
-                    RETRIES.labels("scrape", "scheduled").inc()
-                    await cancellation_checkpoint(
-                        self._cancellation_guard,
-                        "before_retry_backoff",
-                    )
-                    delay = self._delay(attempt)
-                    if self._budget is None:
-                        await asyncio.sleep(delay)
-                    else:
-                        await self._budget.sleep(delay)
-                    await cancellation_checkpoint(
-                        self._cancellation_guard,
-                        "after_retry_backoff",
-                    )
-        if last_exc is None:
-            raise RuntimeError("RetryHandler exhausted attempts without catching an exception")
-        RETRIES.labels("scrape", "exhausted").inc()
-        raise last_exc
+                if attempt == self._max_attempts - 1:
+                    RETRIES.labels("scrape", "exhausted").inc()
+                    raise
+                RETRIES.labels("scrape", "scheduled").inc()
+                await cancellation_checkpoint(
+                    self._cancellation_guard,
+                    "before_retry_backoff",
+                )
+                delay = self._delay(attempt)
+                if self._budget is None:
+                    await asyncio.sleep(delay)
+                else:
+                    await self._budget.sleep(delay)
+                await cancellation_checkpoint(
+                    self._cancellation_guard,
+                    "after_retry_backoff",
+                )
+        raise RuntimeError("RetryHandler exhausted attempts without catching an exception")
 
 
-@dataclass
+def has_extracted_value(value: Any) -> bool:
+    """Return whether an extracted selector value contains any non-blank data."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list | tuple | set):
+        return any(has_extracted_value(item) for item in value)
+    return True
+
+
+@dataclass(slots=True)
 class ValidationResult:
     """Outcome of a result validation check."""
 
@@ -137,7 +145,7 @@ class ValidationResult:
 class ResultValidator:
     """Validates scraped data against :class:`ValidationConfig` rules."""
 
-    _HIDDEN_PRICE_VISIBILITIES = {"map", "cart_only", "call_for_price"}
+    _HIDDEN_PRICE_VISIBILITIES = frozenset({"map", "cart_only", "call_for_price"})
 
     def __init__(self, config: ValidationConfig) -> None:
         self._required_fields = config.required_fields
@@ -145,16 +153,7 @@ class ResultValidator:
         self._on_empty = config.on_empty
 
     def _has_required_field(self, field: str, record: dict[str, Any]) -> bool:
-        value = record.get(field)
-        if isinstance(value, str):
-            if value.strip():
-                return True
-        elif isinstance(value, list | tuple):
-            if any(
-                item is not None and (not isinstance(item, str) or item.strip()) for item in value
-            ):
-                return True
-        elif value is not None:
+        if has_extracted_value(record.get(field)):
             return True
         if field != "price":
             return False
@@ -274,18 +273,26 @@ class CircuitBreaker:
             return None
         return circuit
 
+    def _prepare_circuit(self, domain: str) -> tuple[float, _DomainCircuit | None]:
+        now = self._clock()
+        self._prune_inactive_closed(now)
+        return now, self._get_live_circuit(domain, now)
+
+    def _touch_circuit(self, domain: str, circuit: _DomainCircuit, now: float) -> None:
+        circuit.last_accessed_at = now
+        self._circuits.pop(domain, None)
+        self._circuits[domain] = circuit
+
     def check(self, domain: str) -> CircuitProbe | None:
         """Admit closed work or atomically grant the sole half-open probe."""
 
         with self._lock:
-            now = self._clock()
-            self._prune_inactive_closed(now)
-            circuit = self._get_live_circuit(domain, now)
-            if circuit is None or circuit.state is CircuitState.closed:
-                if circuit is not None:
-                    circuit.last_accessed_at = now
+            now, circuit = self._prepare_circuit(domain)
+            if circuit is None:
                 return None
-            circuit.last_accessed_at = now
+            self._touch_circuit(domain, circuit, now)
+            if circuit.state is CircuitState.closed:
+                return None
             elapsed = now - circuit.opened_at
             if circuit.state is CircuitState.open and elapsed >= self._cooldown:
                 circuit.state = CircuitState.half_open
@@ -298,29 +305,23 @@ class CircuitBreaker:
         """Close a circuit after ordinary success or its authorized probe."""
 
         with self._lock:
-            now = self._clock()
-            self._prune_inactive_closed(now)
-            circuit = self._get_live_circuit(domain, now)
+            now, circuit = self._prepare_circuit(domain)
             if circuit is None:
                 return
-            if circuit.state is CircuitState.closed:
-                self._circuits.pop(domain, None)
-                return
-            circuit.last_accessed_at = now
-            if circuit.state is CircuitState.half_open and self._probe_matches(
+            if circuit.state is CircuitState.closed or self._probe_matches(
                 circuit,
                 domain,
                 probe,
             ):
                 self._circuits.pop(domain, None)
+                return
+            self._touch_circuit(domain, circuit, now)
 
     def record_failure(self, domain: str, probe: CircuitProbe | None = None) -> None:
         """Count a transient failure or reopen after a failed probe."""
 
         with self._lock:
-            now = self._clock()
-            self._prune_inactive_closed(now)
-            circuit = self._get_live_circuit(domain, now)
+            now, circuit = self._prepare_circuit(domain)
             if circuit is None:
                 self._make_room_for_closed_state(now)
                 if len(self._circuits) >= self._max_domains:
@@ -331,7 +332,7 @@ class CircuitBreaker:
                 circuit = _DomainCircuit(last_accessed_at=now)
                 self._circuits[domain] = circuit
             else:
-                circuit.last_accessed_at = now
+                self._touch_circuit(domain, circuit, now)
             if circuit.state is CircuitState.half_open:
                 if not self._probe_matches(circuit, domain, probe):
                     return
@@ -350,13 +351,11 @@ class CircuitBreaker:
         """Release a cancelled/local-failure probe without penalizing the domain."""
 
         with self._lock:
-            now = self._clock()
-            self._prune_inactive_closed(now)
-            circuit = self._get_live_circuit(domain, now)
+            now, circuit = self._prepare_circuit(domain)
             if circuit is None or not self._probe_matches(circuit, domain, probe):
                 return
             circuit.state = CircuitState.open
-            circuit.last_accessed_at = now
+            self._touch_circuit(domain, circuit, now)
             # Preserve the already-expired cooldown so another caller may probe.
             circuit.opened_at = now - self._cooldown
 
@@ -364,9 +363,7 @@ class CircuitBreaker:
         """Return one domain's current state for diagnostics and tests."""
 
         with self._lock:
-            now = self._clock()
-            self._prune_inactive_closed(now)
-            circuit = self._get_live_circuit(domain, now)
+            _now, circuit = self._prepare_circuit(domain)
             return CircuitState.closed if circuit is None else circuit.state
 
     def _prune_inactive_closed(self, now: float, *, force: bool = False) -> None:
@@ -379,12 +376,12 @@ class CircuitBreaker:
         elif not force and now - self._last_prune_at < self._prune_interval:
             return
         self._last_prune_at = now
-        expired = [
-            domain
-            for domain, circuit in self._circuits.items()
-            if circuit.state is CircuitState.closed
-            and now - circuit.last_accessed_at >= self._inactive_ttl
-        ]
+        expired: list[str] = []
+        for domain, circuit in self._circuits.items():
+            if now - circuit.last_accessed_at < self._inactive_ttl:
+                break
+            if circuit.state is CircuitState.closed:
+                expired.append(domain)
         for domain in expired:
             self._circuits.pop(domain, None)
 
@@ -396,14 +393,10 @@ class CircuitBreaker:
         self._prune_inactive_closed(now, force=True)
         if len(self._circuits) < self._max_domains:
             return
-        candidates = (
-            (circuit.last_accessed_at, domain)
-            for domain, circuit in self._circuits.items()
-            if circuit.state is CircuitState.closed
-        )
-        oldest = min(candidates, default=None)
-        if oldest is not None:
-            self._circuits.pop(oldest[1], None)
+        for domain, circuit in self._circuits.items():
+            if circuit.state is CircuitState.closed:
+                self._circuits.pop(domain, None)
+                return
 
     @staticmethod
     def _probe_matches(

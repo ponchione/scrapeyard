@@ -21,6 +21,8 @@ class YamlNestingError(yaml.YAMLError):
 class ScrapeyardSafeLoader(yaml.SafeLoader):
     """SafeLoader variant that rejects aliases and excessive collection depth."""
 
+    _scrapeyard_collection_depth: int = 0
+
     def compose_node(self, parent: Any, index: Any) -> Any:
         # PyYAML's parser methods remain untyped in types-PyYAML.
         if self.check_event(AliasEvent):  # type: ignore[no-untyped-call]
@@ -32,7 +34,7 @@ class ScrapeyardSafeLoader(yaml.SafeLoader):
         if not is_collection:
             return super().compose_node(parent, index)
 
-        depth = int(getattr(self, "_scrapeyard_collection_depth", 0)) + 1
+        depth = self._scrapeyard_collection_depth + 1
         if depth > MAX_YAML_NESTING:
             raise YamlNestingError(
                 f"YAML nesting exceeds {MAX_YAML_NESTING} levels"
@@ -49,17 +51,19 @@ def _construct_mapping_without_duplicates(
     node: MappingNode,
     deep: bool = False,
 ) -> dict[Any, Any]:
-    seen: set[Any] = set()
-    for key_node, _value_node in node.value:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
         # This is the narrow adapter boundary around PyYAML's untyped constructor.
         key = loader.construct_object(key_node, deep=deep)  # type: ignore[no-untyped-call]
         try:
-            if key in seen:
-                raise yaml.YAMLError("Duplicate YAML key")
-            seen.add(key)
+            duplicate = key in mapping
         except TypeError as exc:
             raise yaml.YAMLError("YAML mapping keys must be hashable") from exc
-    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+        if duplicate:
+            raise yaml.YAMLError("Duplicate YAML key")
+        mapping[key] = loader.construct_object(value_node, deep=deep)  # type: ignore[no-untyped-call]
+    return mapping
 
 
 ScrapeyardSafeLoader.yaml_implicit_resolvers = {

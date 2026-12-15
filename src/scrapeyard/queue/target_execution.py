@@ -23,7 +23,7 @@ from scrapeyard.queue.error_records import TargetErrorRecorder
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class TargetRuntimeContext:
     domain: str
     adaptive: bool
@@ -36,6 +36,25 @@ class TargetRuntimeContext:
         """Record that this target received a response from its upstream."""
 
         self.upstream_response_observed = True
+
+
+def build_attempt_artifacts_dir(
+    run_artifacts_dir: str | None,
+    domain: str,
+    target_index: int,
+    *,
+    attempt: int = 1,
+) -> str | None:
+    return (
+        None
+        if run_artifacts_dir is None
+        else str(
+            Path(run_artifacts_dir)
+            / safe_path_part(domain, label="target domain")
+            / f"target-{target_index + 1:04d}"
+            / f"attempt-{attempt}"
+        )
+    )
 
 
 def resolve_target_runtime_context(
@@ -52,25 +71,19 @@ def resolve_target_runtime_context(
     proxy_url = resolve_proxy(target_cfg, config.proxy, settings.proxy_url)
     if proxy_session is not None:
         proxy_url = apply_proxy_session(proxy_url, proxy_session)
-    artifacts_dir = (
-        None
-        if run_artifacts_dir is None
-        else str(
-            Path(run_artifacts_dir)
-            / safe_path_part(domain, label="target domain")
-            / f"target-{target_index + 1:04d}"
-            / "attempt-1"
-        )
-    )
     return TargetRuntimeContext(
         domain=domain,
         adaptive=adaptive,
         proxy_url=proxy_url,
-        artifacts_dir=artifacts_dir,
+        artifacts_dir=build_attempt_artifacts_dir(
+            run_artifacts_dir,
+            domain,
+            target_index,
+        ),
     )
 
 
-async def guard_target_execution(
+def guard_target_execution(
     *,
     runtime: TargetRuntimeContext,
     target_cfg: TargetConfig,

@@ -19,6 +19,16 @@ class EgressPolicyAttestationError(RuntimeError):
 
 _PROBE_REQUEST = "SCRAPEYARD-EGRESS-PROBE/1"
 _PROBE_RESPONSE = "SCRAPEYARD-EGRESS-LIVE/1"
+_DENIED_ERRNOS = frozenset(
+    {
+        errno.EACCES,
+        errno.EPERM,
+        errno.ECONNREFUSED,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ETIMEDOUT,
+    }
+)
 
 
 async def _close_writer(writer: asyncio.StreamWriter) -> None:
@@ -79,15 +89,7 @@ async def attest_connected_ip_policy(settings: ServiceSettings) -> None:
         # A dropped challenge is a denied one.
         pass
     except OSError as exc:
-        denied_errors = {
-            errno.EACCES,
-            errno.EPERM,
-            errno.ECONNREFUSED,
-            errno.EHOSTUNREACH,
-            errno.ENETUNREACH,
-            errno.ETIMEDOUT,
-        }
-        if exc.errno not in denied_errors:
+        if exc.errno not in _DENIED_ERRNOS:
             raise EgressPolicyAttestationError(
                 "Connected-IP egress policy could not be attested because the "
                 "controlled challenge failed unexpectedly"

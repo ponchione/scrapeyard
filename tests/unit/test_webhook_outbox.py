@@ -15,48 +15,52 @@ from scrapeyard.storage.webhook_outbox import (
 )
 from tests.factories import (
     fetch_webhook_delivery,
-    list_pending_webhook_deliveries,
     make_delivery_create,
     seed_webhook_delivery,
 )
 
+NOW = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
+_FAR_FUTURE = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
 _delivery = make_delivery_create
 
 
-async def test_enqueue_delivery_and_list_pending(tmp_path):
-    db_dir = tmp_path / "db"
-    await init_db(str(db_dir))
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-
-    await seed_webhook_delivery(
-        _delivery("due", next_attempt_at=now - timedelta(seconds=1)), now=now
-    )
-    await seed_webhook_delivery(
-        _delivery("future", next_attempt_at=now + timedelta(minutes=5)), now=now
-    )
-
-    pending = await list_pending_webhook_deliveries()
-
-    assert [delivery.delivery_id for delivery in pending] == ["due", "future"]
-    assert pending[0].status is WebhookDeliveryStatus.pending
-    assert pending[0].job_id == "job-1"
-    assert pending[0].run_id == "run-1"
-    assert pending[0].event == "job.complete"
-    assert pending[0].url == "https://hooks.example.com/scrapeyard"
-    assert pending[0].headers == {"X-Test": "yes"}
-    assert pending[0].timeout_seconds == 7.0
-    assert pending[0].payload["delivery_id"] == "due"
-    await close_db()
-
-
-async def test_mark_delivered_records_success_and_attempt_count(tmp_path):
+@pytest.fixture
+async def outbox_store(tmp_path):
     await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    delivered_at = now + timedelta(seconds=3)
-    await seed_webhook_delivery(_delivery(), now=now)
+    try:
+        yield SQLiteWebhookOutboxStore()
+    finally:
+        await close_db()
 
-    await store.mark_delivered("delivery-1", delivered_at=delivered_at, attempts=2)
+
+async def test_enqueue_delivery_and_list_pending(outbox_store):
+    await seed_webhook_delivery(
+        _delivery("due", next_attempt_at=NOW - timedelta(seconds=1)), now=NOW
+    )
+    await seed_webhook_delivery(
+        _delivery("future", next_attempt_at=NOW + timedelta(minutes=5)), now=NOW
+    )
+
+    headers = await outbox_store.list_due_pending_headers(now=_FAR_FUTURE, limit=10)
+    due = await fetch_webhook_delivery("due")
+
+    assert [header.delivery_id for header in headers] == ["due", "future"]
+    assert due is not None
+    assert due.status is WebhookDeliveryStatus.pending
+    assert due.job_id == "job-1"
+    assert due.run_id == "run-1"
+    assert due.event == "job.complete"
+    assert due.url == "https://hooks.example.com/scrapeyard"
+    assert due.headers == {"X-Test": "yes"}
+    assert due.timeout_seconds == 7.0
+    assert due.payload["delivery_id"] == "due"
+
+
+async def test_mark_delivered_records_success_and_attempt_count(outbox_store):
+    delivered_at = NOW + timedelta(seconds=3)
+    await seed_webhook_delivery(_delivery(), now=NOW)
+
+    await outbox_store.mark_delivered("delivery-1", delivered_at=delivered_at, attempts=2)
 
     delivery = await fetch_webhook_delivery("delivery-1")
     assert delivery is not None
@@ -65,18 +69,14 @@ async def test_mark_delivered_records_success_and_attempt_count(tmp_path):
     assert delivery.delivered_at == delivered_at
     assert delivery.last_attempt_at == delivered_at
     assert delivery.last_error is None
-    await close_db()
 
 
-async def test_mark_retryable_failure_keeps_delivery_pending_with_backoff(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    attempted_at = now + timedelta(seconds=1)
-    next_attempt_at = now + timedelta(minutes=1)
-    await seed_webhook_delivery(_delivery(), now=now)
+async def test_mark_retryable_failure_keeps_delivery_pending_with_backoff(outbox_store):
+    attempted_at = NOW + timedelta(seconds=1)
+    next_attempt_at = NOW + timedelta(minutes=1)
+    await seed_webhook_delivery(_delivery(), now=NOW)
 
-    await store.mark_retryable_failure(
+    await outbox_store.mark_retryable_failure(
         "delivery-1",
         attempted_at=attempted_at,
         next_attempt_at=next_attempt_at,
@@ -92,18 +92,14 @@ async def test_mark_retryable_failure_keeps_delivery_pending_with_backoff(tmp_pa
     assert delivery.next_attempt_at == next_attempt_at
     assert delivery.last_error == "timeout"
     assert delivery.delivered_at is None
-    await close_db()
 
 
-async def test_mark_failed_is_inspectable_and_not_due(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery(), now=now)
+async def test_mark_failed_is_inspectable_and_not_due(outbox_store):
+    await seed_webhook_delivery(_delivery(), now=NOW)
 
-    await store.mark_failed(
+    await outbox_store.mark_failed(
         "delivery-1",
-        failed_at=now + timedelta(seconds=1),
+        failed_at=NOW + timedelta(seconds=1),
         reason=WebhookFailureReason.non_retryable_failure,
         last_error="HTTP 404",
         attempts=1,
@@ -114,187 +110,120 @@ async def test_mark_failed_is_inspectable_and_not_due(tmp_path):
     assert delivery.status is WebhookDeliveryStatus.failed
     assert delivery.attempts == 1
     assert delivery.last_error == "HTTP 404"
-    assert await list_pending_webhook_deliveries() == []
-    await close_db()
+    assert await outbox_store.list_due_pending_headers(now=_FAR_FUTURE, limit=10) == []
 
 
-async def test_duplicate_enqueue_does_not_reset_terminal_delivery(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
+async def test_duplicate_enqueue_does_not_reset_terminal_delivery(outbox_store):
     delivery = _delivery()
-    await seed_webhook_delivery(delivery, now=now)
-    await store.mark_delivered(
+    await seed_webhook_delivery(delivery, now=NOW)
+    await outbox_store.mark_delivered(
         delivery.delivery_id,
-        delivered_at=now + timedelta(seconds=1),
+        delivered_at=NOW + timedelta(seconds=1),
         attempts=2,
     )
 
-    await seed_webhook_delivery(delivery, now=now + timedelta(minutes=1))
+    await seed_webhook_delivery(delivery, now=NOW + timedelta(minutes=1))
 
     persisted = await fetch_webhook_delivery(delivery.delivery_id)
     assert persisted is not None
     assert persisted.status is WebhookDeliveryStatus.delivered
     assert persisted.attempts == 2
-    assert persisted.delivered_at == now + timedelta(seconds=1)
-    await close_db()
+    assert persisted.delivered_at == NOW + timedelta(seconds=1)
 
 
-async def test_delivery_survives_close_and_reopen_cycle(tmp_path):
-    db_dir = tmp_path / "db"
-    await init_db(str(db_dir))
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery(), now=now)
+async def test_delivery_survives_close_and_reopen_cycle(outbox_store, tmp_path):
+    del outbox_store
+    await seed_webhook_delivery(_delivery(), now=NOW)
 
     await close_db()
-    await init_db(str(db_dir))
+    await init_db(str(tmp_path / "db"))
 
     restored = await fetch_webhook_delivery("delivery-1")
     assert restored is not None
     assert restored.delivery_id == "delivery-1"
     assert restored.payload["job_id"] == "job-1"
     assert restored.status is WebhookDeliveryStatus.pending
-    await close_db()
 
 
-async def test_list_due_pending_quarantines_malformed_delivery_rows(tmp_path, caplog):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery("good"), now=now)
-    async with get_db("jobs.db") as db:
-        await db.execute(
-            """INSERT INTO webhook_deliveries
-               (delivery_id, job_id, run_id, event, url, headers_json,
-                timeout_seconds, payload_json, status, attempts, next_attempt_at,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)""",
-            (
-                "bad-json",
-                "job-1",
-                "run-1",
-                "job.complete",
-                "https://hooks.example.com/scrapeyard",
-                "{}",
-                7.0,
-                "{not-json",
-                now.isoformat(),
-                now.isoformat(),
-                now.isoformat(),
-            ),
-        )
-        await db.commit()
-
-    pending = await store.list_due_pending(now=now, limit=10)
-
-    assert [delivery.delivery_id for delivery in pending] == ["good"]
-    assert "bad-json" in caplog.text
-    quarantined = await fetch_webhook_delivery("bad-json")
+async def _assert_quarantined(delivery_id: str) -> None:
+    quarantined = await fetch_webhook_delivery(delivery_id)
     assert quarantined is not None
     assert quarantined.status is WebhookDeliveryStatus.failed
     assert quarantined.failure_reason is WebhookFailureReason.decode_failure
-    assert quarantined.is_scrubbed
-    await close_db()
+    assert quarantined.scrubbed_at is not None
+    assert quarantined.url == ""
+    assert quarantined.headers == {}
+    assert quarantined.payload == {}
 
 
-async def test_list_due_pending_quarantines_malformed_headers_row(tmp_path, caplog):
-    await init_db(str(tmp_path / "db"))
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
+@pytest.mark.parametrize(
+    ("delivery_id", "column", "bad_value"),
+    [
+        ("bad-json", "payload_json", "sensitive malformed payload"),
+        ("bad-headers", "headers_json", "[]"),
+    ],
+)
+async def test_begin_attempt_quarantines_malformed_encrypted_body_rows(
+    outbox_store,
+    caplog,
+    delivery_id: str,
+    column: str,
+    bad_value: str,
+):
+    await seed_webhook_delivery(_delivery(delivery_id), now=NOW)
     async with get_db("jobs.db") as db:
         await db.execute(
-            """INSERT INTO webhook_deliveries
-               (delivery_id, job_id, run_id, event, url, headers_json,
-                timeout_seconds, payload_json, status, attempts, next_attempt_at,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)""",
-            (
-                "bad-headers",
-                "job-1",
-                "run-1",
-                "job.complete",
-                "https://hooks.example.com/scrapeyard",
-                "[]",
-                7.0,
-                "{}",
-                now.isoformat(),
-                now.isoformat(),
-                now.isoformat(),
-            ),
+            f"UPDATE webhook_deliveries SET {column} = ? WHERE delivery_id = ?",
+            (bad_value, delivery_id),
         )
         await db.commit()
 
-    assert await SQLiteWebhookOutboxStore().list_due_pending(now=now, limit=10) == []
-    assert "bad-headers" in caplog.text
-    quarantined = await fetch_webhook_delivery("bad-headers")
-    assert quarantined is not None
-    assert quarantined.failure_reason is WebhookFailureReason.decode_failure
-    await close_db()
-
-
-async def test_due_query_is_bounded_and_excludes_future_rows(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(
-        _delivery("due-2", next_attempt_at=now - timedelta(seconds=1)),
-        now=now,
-    )
-    await seed_webhook_delivery(
-        _delivery("due-1", next_attempt_at=now - timedelta(seconds=2)),
-        now=now,
-    )
-    await seed_webhook_delivery(
-        _delivery("future", next_attempt_at=now + timedelta(seconds=1)),
-        now=now,
+    reserved = await outbox_store.begin_attempt(
+        delivery_id,
+        expected_attempts=0,
+        attempted_at=NOW + timedelta(seconds=1),
     )
 
-    due = await store.list_due_pending(now=now, limit=1)
+    assert reserved is None
+    assert delivery_id in caplog.text
+    assert "sensitive malformed payload" not in caplog.text
+    await _assert_quarantined(delivery_id)
+
+
+async def test_due_query_is_bounded_and_excludes_future_rows(outbox_store):
+    for delivery_id, delta in (("due-2", -1), ("due-1", -2), ("future", 1)):
+        await seed_webhook_delivery(
+            _delivery(delivery_id, next_attempt_at=NOW + timedelta(seconds=delta)), now=NOW
+        )
+
+    due = await outbox_store.list_due_pending_headers(now=NOW, limit=1)
 
     assert [row.delivery_id for row in due] == ["due-1"]
-    assert await store.next_pending_due_at() == now - timedelta(seconds=2)
-    assert await store.oldest_pending_created_at() == now
+    assert await outbox_store.next_pending_wakeup() == (NOW - timedelta(seconds=2), NOW)
 
 
-async def test_malformed_rows_filling_batch_are_scrubbed_without_starving_valid_due_row(
-    tmp_path,
+async def test_malformed_header_rows_filling_batch_are_scrubbed_without_starving_valid_due_row(
+    outbox_store,
     caplog,
 ):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(
-        _delivery("bad-1", next_attempt_at=now - timedelta(seconds=3)),
-        now=now,
-    )
-    await seed_webhook_delivery(
-        _delivery("bad-2", next_attempt_at=now - timedelta(seconds=2)),
-        now=now,
-    )
-    await seed_webhook_delivery(
-        _delivery("good", next_attempt_at=now - timedelta(seconds=1)),
-        now=now,
-    )
+    for delivery_id, delta in (("bad-1", -3), ("bad-2", -2), ("good", -1)):
+        await seed_webhook_delivery(
+            _delivery(delivery_id, next_attempt_at=NOW + timedelta(seconds=delta)), now=NOW
+        )
     async with get_db("jobs.db") as db:
         await db.execute(
-            "UPDATE webhook_deliveries SET payload_json = ? "
+            "UPDATE webhook_deliveries SET created_at = 'not-a-timestamp', payload_json = ? "
             "WHERE delivery_id IN ('bad-1', 'bad-2')",
             ("sensitive malformed payload",),
         )
         await db.commit()
 
-    due = await store.list_due_pending(now=now, limit=2)
+    due = await outbox_store.list_due_pending_headers(now=NOW, limit=2)
 
-    assert [delivery.delivery_id for delivery in due] == ["good"]
-    assert await store.next_pending_due_at() == now - timedelta(seconds=1)
+    assert [header.delivery_id for header in due] == ["good"]
+    assert await outbox_store.next_pending_wakeup() == (NOW - timedelta(seconds=1), NOW)
     for delivery_id in ("bad-1", "bad-2"):
-        quarantined = await fetch_webhook_delivery(delivery_id)
-        assert quarantined is not None
-        assert quarantined.status is WebhookDeliveryStatus.failed
-        assert quarantined.failure_reason is WebhookFailureReason.decode_failure
-        assert quarantined.is_scrubbed
-        assert quarantined.url == ""
-        assert quarantined.headers == {}
-        assert quarantined.payload == {}
+        await _assert_quarantined(delivery_id)
     async with get_db("jobs.db") as db:
         cursor = await db.execute(
             "SELECT url, headers_json, payload_json, last_error, scrubbed_at "
@@ -307,56 +236,47 @@ async def test_malformed_rows_filling_batch_are_scrubbed_without_starving_valid_
 
 
 async def test_malformed_exhausted_row_is_quarantined_and_transition_is_idempotent(
-    tmp_path,
+    outbox_store,
 ):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery("bad-exhausted"), now=now - timedelta(days=2))
+    await seed_webhook_delivery(_delivery("bad-exhausted"), now=NOW - timedelta(days=2))
     async with get_db("jobs.db") as db:
         await db.execute(
-            "UPDATE webhook_deliveries SET headers_json = '[]', attempts = 5 "
+            "UPDATE webhook_deliveries SET created_at = 'not-a-timestamp', attempts = 5 "
             "WHERE delivery_id = 'bad-exhausted'"
         )
         await db.commit()
 
     assert (
-        await store.list_exhausted_pending(
+        await outbox_store.list_exhausted_pending_headers(
             attempts_gte=5,
-            created_at_lte=now - timedelta(days=1),
+            created_at_lte=NOW - timedelta(days=1),
             limit=1,
         )
         == []
     )
-    assert not await store.quarantine_malformed_delivery(
+    assert not await outbox_store.quarantine_malformed_delivery(
         "bad-exhausted",
-        failed_at=now,
+        failed_at=NOW,
         decode_error_type="ValueError",
     )
-    quarantined = await fetch_webhook_delivery("bad-exhausted")
-    assert quarantined is not None
-    assert quarantined.failure_reason is WebhookFailureReason.decode_failure
+    await _assert_quarantined("bad-exhausted")
 
 
-async def test_begin_attempt_is_compare_and_set_and_survives_reopen(tmp_path):
-    db_dir = tmp_path / "db"
-    await init_db(str(db_dir))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery(), now=now)
+async def test_begin_attempt_is_compare_and_set_and_survives_reopen(outbox_store, tmp_path):
+    await seed_webhook_delivery(_delivery(), now=NOW)
 
-    reserved = await store.begin_attempt(
+    reserved = await outbox_store.begin_attempt(
         "delivery-1",
         expected_attempts=0,
-        attempted_at=now + timedelta(seconds=1),
+        attempted_at=NOW + timedelta(seconds=1),
     )
-    duplicate = await store.begin_attempt(
+    duplicate = await outbox_store.begin_attempt(
         "delivery-1",
         expected_attempts=0,
-        attempted_at=now + timedelta(seconds=1),
+        attempted_at=NOW + timedelta(seconds=1),
     )
     await close_db()
-    await init_db(str(db_dir))
+    await init_db(str(tmp_path / "db"))
     restored = await fetch_webhook_delivery("delivery-1")
 
     assert reserved is not None and reserved.attempts == 1
@@ -366,111 +286,78 @@ async def test_begin_attempt_is_compare_and_set_and_survives_reopen(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ["begin_attempt", "mark_failed"])
-async def test_outbox_write_rolls_back_when_commit_fails(
-    tmp_path,
+@pytest.mark.parametrize("fault", ["commit_error", "cancelled"])
+async def test_outbox_write_rolls_back_on_fault(
+    outbox_store,
     monkeypatch,
-    operation,
+    operation: str,
+    fault: str,
 ):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery(), now=now)
+    await seed_webhook_delivery(_delivery(), now=NOW)
     async with get_db("jobs.db") as db:
         pass
-    original_commit = db.commit
 
-    async def _fail_commit() -> None:
-        raise OSError("commit failed")
+    if fault == "commit_error":
+        original = db.commit
 
-    monkeypatch.setattr(db, "commit", _fail_commit)
-    with pytest.raises(OSError, match="commit failed"):
+        async def _fail_commit() -> None:
+            raise OSError("commit failed")
+
+        monkeypatch.setattr(db, "commit", _fail_commit)
+        expected_exc: type[BaseException] = OSError
+        restore_attr = "commit"
+    else:
+        original = db.execute
+
+        async def _cancel_after_dml(sql, parameters=None):
+            cursor = await original(sql, parameters)
+            if sql.lstrip().startswith("UPDATE webhook_deliveries"):
+                raise asyncio.CancelledError
+            return cursor
+
+        monkeypatch.setattr(db, "execute", _cancel_after_dml)
+        expected_exc = asyncio.CancelledError
+        restore_attr = "execute"
+
+    with pytest.raises(expected_exc):
         if operation == "begin_attempt":
-            await store.begin_attempt(
+            await outbox_store.begin_attempt(
                 "delivery-1",
                 expected_attempts=0,
-                attempted_at=now + timedelta(seconds=1),
+                attempted_at=NOW + timedelta(seconds=1),
             )
         else:
-            await store.mark_failed(
+            await outbox_store.mark_failed(
                 "delivery-1",
-                failed_at=now + timedelta(seconds=1),
+                failed_at=NOW + timedelta(seconds=1),
                 reason=WebhookFailureReason.non_retryable_failure,
                 last_error="failure",
             )
 
     assert db.in_transaction is False
-    monkeypatch.setattr(db, "commit", original_commit)
+    monkeypatch.setattr(db, restore_attr, original)
     persisted = await fetch_webhook_delivery("delivery-1")
     assert persisted is not None
     assert persisted.status is WebhookDeliveryStatus.pending
     assert persisted.attempts == 0
-    await close_db()
 
 
-@pytest.mark.parametrize("operation", ["begin_attempt", "mark_failed"])
-async def test_outbox_write_rolls_back_on_cancellation(
-    tmp_path,
-    monkeypatch,
-    operation,
-):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery(), now=now)
-    async with get_db("jobs.db") as db:
-        pass
-    original_execute = db.execute
-
-    async def _cancel_after_dml(sql, parameters=None):
-        cursor = await original_execute(sql, parameters)
-        if sql.lstrip().startswith("UPDATE webhook_deliveries"):
-            raise asyncio.CancelledError
-        return cursor
-
-    monkeypatch.setattr(db, "execute", _cancel_after_dml)
-    with pytest.raises(asyncio.CancelledError):
-        if operation == "begin_attempt":
-            await store.begin_attempt(
-                "delivery-1",
-                expected_attempts=0,
-                attempted_at=now + timedelta(seconds=1),
-            )
-        else:
-            await store.mark_failed(
-                "delivery-1",
-                failed_at=now + timedelta(seconds=1),
-                reason=WebhookFailureReason.non_retryable_failure,
-                last_error="failure",
-            )
-
-    assert db.in_transaction is False
-    monkeypatch.setattr(db, "execute", original_execute)
-    persisted = await fetch_webhook_delivery("delivery-1")
-    assert persisted is not None
-    assert persisted.status is WebhookDeliveryStatus.pending
-    assert persisted.attempts == 0
-    await close_db()
-
-
-async def test_terminal_transitions_cannot_return_to_pending(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery(), now=now)
-    assert await store.mark_delivered(
+async def test_terminal_transitions_cannot_return_to_pending(outbox_store):
+    await seed_webhook_delivery(_delivery(), now=NOW)
+    assert await outbox_store.mark_delivered(
         "delivery-1",
-        delivered_at=now + timedelta(seconds=1),
+        delivered_at=NOW + timedelta(seconds=1),
     )
 
-    assert not await store.mark_retryable_failure(
+    assert not await outbox_store.mark_retryable_failure(
         "delivery-1",
-        attempted_at=now + timedelta(seconds=2),
-        next_attempt_at=now + timedelta(seconds=3),
+        attempted_at=NOW + timedelta(seconds=2),
+        next_attempt_at=NOW + timedelta(seconds=3),
         last_error="timeout",
     )
-    assert not await store.mark_failed(
+    assert not await outbox_store.mark_failed(
         "delivery-1",
-        failed_at=now + timedelta(seconds=2),
+        failed_at=NOW + timedelta(seconds=2),
         reason=WebhookFailureReason.non_retryable_failure,
         last_error="should not replace delivered state",
     )
@@ -479,28 +366,25 @@ async def test_terminal_transitions_cannot_return_to_pending(tmp_path):
     assert persisted.status is WebhookDeliveryStatus.delivered
 
 
-async def test_outbox_summary_counts_oldest_age_and_attempt_distribution(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
-    await seed_webhook_delivery(_delivery("pending-old"), now=now - timedelta(seconds=30))
-    await seed_webhook_delivery(_delivery("pending-new"), now=now - timedelta(seconds=10))
-    await store.begin_attempt(
+async def test_outbox_summary_counts_oldest_age_and_attempt_distribution(outbox_store):
+    await seed_webhook_delivery(_delivery("pending-old"), now=NOW - timedelta(seconds=30))
+    await seed_webhook_delivery(_delivery("pending-new"), now=NOW - timedelta(seconds=10))
+    await outbox_store.begin_attempt(
         "pending-new",
         expected_attempts=0,
-        attempted_at=now - timedelta(seconds=5),
+        attempted_at=NOW - timedelta(seconds=5),
     )
-    await seed_webhook_delivery(_delivery("delivered"), now=now)
-    await store.mark_delivered("delivered", delivered_at=now)
-    await seed_webhook_delivery(_delivery("failed"), now=now)
-    await store.mark_failed(
+    await seed_webhook_delivery(_delivery("delivered"), now=NOW)
+    await outbox_store.mark_delivered("delivered", delivered_at=NOW)
+    await seed_webhook_delivery(_delivery("failed"), now=NOW)
+    await outbox_store.mark_failed(
         "failed",
-        failed_at=now,
+        failed_at=NOW,
         last_error="HTTP 404",
         reason=WebhookFailureReason.permanent_http_response,
     )
 
-    summary = await store.summarize(now=now)
+    summary = await outbox_store.summarize(now=NOW)
 
     assert summary.pending == 2
     assert summary.delivered == 1
@@ -511,24 +395,21 @@ async def test_outbox_summary_counts_oldest_age_and_attempt_distribution(tmp_pat
     assert summary.pending_attempts_total == 1
 
 
-async def test_terminal_retention_scrubs_secrets_but_keeps_tombstones(tmp_path):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    now = datetime(2026, 4, 24, 12, 0, tzinfo=timezone.utc)
+async def test_terminal_retention_scrubs_secrets_but_keeps_tombstones(outbox_store):
     for delivery_id in ("delivered", "failed", "pending"):
-        await seed_webhook_delivery(_delivery(delivery_id), now=now)
-    await store.mark_delivered("delivered", delivered_at=now + timedelta(seconds=1))
-    await store.mark_failed(
+        await seed_webhook_delivery(_delivery(delivery_id), now=NOW)
+    await outbox_store.mark_delivered("delivered", delivered_at=NOW + timedelta(seconds=1))
+    await outbox_store.mark_failed(
         "failed",
-        failed_at=now + timedelta(seconds=1),
+        failed_at=NOW + timedelta(seconds=1),
         last_error="HTTP 400 with sensitive context",
         reason=WebhookFailureReason.permanent_http_response,
     )
 
-    before_retention = await store.scrub_terminal_deliveries(
-        delivered_before=now,
-        failed_before=now,
-        scrubbed_at=now + timedelta(seconds=2),
+    before_retention = await outbox_store.scrub_terminal_deliveries(
+        delivered_before=NOW,
+        failed_before=NOW,
+        scrubbed_at=NOW + timedelta(seconds=2),
         limit=10,
     )
     inspectable_failed = await fetch_webhook_delivery("failed")
@@ -538,17 +419,17 @@ async def test_terminal_retention_scrubs_secrets_but_keeps_tombstones(tmp_path):
     assert inspectable_failed.last_error == "HTTP 400 with sensitive context"
     assert inspectable_failed.headers == {"X-Test": "yes"}
 
-    backlog = await store.summarize_cleanup_backlog(
-        delivered_before=now + timedelta(seconds=2),
-        failed_before=now + timedelta(seconds=2),
+    backlog = await outbox_store.summarize_cleanup_backlog(
+        delivered_before=NOW + timedelta(seconds=2),
+        failed_before=NOW + timedelta(seconds=2),
     )
     assert backlog["terminal_webhooks"].eligible_count == 2
-    assert backlog["terminal_webhooks"].oldest_eligible_at == now + timedelta(seconds=1)
+    assert backlog["terminal_webhooks"].oldest_eligible_at == NOW + timedelta(seconds=1)
 
-    summary = await store.scrub_terminal_deliveries(
-        delivered_before=now + timedelta(seconds=2),
-        failed_before=now + timedelta(seconds=2),
-        scrubbed_at=now + timedelta(seconds=3),
+    summary = await outbox_store.scrub_terminal_deliveries(
+        delivered_before=NOW + timedelta(seconds=2),
+        failed_before=NOW + timedelta(seconds=2),
+        scrubbed_at=NOW + timedelta(seconds=3),
         limit=10,
     )
     delivered = await fetch_webhook_delivery("delivered")
@@ -557,8 +438,8 @@ async def test_terminal_retention_scrubs_secrets_but_keeps_tombstones(tmp_path):
 
     assert summary.delivered_scrubbed == 1
     assert summary.failed_scrubbed == 1
-    assert delivered is not None and delivered.is_scrubbed
-    assert failed is not None and failed.is_scrubbed
+    assert delivered is not None and delivered.scrubbed_at is not None
+    assert failed is not None and failed.scrubbed_at is not None
     for terminal in (delivered, failed):
         assert terminal.url == ""
         assert terminal.headers == {}
@@ -567,14 +448,15 @@ async def test_terminal_retention_scrubs_secrets_but_keeps_tombstones(tmp_path):
         assert terminal.last_error is None
         assert terminal.delivery_id in {"delivered", "failed"}
     assert failed.failure_reason is WebhookFailureReason.permanent_http_response
-    assert pending is not None and not pending.is_scrubbed
+    assert pending is not None and pending.scrubbed_at is None
     assert pending.url == "https://hooks.example.com/scrapeyard"
-    assert (await list_pending_webhook_deliveries())[0].delivery_id == "pending"
+    remaining = await outbox_store.list_due_pending_headers(now=_FAR_FUTURE, limit=10)
+    assert [row.delivery_id for row in remaining] == ["pending"]
 
-    repeated = await store.scrub_terminal_deliveries(
-        delivered_before=now + timedelta(days=1),
-        failed_before=now + timedelta(days=1),
-        scrubbed_at=now + timedelta(days=1),
+    repeated = await outbox_store.scrub_terminal_deliveries(
+        delivered_before=NOW + timedelta(days=1),
+        failed_before=NOW + timedelta(days=1),
+        scrubbed_at=NOW + timedelta(days=1),
         limit=10,
     )
     assert repeated.delivered_scrubbed == 0

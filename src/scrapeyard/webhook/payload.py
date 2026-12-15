@@ -83,37 +83,6 @@ def build_webhook_payload(
     }
 
 
-def webhook_delivery_from_payload(
-    config: WebhookConfig,
-    payload: dict[str, Any],
-    *,
-    next_attempt_at: datetime,
-) -> WebhookDeliveryCreate:
-    """Convert a terminal payload into the durable outbox representation."""
-
-    persisted_payload = dict(payload)
-    job_id = str(persisted_payload.get("job_id") or "")
-    run_value = persisted_payload.get("run_id")
-    run_id = None if run_value is None else str(run_value)
-    event = str(persisted_payload.get("event") or "webhook")
-    delivery_id = str(
-        persisted_payload.get("delivery_id")
-        or deterministic_delivery_id(job_id=job_id, run_id=run_id, event=event)
-    )
-    persisted_payload["delivery_id"] = delivery_id
-    return WebhookDeliveryCreate(
-        delivery_id=delivery_id,
-        job_id=job_id,
-        run_id=run_id,
-        event=event,
-        url=str(config.url),
-        headers=dict(config.headers),
-        timeout_seconds=float(config.timeout),
-        payload=persisted_payload,
-        next_attempt_at=next_attempt_at,
-    )
-
-
 def build_terminal_webhook_delivery(
     *,
     config: ScrapeConfig,
@@ -132,7 +101,7 @@ def build_terminal_webhook_delivery(
     webhook = config.webhook
     if webhook is None or not should_fire(webhook, status):
         return None
-    payload = redact_sensitive_mapping(
+    payload: dict[str, Any] = redact_sensitive_mapping(
         build_webhook_payload(
             job_id=job_id,
             project=config.project,
@@ -148,8 +117,14 @@ def build_terminal_webhook_delivery(
         ),
         secret_values=config.resolved_secret_values,
     )
-    return webhook_delivery_from_payload(
-        webhook,
-        payload,
+    return WebhookDeliveryCreate(
+        delivery_id=str(payload["delivery_id"]),
+        job_id=job_id,
+        run_id=run_id,
+        event=str(payload["event"]),
+        url=str(webhook.url),
+        headers=dict(webhook.headers),
+        timeout_seconds=float(webhook.timeout),
+        payload=payload,
         next_attempt_at=completed_at,
     )
