@@ -72,11 +72,27 @@ def test_release_verifies_content_and_rejects_drift_before_loading(tmp_path, mon
     (bundle / "manifest.json").write_text(json.dumps(manifest))
     assert release_artifact.verify(bundle) == manifest
     calls = []
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append(args))
-    monkeypatch.setattr(release_artifact, "run", lambda *args, **kwargs: args[-1])
+    present: set[str] = set()
+
+    def fake_load(*args, **kwargs):
+        calls.append(args)
+        present.update(images.values())
+
+    def fake_inspect(*args, **kwargs):
+        image = args[-1]
+        if image not in present:
+            raise subprocess.CalledProcessError(1, args)
+        return image
+
+    monkeypatch.setattr(subprocess, "run", fake_load)
+    monkeypatch.setattr(release_artifact, "run", fake_inspect)
     release_artifact.load_images(bundle)
     assert calls == [(["docker", "image", "load", "--input", str(bundle / "images.tar")],)]
     calls.clear()
+    # Once all three content-addressed image IDs are present, load skips the
+    # redundant multi-GiB tar stream after verifying the release directory.
+    release_artifact.load_images(bundle)
+    assert calls == []
 
     # Under another image store the archive loads and its images get other
     # identifiers. The refusal has to say that, not only "No such image".
@@ -86,10 +102,13 @@ def test_release_verifies_content_and_rejects_drift_before_loading(tmp_path, mon
     monkeypatch.setattr(release_artifact, "run", no_such_image)
     with pytest.raises(ValueError, match="identifier depends on Docker's image store"):
         release_artifact.load_images(bundle)
+    assert calls == [(["docker", "image", "load", "--input", str(bundle / "images.tar")],)]
+    calls.clear()
     monkeypatch.setattr(release_artifact, "run", lambda *args, **kwargs: "sha256:" + "e" * 64)
     with pytest.raises(ValueError, match="loaded image identity differs"):
         release_artifact.load_images(bundle)
-    monkeypatch.setattr(release_artifact, "run", lambda *args, **kwargs: args[-1])
+    assert calls == [(["docker", "image", "load", "--input", str(bundle / "images.tar")],)]
+    monkeypatch.setattr(release_artifact, "run", no_such_image)
     calls.clear()
     for change in ("content", "extra", "permission", "symlink", "incomplete"):
         image = bundle / "images.tar"
@@ -291,6 +310,66 @@ def test_release_image_name_is_valid_whatever_the_temporary_directory_is_called(
     # ".", "_", "__" or hyphens, never an underscore beside a hyphen.
     assert re.fullmatch(r"[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*", tag), tag
     assert tag.startswith("scrapeyard-release-") and tag.endswith("-scrapeyard")
+
+
+def test_release_create_accepts_verified_prebuilt_image_and_refuses_mismatch(
+    tmp_path, monkeypatch
+):
+    commands = []
+    monkeypatch.setattr(
+        "scripts.release_artifact.shutil.disk_usage",
+        lambda _path: SimpleNamespace(free=16 * 1024**3),
+    )
+    head_sha = release_artifact.run("git", "rev-parse", "--verify", "HEAD^{commit}", cwd=release_artifact.ROOT)
+    labeled_revision = head_sha
+
+    def execute(command, *, cwd, **kwargs):
+        commands.append(command)
+        if command[0] == "git":
+            return original_run(command, cwd=cwd, **kwargs)
+        if command[:3] == ["docker", "image", "save"]:
+            _image_archive(Path(command[4]), command[5:])
+
+    def output(*args, **kwargs):
+        if args[0] == "git":
+            return original_output(*args, **kwargs)
+        if args[:3] == ("docker", "network", "ls"):
+            return ""
+        if args[:2] == ("docker", "compose"):
+            return json.dumps(
+                {
+                    "networks": {},
+                    "services": {"redis": {"image": "redis"}, "egress-probe": {"image": "probe"}},
+                }
+            )
+        if any("org.opencontainers.image.revision" in str(arg) for arg in args):
+            return labeled_revision
+        return "sha256:" + "a" * 64
+
+    original_run = subprocess.run
+    original_output = release_artifact.run
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(release_artifact, "run", output)
+
+    release_artifact.create(
+        tmp_path / "candidate",
+        "HEAD",
+        prebuilt_image="scrapeyard:prebuilt",
+    )
+
+    assert not any(command[:2] == ["docker", "build"] for command in commands)
+    assert any(
+        command[:4] == ["docker", "image", "tag", "scrapeyard:prebuilt"] for command in commands
+    )
+
+    labeled_revision = "0" * 40
+    with pytest.raises(ValueError, match="does not match"):
+        release_artifact.create(
+            tmp_path / "mismatched",
+            "HEAD",
+            prebuilt_image="scrapeyard:prebuilt",
+        )
+    assert not (tmp_path / "mismatched").exists()
 
 
 # A start that succeeded ends with the kernel being asked what confines it.

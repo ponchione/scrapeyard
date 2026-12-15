@@ -97,6 +97,7 @@ services:
       interval: 30s
       timeout: 10s
       start_period: 30s
+      start_interval: 2s
       retries: 3
     environment:
       SCRAPEYARD_API_CREDENTIALS: "${SCRAPEYARD_API_CREDENTIALS:?set SCRAPEYARD_API_CREDENTIALS before running docker compose}"
