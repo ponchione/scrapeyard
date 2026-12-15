@@ -43,6 +43,8 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
+      start_period: 10s
+      start_interval: 1s
       retries: 5
     restart: unless-stopped
     networks:
@@ -97,6 +99,7 @@ services:
       interval: 30s
       timeout: 10s
       start_period: 30s
+      start_interval: 2s
       retries: 3
     environment:
       SCRAPEYARD_API_CREDENTIALS: "${SCRAPEYARD_API_CREDENTIALS:?set SCRAPEYARD_API_CREDENTIALS before running docker compose}"

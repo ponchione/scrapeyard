@@ -72,11 +72,27 @@ def test_release_verifies_content_and_rejects_drift_before_loading(tmp_path, mon
     (bundle / "manifest.json").write_text(json.dumps(manifest))
     assert release_artifact.verify(bundle) == manifest
     calls = []
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append(args))
-    monkeypatch.setattr(release_artifact, "run", lambda *args, **kwargs: args[-1])
+    present: set[str] = set()
+
+    def fake_load(*args, **kwargs):
+        calls.append(args)
+        present.update(images.values())
+
+    def fake_inspect(*args, **kwargs):
+        image = args[-1]
+        if image not in present:
+            raise subprocess.CalledProcessError(1, args)
+        return image
+
+    monkeypatch.setattr(subprocess, "run", fake_load)
+    monkeypatch.setattr(release_artifact, "run", fake_inspect)
     release_artifact.load_images(bundle)
     assert calls == [(["docker", "image", "load", "--input", str(bundle / "images.tar")],)]
     calls.clear()
+    # Once all three content-addressed image IDs are present, load skips the
+    # redundant multi-GiB tar stream after verifying the release directory.
+    release_artifact.load_images(bundle)
+    assert calls == []
 
     # Under another image store the archive loads and its images get other
     # identifiers. The refusal has to say that, not only "No such image".
@@ -86,10 +102,13 @@ def test_release_verifies_content_and_rejects_drift_before_loading(tmp_path, mon
     monkeypatch.setattr(release_artifact, "run", no_such_image)
     with pytest.raises(ValueError, match="identifier depends on Docker's image store"):
         release_artifact.load_images(bundle)
+    assert calls == [(["docker", "image", "load", "--input", str(bundle / "images.tar")],)]
+    calls.clear()
     monkeypatch.setattr(release_artifact, "run", lambda *args, **kwargs: "sha256:" + "e" * 64)
     with pytest.raises(ValueError, match="loaded image identity differs"):
         release_artifact.load_images(bundle)
-    monkeypatch.setattr(release_artifact, "run", lambda *args, **kwargs: args[-1])
+    assert calls == [(["docker", "image", "load", "--input", str(bundle / "images.tar")],)]
+    monkeypatch.setattr(release_artifact, "run", no_such_image)
     calls.clear()
     for change in ("content", "extra", "permission", "symlink", "incomplete"):
         image = bundle / "images.tar"
@@ -291,6 +310,60 @@ def test_release_image_name_is_valid_whatever_the_temporary_directory_is_called(
     # ".", "_", "__" or hyphens, never an underscore beside a hyphen.
     assert re.fullmatch(r"[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*", tag), tag
     assert tag.startswith("scrapeyard-release-") and tag.endswith("-scrapeyard")
+
+
+def test_release_create_prepulls_scanners_and_sidecars_with_build(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setattr(
+        "scripts.release_artifact.shutil.disk_usage",
+        lambda _path: SimpleNamespace(free=16 * 1024**3),
+    )
+
+    def execute(command, *, cwd, **kwargs):
+        commands.append(command)
+        if command[0] == "git":
+            return original_run(command, cwd=cwd, **kwargs)
+        if command[:3] == ["docker", "image", "save"]:
+            _image_archive(Path(command[4]), command[5:])
+
+    def output(*args, **kwargs):
+        if args[0] == "git":
+            return original_output(*args, **kwargs)
+        if args[:3] == ("docker", "network", "ls"):
+            return ""
+        if args[:2] == ("docker", "compose"):
+            return json.dumps(
+                {
+                    "networks": {},
+                    "services": {
+                        "redis": {"image": "redis"},
+                        "egress-probe": {"image": "probe"},
+                        "fixture": {"image": "fixture-img"},
+                    },
+                }
+            )
+        return "sha256:" + "a" * 64
+
+    original_run = subprocess.run
+    original_output = release_artifact.run
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(release_artifact, "run", output)
+
+    release_artifact.create(tmp_path / "candidate", "HEAD")
+
+    pulled = {command[3] for command in commands if command[:3] == ["docker", "pull", "--quiet"]}
+    assert {"redis", "probe", "fixture-img"} <= pulled
+    assert any(image.startswith("anchore/syft:") for image in pulled)
+    assert any(image.startswith("aquasec/trivy:") for image in pulled)
+    # Security scan runs before qualification so Trivy/Syft image exports do not
+    # contend with qualification's SIGKILL recovery loop.
+    scan_index = next(
+        idx for idx, cmd in enumerate(commands) if cmd[0] == "./scripts/run_container_security_scan.sh"
+    )
+    qual_index = next(
+        idx for idx, cmd in enumerate(commands) if cmd[0] == "./scripts/run_release_qualification.sh"
+    )
+    assert scan_index < qual_index
 
 
 # A start that succeeded ends with the kernel being asked what confines it.

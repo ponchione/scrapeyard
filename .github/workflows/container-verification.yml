@@ -1,0 +1,248 @@
+name: Container verification
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - docker-compose.yml
+      - docker-compose.local.yml
+      - docker-compose.smoke.yml
+      - docker-compose.qualification.yml
+      - poetry.lock
+      - pyproject.toml
+      - security/**
+      - scripts/container-entrypoint.sh
+      - scripts/install_container_runtime.sh
+      - scripts/qualification_backup.py
+      - scripts/run_container_browser_smoke.sh
+      - scripts/run_container_security_scan.sh
+      - scripts/run_release_qualification.sh
+      - sql/**
+      - src/scrapeyard/**
+      - tests/qualification/**
+      - tests/smoke/**
+      - tests/unit/test_container_browser_smoke.py
+      - .github/workflows/container-verification.yml
+  push:
+    branches: [main]
+  schedule:
+    # Monday: clean-build SBOM, vulnerability, and config scan.
+    - cron: "41 8 * * 1"
+    # Saturday: clean-build full pre-release recovery, load, and soak profile.
+    - cron: "41 7 * * 6"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Verification scope
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - security
+          - smoke
+          - quick
+          - full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-verification-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.schedule || inputs.profile || 'default' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-and-smoke:
+    # Build the production image once directly on the host Docker daemon and
+    # run both the real-browser smoke suite and the Trivy/Syft security/SBOM
+    # gates against that exact local image (avoiding both a duplicate build and
+    # the ~150s+ docker-container/--load tar-export overhead measured on this
+    # 4.3 GiB image). On pushes to main and the Monday schedule, only the
+    # security/SBOM gate runs.
+    name: Pinned image / security, SBOM, and browser smoke
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'schedule' && github.event.schedule == '41 8 * * 1') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'security' || inputs.profile == 'smoke'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUN_SMOKE: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'smoke')) }}
+      RUN_SECURITY: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'security')) }}
+      SCRAPEYARD_SMOKE_PROJECT: scrapeyard-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      SCRAPEYARD_SMOKE_API_PORT: "18420"
+      SCRAPEYARD_SMOKE_FIXTURE_PORT: "18080"
+      SCRAPEYARD_SMOKE_BUILD_TIMEOUT: "2700"
+      SCRAPEYARD_SMOKE_START_TIMEOUT: "240"
+      SCRAPEYARD_SMOKE_JOB_TIMEOUT: "180"
+      SCRAPEYARD_SMOKE_DIAGNOSTICS_DIR: artifacts/container-browser-smoke
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache pinned container runtime packages
+        if: env.RUN_SMOKE == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/runtime-apt-cache
+          key: runtime-debs-${{ runner.os }}-${{ hashFiles('scripts/install_container_runtime.sh') }}
+      - name: Install the container runtime the deployment guide names
+        if: env.RUN_SMOKE == 'true'
+        # Before anything is built: the runner image's Docker is replaced.
+        run: sudo SCRAPEYARD_RUNTIME_APT_CACHE_DIR="$RUNNER_TEMP/runtime-apt-cache" ./scripts/install_container_runtime.sh
+      - name: Show Docker runner capacity
+        run: |
+          docker version
+          docker compose version
+          runc --version || true
+          df -h . /var/lib/docker || true
+          free -h
+      - name: Build the immutable-input production image once and pre-pull dependencies
+        env:
+          # Placeholders that let Compose resolve image references; nothing is started.
+          SCRAPEYARD_API_CREDENTIALS: "{}"
+          SCRAPEYARD_ENCRYPTION_KEYS: "{}"
+          SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID: scan
+        run: |
+          prepull_images=()
+          mapfile -t compose_deps < <(docker compose -f docker-compose.yml config --images redis egress-probe)
+          test "${#compose_deps[@]}" -eq 2
+          prepull_images+=("${compose_deps[@]}")
+          if [ "$RUN_SMOKE" = "true" ]; then
+            mapfile -t smoke_deps < <(docker compose -f docker-compose.yml -f docker-compose.smoke.yml config --images fixture peer)
+            prepull_images+=("${smoke_deps[@]}")
+          fi
+          if [ "$RUN_SECURITY" = "true" ]; then
+            mapfile -t scanner_images < <(./scripts/run_container_security_scan.sh --print-scanner-images)
+            prepull_images+=("${scanner_images[@]}")
+          fi
+          mapfile -t unique_pulls < <(printf '%s\n' "${prepull_images[@]}" | sort -u)
+          pull_pids=()
+          for image in "${unique_pulls[@]}"; do
+            docker pull --quiet "$image" &
+            pull_pids+=("$!")
+          done
+          docker build --pull --no-cache \
+            --tag "${SCRAPEYARD_SMOKE_PROJECT}-scrapeyard" \
+            --tag scrapeyard:security-scan .
+          for pid in "${pull_pids[@]}"; do
+            wait "$pid"
+          done
+      - name: Run real browser smoke tests against the production image
+        if: env.RUN_SMOKE == 'true'
+        run: ./scripts/run_container_browser_smoke.sh --no-build
+      - name: Pack focused smoke diagnostics on failure
+        # Result artifacts sit under directories named host:port, and
+        # upload-artifact refuses a path with a colon in it.
+        if: failure() && env.RUN_SMOKE == 'true'
+        run: |
+          if [ -d artifacts/container-browser-smoke ]; then
+            tar -C artifacts -czf container-browser-smoke-diagnostics.tar.gz container-browser-smoke
+          fi
+      - name: Upload focused smoke diagnostics on failure
+        if: failure() && env.RUN_SMOKE == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: container-browser-smoke-diagnostics
+          path: container-browser-smoke-diagnostics.tar.gz
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Generate CycloneDX SBOM and enforce scans
+        if: env.RUN_SECURITY == 'true'
+        env:
+          # Placeholders that let Compose resolve the file; nothing is started.
+          SCRAPEYARD_API_CREDENTIALS: "{}"
+          SCRAPEYARD_ENCRYPTION_KEYS: "{}"
+          SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID: scan
+        # A release ships Redis and the egress probe beside the application.
+        run: |
+          mapfile -t dependencies < <(docker compose -f docker-compose.yml config --images redis egress-probe)
+          test "${#dependencies[@]}" -eq 2
+          ./scripts/run_container_security_scan.sh scrapeyard:security-scan "${dependencies[@]}"
+      - name: Upload bounded security reports
+        if: always() && env.RUN_SECURITY == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: container-security-reports
+          path: artifacts/container-security/
+          if-no-files-found: warn
+          retention-days: 14
+
+  quick-qualification:
+    name: Quick recovery and restore / production runtime
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'quick'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SCRAPEYARD_QUALIFICATION_PROJECT: scrapeyard-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+      SCRAPEYARD_QUALIFICATION_DIAGNOSTICS_DIR: artifacts/release-qualification-quick
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show intended-host capacity
+        run: |
+          docker version
+          docker compose version
+          free -h
+          df -h . /var/lib/docker || true
+      - name: Build production image and pre-pull qualification dependencies
+        env:
+          SCRAPEYARD_API_CREDENTIALS: "{}"
+          SCRAPEYARD_ENCRYPTION_KEYS: "{}"
+          SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID: qualification
+        run: |
+          mapfile -t deps < <(
+            docker compose -f docker-compose.yml -f docker-compose.smoke.yml -f docker-compose.qualification.yml \
+              config --images redis egress-probe fixture peer | sort -u
+          )
+          pull_pids=()
+          for image in "${deps[@]}"; do
+            docker pull --quiet "$image" &
+            pull_pids+=("$!")
+          done
+          docker build --pull --no-cache --tag "${SCRAPEYARD_QUALIFICATION_PROJECT}-scrapeyard" .
+          for pid in "${pull_pids[@]}"; do
+            wait "$pid"
+          done
+      - name: Run bounded recovery, restore, load, and soak profile
+        run: ./scripts/run_release_qualification.sh --profile quick --no-build
+      - name: Upload bounded qualification report and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-qualification-quick-${{ github.run_attempt }}
+          path: artifacts/release-qualification-quick/
+          if-no-files-found: warn
+          retention-days: 7
+
+  full-load-soak:
+    name: Full load and soak / production runtime
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '41 7 * * 6') ||
+      (github.event_name == 'workflow_dispatch' && inputs.profile == 'full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SCRAPEYARD_QUALIFICATION_PROJECT: scrapeyard-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+      SCRAPEYARD_QUALIFICATION_DIAGNOSTICS_DIR: artifacts/release-qualification-full
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show intended-host capacity
+        run: |
+          docker version
+          docker compose version
+          free -h
+          df -h . /var/lib/docker || true
+      - name: Run full pre-release recovery, restore, load, and soak profile
+        run: ./scripts/run_release_qualification.sh --profile full --no-cache
+      - name: Upload bounded qualification report and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-qualification-full-${{ github.run_attempt }}
+          path: artifacts/release-qualification-full/
+          if-no-files-found: warn
+          retention-days: 7

@@ -39,8 +39,8 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/pypoetry/artifacts
-          key: ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
-          restore-keys: ci-${{ runner.os }}-py${{ matrix.python-version }}-
+          key: ci-env-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: ci-env-${{ runner.os }}-py${{ matrix.python-version }}-
       - name: Install pinned Poetry tooling
         run: |
           python -m pip install --upgrade "pip==${PIP_VERSION}" "poetry==${POETRY_VERSION}" "poetry-plugin-export==${POETRY_EXPORT_VERSION}"
@@ -50,6 +50,9 @@ jobs:
           poetry check --lock
           poetry sync --no-interaction
       - name: Lint
+        # ruff checks against target-version from pyproject.toml whatever the
+        # interpreter, so a second leg would repeat the same static check.
+        if: matrix.python-version == '3.12'
         run: poetry run ruff check src tests scripts security
       - name: Type check
         # mypy checks against python_version 3.12 from pyproject.toml whatever
@@ -100,8 +103,10 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/pypoetry/artifacts
-          key: ci-${{ runner.os }}-py3.14-${{ hashFiles('poetry.lock') }}
-          restore-keys: ci-${{ runner.os }}-py3.14-
+          key: ci-build-${{ runner.os }}-py3.14-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            ci-env-${{ runner.os }}-py3.14-
+            ci-build-${{ runner.os }}-py3.14-
       - name: Install pinned Poetry tooling
         run: |
           python -m pip install --upgrade "pip==${PIP_VERSION}" "poetry==${POETRY_VERSION}" "poetry-plugin-export==${POETRY_EXPORT_VERSION}"
@@ -160,8 +165,8 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/pypoetry/artifacts
-          key: ci-${{ runner.os }}-py3.14-${{ hashFiles('poetry.lock') }}
-          restore-keys: ci-${{ runner.os }}-py3.14-
+          key: ci-env-${{ runner.os }}-py3.14-${{ hashFiles('poetry.lock') }}
+          restore-keys: ci-env-${{ runner.os }}-py3.14-
       - name: Install pinned Poetry tooling
         run: |
           python -m pip install --upgrade "pip==${PIP_VERSION}" "poetry==${POETRY_VERSION}" "poetry-plugin-export==${POETRY_EXPORT_VERSION}"

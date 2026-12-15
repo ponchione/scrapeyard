@@ -49,7 +49,7 @@ esac
     "gpgconf": ":",
     "dpkg": "echo amd64",
     "apt-get": 'echo "apt-get $*" >> "$SHIM_LOG"',
-    "apt-cache": 'cat "$SHIM_DIR/madison-$2"',
+    "apt-cache": 'shift; for pkg in "$@"; do cat "$SHIM_DIR/madison-$pkg"; done',
     "systemctl": 'echo "systemctl $*" >> "$SHIM_LOG"',
     "sleep": ":",
     "containerd": 'echo "containerd containerd.io v${FAKE_CONTAINERD} 442cb34bda9a"',
@@ -338,3 +338,35 @@ fi
     assert apt_lines[2].startswith("apt-get update ")
     assert "Dir::Etc::sourcelist=" not in apt_lines[2]
     assert apt_lines[3].startswith("apt-get install ")
+
+
+def test_installer_supports_optional_apt_deb_cache_directory(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "deb-cache"
+    apt_get_shim = f"""
+echo "apt-get $*" >> "$SHIM_LOG"
+if [ "${{1:-}}" = "install" ]; then
+  [ -d "{cache_dir}/partial" ] || exit 99
+  : > "{cache_dir}/lock"
+  chmod 0640 "{cache_dir}/lock"
+  : > "{cache_dir}/partial/in-flight.deb"
+  chmod 0700 "{cache_dir}/partial"
+  printf 'fake-deb' > "{cache_dir}/docker-ce.deb"
+  chmod 0600 "{cache_dir}/docker-ce.deb"
+fi
+"""
+
+    result, log, _ = _run(
+        tmp_path,
+        shim_overrides={"apt-get": apt_get_shim},
+        SCRAPEYARD_RUNTIME_APT_CACHE_DIR=str(cache_dir),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not (cache_dir / "lock").exists()
+    assert not (cache_dir / "partial").exists()
+    deb_file = cache_dir / "docker-ce.deb"
+    assert deb_file.is_file()
+    assert deb_file.stat().st_mode & 0o444 == 0o444
+    install = next(line for line in log.splitlines() if line.startswith("apt-get install "))
+    assert f"Dir::Cache::Archives={cache_dir}" in install
+    assert "APT::Keep-Downloaded-Packages=true" in install

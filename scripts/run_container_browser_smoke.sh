@@ -7,11 +7,12 @@ cd "$ROOT_DIR"
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/run_container_browser_smoke.sh [--no-cache]
+Usage: ./scripts/run_container_browser_smoke.sh [--no-cache | --no-build]
 
 Build the production image and exercise basic, dynamic, dynamic-stealth, and
 stealthy fetchers against an isolated local fixture. Use --no-cache for the
-required cold-cache build; omit it for the repeatability/warm-cache run.
+required cold-cache build, --no-build when the image is already tagged for
+SCRAPEYARD_SMOKE_PROJECT, or omit both for a local warm-cache run.
 
 Configuration:
   SCRAPEYARD_SMOKE_PROJECT        Compose project (default: scrapeyard-container-smoke)
@@ -24,10 +25,12 @@ Configuration:
 EOF
 }
 
+BUILD=1
 NO_CACHE=0
 case "${1:-}" in
   "") ;;
   --no-cache) NO_CACHE=1 ;;
+  --no-build) BUILD=0 ;;
   -h|--help) usage; exit 0 ;;
   *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
 esac
@@ -255,14 +258,20 @@ assert_no_project_resources() {
 
 assert_no_project_resources
 
-BUILD_ARGS=(build scrapeyard)
-if ((NO_CACHE == 1)); then
-  BUILD_ARGS=(build --no-cache scrapeyard)
+BUILD_DURATION=0
+if ((BUILD == 1)); then
+  BUILD_ARGS=(build scrapeyard)
+  if ((NO_CACHE == 1)); then
+    BUILD_ARGS=(build --no-cache scrapeyard)
+  fi
+  BUILD_STARTED_AT=$SECONDS
+  echo "Building the production Dockerfile (no_cache=$NO_CACHE)..."
+  timeout "$BUILD_TIMEOUT" docker compose "${COMPOSE_ARGS[@]}" "${BUILD_ARGS[@]}"
+  BUILD_DURATION=$((SECONDS - BUILD_STARTED_AT))
+else
+  docker image inspect "$PROJECT-scrapeyard" >/dev/null 2>&1 || \
+    fail "--no-build requires existing image $PROJECT-scrapeyard"
 fi
-BUILD_STARTED_AT=$SECONDS
-echo "Building the production Dockerfile (no_cache=$NO_CACHE)..."
-timeout "$BUILD_TIMEOUT" docker compose "${COMPOSE_ARGS[@]}" "${BUILD_ARGS[@]}"
-BUILD_DURATION=$((SECONDS - BUILD_STARTED_AT))
 
 # Find the image by the name Compose gives a built service. Compose 2.38 on
 # the GitHub runner builds through Bake and left the com.docker.compose labels
@@ -318,7 +327,7 @@ HEALTH_DEADLINE=$((SECONDS + START_TIMEOUT))
 until curl --silent --fail --max-time 5 "http://127.0.0.1:$API_PORT/health" \
   > "$DIAGNOSTICS_DIR/health.json" 2>/dev/null; do
   ((SECONDS < HEALTH_DEADLINE)) || fail "Scrapeyard did not become healthy within ${START_TIMEOUT}s"
-  sleep 2
+  sleep 0.5
 done
 
 PORT_BINDING="$(docker port "$(compose ps -q scrapeyard)" 8420/tcp)"

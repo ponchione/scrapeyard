@@ -765,7 +765,7 @@ if ((BOOT_SERVICE == 1)); then
     until [[ "$(systemctl is-active "$UNIT" || true)" == "active" && \
              "$(invocation)" != "$previous_invocation" ]]; do
       ((SECONDS < deadline)) || fail "[$label] the boot service did not start within ${DEPLOY_TIMEOUT}s"
-      sleep 2
+      sleep 0.5
     done
   }
   # Most of this phase runs with an operator proxy set, because the previous
@@ -1072,9 +1072,11 @@ PY
   docker start "$REDIS_CONTAINER" >/dev/null
   BACK_AT=$SECONDS
   until [[ "$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$APP_CONTAINER")" == \
+           "running/healthy" && \
+           "$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$REDIS_CONTAINER")" == \
            "running/healthy" ]]; do
     ((SECONDS < BACK_AT + 240)) || fail "the application did not come back by itself after Redis returned"
-    sleep 2
+    sleep 0.5
   done
   echo "healthy_after_redis_seconds=$((SECONDS - BACK_AT))" >> "$DIAGNOSTICS_DIR/worker-loss.txt"
   echo "restarts=$(( $(docker inspect --format '{{.RestartCount}}' "$APP_CONTAINER") - RESTARTS_BEFORE ))" \
@@ -1169,7 +1171,7 @@ PY
   RECOVERY_DEADLINE=$((SECONDS + DEPLOY_TIMEOUT))
   until [[ "$(systemctl is-active "$UNIT" || true)" == "active" ]]; do
     ((SECONDS < RECOVERY_DEADLINE)) || fail "the boot service did not recover after its setting was repaired"
-    sleep 2
+    sleep 0.5
   done
   echo "retries_before_recovery=$(systemctl show --property NRestarts --value "$UNIT")" \
     > "$DIAGNOSTICS_DIR/boot-service-retries.txt"

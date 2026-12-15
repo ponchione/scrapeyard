@@ -17,6 +17,11 @@ DEPENDENCY_EXCEPTIONS="$ROOT_DIR/security/trivy-dependency-exceptions.yaml"
 SYFT_IMAGE="anchore/syft:v1.27.1@sha256:844ed6a928ef9396fac26d1de374e71dcaf80df14f05841670ed41619c5a718f"
 TRIVY_IMAGE="aquasec/trivy:0.65.0@sha256:a22415a38938a56c379387a8163fcb0ce38b10ace73e593475d3658d578b2436"
 
+if [[ "${1:-}" == "--print-scanner-images" ]]; then
+  printf '%s\n%s\n' "$SYFT_IMAGE" "$TRIVY_IMAGE"
+  exit 0
+fi
+
 for command in docker mkdir python3; do
   command -v "$command" >/dev/null 2>&1 || {
     echo "container security scan: $command is required" >&2

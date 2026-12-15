@@ -215,20 +215,6 @@ def create(directory: Path, revision: str) -> None:
         suffix = re.sub(r"[^a-z0-9]", "", bundle.name.removeprefix(".release-")) or "0"
         project = f"scrapeyard-release-{suffix}"
         tag = f"{project}-scrapeyard"
-        subprocess.run(
-            [
-                "docker",
-                "build",
-                "--label",
-                f"org.opencontainers.image.revision={revision}",
-                "--tag",
-                tag,
-                ".",
-            ],
-            cwd=source,
-            check=True,
-        )
-        image = run("docker", "image", "inspect", "--format", "{{.Id}}", tag, cwd=source)
         # The placeholders above let Compose resolve image references; never retain
         # a rendered deployment environment or its secrets in the release bundle.
         production = json.loads(
@@ -244,27 +230,58 @@ def create(directory: Path, revision: str) -> None:
                 env=env,
             )
         )
-        images = {"scrapeyard": image}
         dependency_refs = {
             name: production["services"][name]["image"] for name in ("redis", "egress-probe")
         }
-        with ThreadPoolExecutor(max_workers=len(dependency_refs)) as pool:
-            pulls = {
-                name: pool.submit(
+        prepull_refs = list(dependency_refs.values())
+        fixture_image = config.get("services", {}).get("fixture", {}).get("image")
+        if isinstance(fixture_image, str) and fixture_image and fixture_image not in prepull_refs:
+            prepull_refs.append(fixture_image)
+        scan_script = source / "scripts" / "run_container_security_scan.sh"
+        if scan_script.is_file():
+            for match in re.finditer(
+                r'^(?:SYFT|TRIVY)_IMAGE="([^"]+)"$',
+                scan_script.read_text(encoding="utf-8"),
+                re.M,
+            ):
+                if match.group(1) not in prepull_refs:
+                    prepull_refs.append(match.group(1))
+        build_command = [
+            "docker",
+            "build",
+            "--label",
+            f"org.opencontainers.image.revision={revision}",
+            "--tag",
+            tag,
+            ".",
+        ]
+        # Pull the pinned sidecar, fixture, and scanner images while building
+        # the application image so security scanning and qualification start
+        # without waiting on image downloads.
+        with ThreadPoolExecutor(max_workers=len(prepull_refs) + 1) as pool:
+            build_future = pool.submit(subprocess.run, build_command, cwd=source, check=True)
+            pulls = [
+                pool.submit(
                     subprocess.run,
                     ["docker", "pull", "--quiet", reference],
                     cwd=source,
                     check=True,
                 )
-                for name, reference in dependency_refs.items()
-            }
-            for future in pulls.values():
+                for reference in prepull_refs
+            ]
+            build_future.result()
+            for future in pulls:
                 future.result()
+        image = run("docker", "image", "inspect", "--format", "{{.Id}}", tag, cwd=source)
+        images = {"scrapeyard": image}
         for name, reference in dependency_refs.items():
             images[name] = run(
                 "docker", "image", "inspect", "--format", "{{.Id}}", reference, cwd=source
             )
         # Root runs all three images on the host, so each passes the gate.
+        # Keep security scanning and qualification sequential: running Trivy and
+        # Syft's 4+ GiB image exports concurrently with qualification's SIGKILL
+        # recovery loop saturates the Docker daemon and trips recovery timeouts.
         env["SCRAPEYARD_SECURITY_REPORT_DIR"] = str(bundle / "security-reports")
         subprocess.run(
             ["./scripts/run_container_security_scan.sh", *images.values()],
@@ -316,12 +333,31 @@ def create(directory: Path, revision: str) -> None:
     print(f"Retained scanned and qualified release {revision}: {directory}")
 
 
+def _images_present(directory: Path, image_ids: tuple[str, ...]) -> bool:
+    for image in image_ids:
+        try:
+            loaded = run("docker", "image", "inspect", "--format", "{{.Id}}", image, cwd=directory)
+        except subprocess.CalledProcessError:
+            return False
+        if loaded != image:
+            return False
+    return True
+
+
 def load_images(directory: Path) -> None:
     manifest = verify(directory)
+    expected = tuple(manifest["images"].values())
+    # All three images are content-addressed sha256 IDs and the release
+    # directory (including images.tar) was just verified against manifest.json.
+    # Avoid re-streaming the multi-GiB tarball on restarts/rollbacks when the
+    # local daemon already holds every exact image ID.
+    if _images_present(directory, expected):
+        print(f"Verified already-loaded release {manifest['revision']}")
+        return
     subprocess.run(
         ["docker", "image", "load", "--input", str(directory / "images.tar")], check=True
     )
-    for image in manifest["images"].values():
+    for image in expected:
         try:
             loaded = run("docker", "image", "inspect", "--format", "{{.Id}}", image, cwd=directory)
         except subprocess.CalledProcessError:

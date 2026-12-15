@@ -208,7 +208,7 @@ USER 10001:10001
 RUN --network=none python -c 'from camoufox.utils import launch_options; [launch_options(os=os, headless=True) for os in ("linux", "windows", "macos")]'
 EXPOSE 8420
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --start-interval=2s --retries=3 \
     CMD ["python", "-m", "scrapeyard.runtime.healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/scrapeyard-entrypoint"]
