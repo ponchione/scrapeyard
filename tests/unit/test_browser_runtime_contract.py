@@ -5,6 +5,8 @@ import json
 import re
 from pathlib import Path
 
+import yaml
+
 from scripts import derive_seccomp_profile
 
 
@@ -243,3 +245,20 @@ def test_seccomp_profile_refuses_io_uring_and_the_socket_families_moby_refuses()
     # On the direct `socket` call only: AppArmor closes the 32-bit path.
     assert not admits(38)  # AF_ALG: the kernel's crypto interface
     assert not admits(40)  # AF_VSOCK: the hypervisor's sockets
+
+
+def test_production_uvicorn_command_pins_bounded_h11_http_parser() -> None:
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))
+    compose_command = compose["services"]["scrapeyard"]["command"]
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+    cmd_match = re.search(r"(?m)^CMD (\[.+\])$", dockerfile)
+    assert cmd_match is not None
+    dockerfile_command = json.loads(cmd_match.group(1))
+
+    assert compose_command == dockerfile_command
+    assert compose_command[compose_command.index("--http") + 1] == "h11"
+    assert (
+        compose_command[compose_command.index("--h11-max-incomplete-event-size") + 1]
+        == "32768"
+    )
+    assert compose_command[-2:] == ["--workers", "1"]

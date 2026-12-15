@@ -925,3 +925,235 @@ async def test_close_db_closes_connections_and_supports_reinitialization(
         assert (await cursor.fetchone())[0] == 1
 
     assert new_connection is not old_connection
+
+
+async def _seed_job_with_fk_children(db_dir: Path) -> None:
+    async with get_db("jobs.db") as db:
+        await db.execute(
+            """INSERT INTO jobs
+               (job_id, project, name, status, config_yaml, created_at, current_run_id)
+               VALUES ('job-1', 'proj', 'name-1', 'queued', '{}',
+                       '2026-01-01T00:00:00+00:00', 'run-1')"""
+        )
+        await db.execute(
+            """INSERT INTO scrape_idempotency
+               (caller_scope, key_digest, request_hash, job_id, run_id,
+                response_mode, created_at, expires_at)
+               VALUES ('caller', 'digest-1', 'hash-1', 'job-1', 'run-1',
+                       'async', '2026-01-01T00:00:00+00:00',
+                       '2026-01-02T00:00:00+00:00')"""
+        )
+        await db.execute(
+            """INSERT INTO queued_run_snapshots
+               (run_id, job_id, trigger, config_hash, config_yaml, queued_at)
+               VALUES ('run-1', 'job-1', 'adhoc', 'hash-1', '{}',
+                       '2026-01-01T00:00:00+00:00')"""
+        )
+        await db.commit()
+
+
+_REBUILD_JOBS_SQL = """
+DROP TRIGGER job_runs_lifetime_summary_after_insert;
+
+CREATE TABLE jobs_rebuilt (
+    job_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    config_yaml TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    schedule_cron TEXT,
+    schedule_enabled INTEGER NOT NULL DEFAULT 1,
+    current_run_id TEXT,
+    deletion_requested_at TEXT,
+    delete_results_on_delete INTEGER,
+    schedule_timezone TEXT NOT NULL DEFAULT 'UTC',
+    config_hash TEXT NOT NULL DEFAULT '',
+    current_trigger TEXT,
+    lifetime_run_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    schedule_failure_at TEXT,
+    schedule_failure_code TEXT,
+    schedule_consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    rebuilt_note TEXT,
+    UNIQUE (project, name)
+);
+
+INSERT INTO jobs_rebuilt (
+    job_id, project, name, status, config_yaml, created_at, updated_at,
+    schedule_cron, schedule_enabled, current_run_id, deletion_requested_at,
+    delete_results_on_delete, schedule_timezone, config_hash, current_trigger,
+    lifetime_run_count, last_run_at, schedule_failure_at, schedule_failure_code,
+    schedule_consecutive_failures, rebuilt_note
+)
+SELECT
+    job_id, project, name, status, config_yaml, created_at, updated_at,
+    schedule_cron, schedule_enabled, current_run_id, deletion_requested_at,
+    delete_results_on_delete, schedule_timezone, config_hash, current_trigger,
+    lifetime_run_count, last_run_at, schedule_failure_at, schedule_failure_code,
+    schedule_consecutive_failures, 'migrated'
+FROM jobs;
+
+DROP TABLE jobs;
+ALTER TABLE jobs_rebuilt RENAME TO jobs;
+
+CREATE INDEX idx_jobs_adhoc_history_retention
+    ON jobs (status, updated_at, job_id)
+    WHERE schedule_cron IS NULL;
+CREATE INDEX idx_jobs_admission ON jobs (status, current_run_id)
+    WHERE status IN ('queued', 'running') AND current_run_id IS NOT NULL;
+CREATE INDEX idx_jobs_running_unowned ON jobs (job_id)
+    WHERE status = 'running' AND current_run_id IS NULL;
+CREATE INDEX idx_jobs_schedule_failures
+    ON jobs (schedule_failure_at, job_id)
+    WHERE schedule_failure_at IS NOT NULL;
+CREATE INDEX idx_jobs_scheduled ON jobs (job_id)
+    WHERE schedule_cron IS NOT NULL;
+
+CREATE TRIGGER job_runs_lifetime_summary_after_insert
+AFTER INSERT ON job_runs
+BEGIN
+    UPDATE jobs
+    SET lifetime_run_count = lifetime_run_count + 1,
+        last_run_at = CASE
+            WHEN last_run_at IS NULL OR NEW.started_at > last_run_at
+                THEN NEW.started_at
+            ELSE last_run_at
+        END
+    WHERE job_id = NEW.job_id;
+END;
+"""
+
+
+async def test_jobs_rebuild_migration_preserves_child_foreign_key_rows(tmp_path, monkeypatch):
+    import scrapeyard.storage.database as mod
+
+    db_dir = tmp_path / "db"
+    await init_db(str(db_dir))
+    await _seed_job_with_fk_children(db_dir)
+    await close_db()
+
+    package_dir = tmp_path / "pkg" / "scrapeyard"
+    sql_dir = tmp_path / "pkg" / "sql"
+    package_dir.mkdir(parents=True)
+    shutil.copytree(_SQL_DIR, sql_dir)
+    (sql_dir / "027_rebuild_jobs_for_test.sql").write_text(_REBUILD_JOBS_SQL, encoding="utf-8")
+    monkeypatch.setattr(mod.importlib.resources, "files", lambda _package: package_dir)
+    monkeypatch.setattr(
+        mod,
+        "_DB_MIGRATIONS",
+        {
+            **mod._DB_MIGRATIONS,
+            "jobs.db": (*mod._DB_MIGRATIONS["jobs.db"], "027_rebuild_jobs_for_test.sql"),
+        },
+    )
+
+    await init_db(str(db_dir))
+
+    async with get_db("jobs.db") as db:
+        fk_state = await (await db.execute("PRAGMA foreign_keys")).fetchone()
+        assert fk_state is not None and tuple(fk_state) == (1,)
+        job_row = await (
+            await db.execute("SELECT job_id, rebuilt_note FROM jobs WHERE job_id = 'job-1'")
+        ).fetchone()
+        assert tuple(job_row) == ("job-1", "migrated")
+        idem_rows = await (
+            await db.execute("SELECT job_id, run_id FROM scrape_idempotency")
+        ).fetchall()
+        assert [tuple(row) for row in idem_rows] == [("job-1", "run-1")]
+        snapshot_rows = await (
+            await db.execute("SELECT run_id, job_id FROM queued_run_snapshots")
+        ).fetchall()
+        assert [tuple(row) for row in snapshot_rows] == [("run-1", "job-1")]
+        ledger_row = await (
+            await db.execute(
+                "SELECT filename FROM schema_migrations WHERE migration_id = '027'"
+            )
+        ).fetchone()
+        assert tuple(ledger_row) == ("027_rebuild_jobs_for_test.sql",)
+
+        # Foreign-key enforcement and cascade behavior remain active afterwards.
+        await db.execute("DELETE FROM jobs WHERE job_id = 'job-1'")
+        await db.commit()
+        assert (
+            await (await db.execute("SELECT COUNT(*) FROM scrape_idempotency")).fetchone()
+        )[0] == 0
+        assert (
+            await (await db.execute("SELECT COUNT(*) FROM queued_run_snapshots")).fetchone()
+        )[0] == 0
+
+
+async def test_migration_failing_foreign_key_check_rolls_back_and_restores_foreign_keys(
+    tmp_path, monkeypatch
+):
+    import scrapeyard.storage.database as mod
+
+    db_dir = tmp_path / "db"
+    await init_db(str(db_dir))
+    await _seed_job_with_fk_children(db_dir)
+    await close_db()
+
+    bad_migration = mod.Migration(
+        migration_id="027",
+        filename="027_break_fk.sql",
+        sql="DELETE FROM jobs WHERE job_id = 'job-1';",
+        checksum="deadbeef",
+    )
+    async with aiosqlite.connect(db_dir / "jobs.db") as db:
+        for pragma in mod._CONNECTION_PRAGMAS:
+            await db.execute(pragma)
+        assert await (await db.execute("PRAGMA foreign_keys")).fetchone() == (1,)
+        with pytest.raises(RuntimeError, match="foreign key check"):
+            await mod._apply_migration(db, bad_migration)
+        assert not db.in_transaction
+        assert await (await db.execute("PRAGMA foreign_keys")).fetchone() == (1,)
+
+        invalid_migration = mod.Migration(
+            migration_id="027",
+            filename="027_invalid.sql",
+            sql="DELETE FROM jobs WHERE job_id = 'job-1'; INVALID SQL;",
+            checksum="deadbeef",
+        )
+        with pytest.raises(aiosqlite.OperationalError):
+            await mod._apply_migration(db, invalid_migration)
+        assert not db.in_transaction
+        assert await (await db.execute("PRAGMA foreign_keys")).fetchone() == (1,)
+
+    package_dir = tmp_path / "pkg" / "scrapeyard"
+    sql_dir = tmp_path / "pkg" / "sql"
+    package_dir.mkdir(parents=True)
+    shutil.copytree(_SQL_DIR, sql_dir)
+    (sql_dir / "027_break_fk.sql").write_text(
+        "DELETE FROM jobs WHERE job_id = 'job-1';", encoding="utf-8"
+    )
+    monkeypatch.setattr(mod.importlib.resources, "files", lambda _package: package_dir)
+    monkeypatch.setattr(
+        mod,
+        "_DB_MIGRATIONS",
+        {
+            **mod._DB_MIGRATIONS,
+            "jobs.db": (*mod._DB_MIGRATIONS["jobs.db"], "027_break_fk.sql"),
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="foreign key check"):
+        await init_db(str(db_dir))
+
+    async with aiosqlite.connect(db_dir / "jobs.db") as db:
+        assert (
+            await (await db.execute("SELECT COUNT(*) FROM jobs WHERE job_id = 'job-1'")).fetchone()
+        )[0] == 1
+        assert (
+            await (await db.execute("SELECT COUNT(*) FROM scrape_idempotency")).fetchone()
+        )[0] == 1
+        assert (
+            await (await db.execute("SELECT COUNT(*) FROM queued_run_snapshots")).fetchone()
+        )[0] == 1
+        assert (
+            await (
+                await db.execute(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE migration_id = '027'"
+                )
+            ).fetchone()
+        )[0] == 0
