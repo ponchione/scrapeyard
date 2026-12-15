@@ -18,7 +18,7 @@ import regex
 from scrapeyard.common.settings import get_settings
 
 # Pattern matching spec-style func("arg1", "arg2") syntax.
-_FUNC_RE = re.compile(r"^(\w+)\((.*)\)$")
+_FUNC_RE = re.compile(r"^(\w+)\((.*)\)$", re.DOTALL)
 _PIPELINE_PREFIX_RE = re.compile(r"\s*(?:(extract:|regex:)|\w+\s*\()")
 _CSV_FIELD_RE = re.compile(r'(?:^|,)( *"(?:[^"]|"")*"|[^,]*)')
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -89,12 +89,14 @@ def split_transform_pipeline(raw: str) -> list[str]:
     quote_open = False
     parentheses = 0
     character_class = False
+    is_func_call = False
     index = 0
     while index < len(raw):
         if index == start:
             # Classify each step once; never copy a growing argument prefix.
             prefix = _PIPELINE_PREFIX_RE.match(raw, start)
             prefix_end = prefix.end() if prefix else -1
+            is_func_call = bool(prefix and prefix[1] is None)
             pattern_end = -1
             if prefix and prefix[1] == "extract:":
                 pattern_end = len(raw)
@@ -115,7 +117,7 @@ def split_transform_pipeline(raw: str) -> list[str]:
         if character == "\\":
             index += 2
             continue
-        if character == '"' and parentheses:
+        if character == '"' and parentheses and is_func_call:
             quote_open = True
         elif character == "[" and colon_pattern:
             character_class = True
@@ -172,6 +174,10 @@ def _raise_output_limit(observed: int, limit: int) -> None:
     )
 
 
+def _utf8_byte_length(value: str) -> int:
+    return len(value) if value.isascii() else len(value.encode("utf-8"))
+
+
 def checked_selector_value_size(value: str, *, limit: int | None = None) -> int:
     """Return a value's UTF-8 size, rejecting it before avoidable allocation."""
 
@@ -180,68 +186,86 @@ def checked_selector_value_size(value: str, *, limit: int | None = None) -> int:
     # second large allocation merely to discover an already-over-limit value.
     if len(value) > resolved_limit:
         _raise_output_limit(len(value), resolved_limit)
+    if value.isascii():
+        return len(value)
     size = len(value.encode("utf-8"))
     if size > resolved_limit:
         _raise_output_limit(size, resolved_limit)
     return size
 
 
-def _bounded(transform: Callable[[str], str]) -> Callable[[str], str]:
-    def _apply(value: str) -> str:
-        checked_selector_value_size(value)
-        transformed = transform(value)
-        checked_selector_value_size(transformed)
-        return transformed
+class _BoundedTransformStep:
+    """Standalone bounded transform callable that also exposes its unwrapped step."""
 
-    return _apply
+    __slots__ = ("step",)
 
+    def __init__(self, step: Callable[[str, int], str]) -> None:
+        self.step = step
 
-def _bounded_concat(value: str, addition: str, *, prepend: bool) -> str:
-    limit = selector_value_limit()
-    predicted = checked_selector_value_size(value, limit=limit) + len(addition.encode("utf-8"))
-    if predicted > limit:
-        _raise_output_limit(predicted, limit)
-    return addition + value if prepend else value + addition
+    def __call__(self, value: str) -> str:
+        limit = selector_value_limit()
+        checked_selector_value_size(value, limit=limit)
+        return self.step(value, limit)
 
 
-def _bounded_literal_replace(value: str, old: str, new: str) -> str:
-    limit = selector_value_limit()
-    current = checked_selector_value_size(value, limit=limit)
-    occurrences = value.count(old)
-    predicted = current + occurrences * (len(new.encode("utf-8")) - len(old.encode("utf-8")))
-    if predicted > limit:
-        _raise_output_limit(predicted, limit)
-    return value.replace(old, new)
+def _bounded_step(step: Callable[[str, int], str]) -> Callable[[str], str]:
+    return _BoundedTransformStep(step)
 
 
 def _bounded_regex_replace(
     compiled: regex.Pattern[str],
     replacement: str,
     value: str,
+    *,
+    limit: int | None = None,
+    check_input: bool = True,
 ) -> str:
     """Build a regex replacement incrementally under the value byte ceiling."""
 
-    limit = selector_value_limit()
-    checked_selector_value_size(value, limit=limit)
-    output = io.StringIO()
+    resolved_limit = selector_value_limit() if limit is None else limit
+    if check_input:
+        checked_selector_value_size(value, limit=resolved_limit)
     output_bytes = 0
+    if compiled.flags & regex.REVERSE:
+        chunks: list[str] = []
+        last_start = len(value)
+        try:
+            for match in compiled.finditer(value, timeout=_regex_timeout_seconds()):
+                unchanged = value[match.end() : last_start]
+                expanded = match.expand(replacement)
+                output_bytes += _utf8_byte_length(unchanged) + _utf8_byte_length(expanded)
+                if output_bytes > resolved_limit:
+                    _raise_output_limit(output_bytes, resolved_limit)
+                chunks.append(unchanged)
+                chunks.append(expanded)
+                last_start = match.start()
+        except TimeoutError as exc:
+            raise TransformTimeoutError("Regex replacement transform timed out") from exc
+        head = value[:last_start]
+        output_bytes += _utf8_byte_length(head)
+        if output_bytes > resolved_limit:
+            _raise_output_limit(output_bytes, resolved_limit)
+        chunks.append(head)
+        return "".join(reversed(chunks))
+
+    output = io.StringIO()
     last_end = 0
     try:
         for match in compiled.finditer(value, timeout=_regex_timeout_seconds()):
             unchanged = value[last_end : match.start()]
             expanded = match.expand(replacement)
-            output_bytes += len(unchanged.encode("utf-8")) + len(expanded.encode("utf-8"))
-            if output_bytes > limit:
-                _raise_output_limit(output_bytes, limit)
+            output_bytes += _utf8_byte_length(unchanged) + _utf8_byte_length(expanded)
+            if output_bytes > resolved_limit:
+                _raise_output_limit(output_bytes, resolved_limit)
             output.write(unchanged)
             output.write(expanded)
             last_end = match.end()
     except TimeoutError as exc:
         raise TransformTimeoutError("Regex replacement transform timed out") from exc
     tail = value[last_end:]
-    output_bytes += len(tail.encode("utf-8"))
-    if output_bytes > limit:
-        _raise_output_limit(output_bytes, limit)
+    output_bytes += _utf8_byte_length(tail)
+    if output_bytes > resolved_limit:
+        _raise_output_limit(output_bytes, resolved_limit)
     output.write(tail)
     return output.getvalue()
 
@@ -278,25 +302,17 @@ _SIMPLE_ESCAPES: dict[str, int] = {
 }
 
 
-def _apply_inline_flags(
-    spec: str,
-    current_flags: int,
-    *,
-    version_override: int | None = None,
-) -> tuple[int, int | None]:
+def _apply_inline_flags(spec: str, current_flags: int) -> int:
     """Apply an inline regex flag string like 'fi', '-i', or 'V1i'."""
     add_part, _, remove_part = spec.partition("-")
     flags = current_flags
-    version = version_override
     idx = 0
     while idx < len(add_part):
         if add_part[idx : idx + 2] == "V1":
-            version = int(regex.VERSION1)
             flags |= int(regex.VERSION1) | int(regex.FULLCASE)
             idx += 2
             continue
         if add_part[idx : idx + 2] == "V0":
-            version = int(regex.VERSION0)
             flags = (flags | int(regex.VERSION0)) & ~int(regex.FULLCASE)
             idx += 2
             continue
@@ -304,7 +320,7 @@ def _apply_inline_flags(
         idx += 1
     for ch in remove_part:
         flags &= ~_FLAG_LETTERS.get(ch, 0)
-    return flags, version
+    return flags
 
 
 def _read_escape_codepoint(pattern: str, index: int) -> tuple[int | None, int]:
@@ -516,10 +532,12 @@ def _scan_inline_group_header(pattern: str, index: int) -> tuple[str, int, str]:
 def _collect_global_flags(pattern: str) -> int:
     """Collect unscoped inline flags (x, i, f, V0, V1) that apply to *pattern*."""
     global_flags = 0
+    seen_flags: set[int] = {global_flags}
+    union_flags = global_flags
+    length = len(pattern)
     while True:
         found = global_flags
         index = 0
-        length = len(pattern)
         while index < length:
             index = _skip_verbose_trivia(pattern, index, found)
             if index >= length:
@@ -532,12 +550,16 @@ def _collect_global_flags(pattern: str) -> int:
             elif ch == "(" and index + 1 < length and pattern[index + 1] == "?":
                 kind, next_idx, flag_spec = _scan_inline_group_header(pattern, index + 2)
                 if kind == "unscoped_flags":
-                    found, _ = _apply_inline_flags(flag_spec, found)
+                    found = _apply_inline_flags(flag_spec, found)
                 index = next_idx
             else:
                 index += 1
         if found == global_flags:
             return global_flags
+        if found in seen_flags:
+            return union_flags | found
+        seen_flags.add(found)
+        union_flags |= found
         global_flags = found
 
 
@@ -578,14 +600,14 @@ def _regex_expansion(pattern: str, *, limit: int) -> tuple[int, int]:
                         index = body_start
                         continue
                     if kind == "unscoped_flags":
-                        local_flags, _ = _apply_inline_flags(flag_spec, local_flags)
+                        local_flags = _apply_inline_flags(flag_spec, local_flags)
                         index = body_start
                         continue
                     if kind == "atom":
                         index = body_start
                         atom_cost = 1
                     elif kind == "scoped_flags":
-                        inner_flags, _ = _apply_inline_flags(flag_spec, local_flags)
+                        inner_flags = _apply_inline_flags(flag_spec, local_flags)
                         inner_cost, index = _parse_expr(body_start, inner_flags, depth + 1)
                         atom_cost = 1 + inner_cost
                     else:
@@ -717,65 +739,96 @@ def parse_transform(raw: str) -> Callable[[str], str]:
         args = parts[1:] if len(parts) > 1 else []
     _validate_arity(name, raw, args)
 
-    transform: Callable[[str], str]
+    step: Callable[[str, int], str]
     if name == "trim":
-        transform = str.strip
+
+        def _trim(value: str, _limit: int) -> str:
+            return value.strip()
+
+        step = _trim
     elif name == "collapse_whitespace":
 
-        def _collapse_whitespace(value: str) -> str:
+        def _collapse_whitespace(value: str, _limit: int) -> str:
             return _WHITESPACE_RE.sub(" ", value).strip()
 
-        transform = _collapse_whitespace
+        step = _collapse_whitespace
     elif name == "lowercase":
-        transform = str.lower
+
+        def _lowercase(value: str, limit: int) -> str:
+            transformed = value.lower()
+            if not value.isascii():
+                checked_selector_value_size(transformed, limit=limit)
+            return transformed
+
+        step = _lowercase
     elif name == "uppercase":
-        transform = str.upper
+
+        def _uppercase(value: str, limit: int) -> str:
+            transformed = value.upper()
+            if not value.isascii():
+                checked_selector_value_size(transformed, limit=limit)
+            return transformed
+
+        step = _uppercase
     elif name == "prepend":
         prefix = args[0]
+        prefix_bytes = _utf8_byte_length(prefix)
 
-        def _prepend(value: str) -> str:
-            return _bounded_concat(value, prefix, prepend=True)
+        def _prepend(value: str, limit: int) -> str:
+            predicted = _utf8_byte_length(value) + prefix_bytes
+            if predicted > limit:
+                _raise_output_limit(predicted, limit)
+            return prefix + value
 
-        transform = _prepend
+        step = _prepend
     elif name == "append":
         suffix = args[0]
+        suffix_bytes = _utf8_byte_length(suffix)
 
-        def _append(value: str) -> str:
-            return _bounded_concat(value, suffix, prepend=False)
+        def _append(value: str, limit: int) -> str:
+            predicted = _utf8_byte_length(value) + suffix_bytes
+            if predicted > limit:
+                _raise_output_limit(predicted, limit)
+            return value + suffix
 
-        transform = _append
+        step = _append
     elif name == "replace":
         old, new = args[0], args[1]
+        byte_delta = _utf8_byte_length(new) - _utf8_byte_length(old)
 
-        def _replace(value: str) -> str:
-            return _bounded_literal_replace(value, old, new)
+        def _replace(value: str, limit: int) -> str:
+            if byte_delta > 0:
+                predicted = _utf8_byte_length(value) + value.count(old) * byte_delta
+                if predicted > limit:
+                    _raise_output_limit(predicted, limit)
+            return value.replace(old, new)
 
-        transform = _replace
+        step = _replace
     elif name == "remove":
         needle = args[0]
 
-        def _remove(value: str) -> str:
-            return _bounded_literal_replace(value, needle, "")
+        def _remove(value: str, _limit: int) -> str:
+            return value.replace(needle, "")
 
-        transform = _remove
+        step = _remove
     elif name == "strip_prefix":
         prefix = args[0]
 
-        def _strip_prefix(value: str, p: str = prefix) -> str:
+        def _strip_prefix(value: str, _limit: int, p: str = prefix) -> str:
             return value.removeprefix(p)
 
-        transform = _strip_prefix
+        step = _strip_prefix
     elif name == "strip_suffix":
         suffix = args[0]
 
-        def _strip_suffix(value: str, sf: str = suffix) -> str:
+        def _strip_suffix(value: str, _limit: int, sf: str = suffix) -> str:
             return value.removesuffix(sf)
 
-        transform = _strip_suffix
+        step = _strip_suffix
     elif name == "extract":
         compiled = _compile_regex(args[0])
 
-        def _extract(value: str, c: regex.Pattern[str] = compiled) -> str:
+        def _extract(value: str, _limit: int, c: regex.Pattern[str] = compiled) -> str:
             try:
                 match = c.search(value, timeout=_regex_timeout_seconds())
             except TimeoutError as exc:
@@ -786,36 +839,51 @@ def parse_transform(raw: str) -> Callable[[str], str]:
                 return match.group(1) or ""
             return match.group(0)
 
-        transform = _extract
+        step = _extract
     elif name == "default":
         fallback = args[0]
+        fallback_bytes = _utf8_byte_length(fallback)
 
-        def _default(value: str) -> str:
-            return value if value.strip() else _bounded_concat("", fallback, prepend=False)
+        def _default(value: str, limit: int) -> str:
+            if value.strip():
+                return value
+            if fallback_bytes > limit:
+                _raise_output_limit(fallback_bytes, limit)
+            return fallback
 
-        transform = _default
+        step = _default
     elif name == "regex":
         pattern, replacement = args[0], args[1]
         compiled = _compile_regex(pattern)
         _check_replacement(compiled, replacement)
 
-        def _replace_regex(value: str) -> str:
-            return _bounded_regex_replace(compiled, replacement, value)
+        def _replace_regex(value: str, limit: int) -> str:
+            return _bounded_regex_replace(
+                compiled,
+                replacement,
+                value,
+                limit=limit,
+                check_input=False,
+            )
 
-        transform = _replace_regex
+        step = _replace_regex
     elif name == "join":
         raise ValueError(
             f"'join' is a list-level operation not supported as a per-value transform. Got '{raw}'"
         )
     else:
         raise ValueError(f"Unknown transform: '{name}'")
-    return _bounded(transform)
+    return _bounded_step(step)
 
 
 def apply_transforms(value: str, transforms: list[Callable[[str], str]]) -> str:
     """Chain transforms left-to-right, returning the final string."""
-    checked_selector_value_size(value)
+    limit = selector_value_limit()
+    checked_selector_value_size(value, limit=limit)
     for transform in transforms:
-        value = transform(value)
-        checked_selector_value_size(value)
+        if isinstance(transform, _BoundedTransformStep):
+            value = transform.step(value, limit)
+        else:
+            value = transform(value)
+            checked_selector_value_size(value, limit=limit)
     return value

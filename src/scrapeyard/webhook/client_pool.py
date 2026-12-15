@@ -14,6 +14,7 @@ from scrapeyard.common.async_tools import (
     AwaitableCancelled,
     MonotonicDeadline,
     await_cleanup,
+    consume_result_when_done,
     shield,
 )
 
@@ -74,6 +75,7 @@ class WebhookClientPool:
         """Lease a hostname-isolated client without exceeding the cache bound."""
 
         evicted_client: httpx.AsyncClient | None = None
+        evicted_hostname: str | None = None
         client: httpx.AsyncClient | None = None
         try:
             while True:
@@ -137,21 +139,23 @@ class WebhookClientPool:
                 except Exception:
                     logger.exception(
                         "Failed to close evicted webhook client hostname=%s",
-                        logical_hostname,
+                        evicted_hostname,
                     )
             raise
 
         assert client is not None
         if evicted_client is not None:
+            close_task = asyncio.create_task(evicted_client.aclose())
             try:
-                await shield(evicted_client.aclose())
+                await shield(close_task)
             except asyncio.CancelledError:
-                await self.release(logical_hostname, client)
+                consume_result_when_done(close_task)
+                await await_cleanup(self.release(logical_hostname, client))
                 raise
             except Exception:
                 logger.exception(
                     "Failed to close evicted webhook client hostname=%s",
-                    logical_hostname,
+                    evicted_hostname,
                 )
         return client
 

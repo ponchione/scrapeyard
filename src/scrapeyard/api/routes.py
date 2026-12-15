@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,7 +14,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 from yaml import YAMLError
 
-from scrapeyard.api.auth import AuthScope, authorize_request, get_authenticated_caller
+from scrapeyard.api.auth import (
+    AuthenticatedCaller,
+    AuthScope,
+    authorize_request,
+    get_authenticated_caller,
+)
 from scrapeyard.api.dependencies import (
     get_domain_guard,
     get_error_store,
@@ -52,13 +58,17 @@ from scrapeyard.api.response_utils import (
     no_content_response,
     raise_json_error,
 )
-from scrapeyard.api.result_responses import encoded_result_response
+from scrapeyard.api.result_responses import (
+    ResultResponseSizeExceeded,
+    encoded_result_response,
+)
 from scrapeyard.api.scrape_submission import (
     IdempotencyConflictError,
     IdempotencyContext,
     submit_scrape_job,
 )
 from scrapeyard.api.serializers import (
+    lookup_redacted_job_config,
     redact_job_config,
     serialize_error_record,
     serialize_job_created,
@@ -91,6 +101,7 @@ from scrapeyard.storage.protocols import ErrorStore, JobStore, ResultStore
 from scrapeyard.storage.secret_envelope import SecretKeyConfigurationError
 from scrapeyard.storage.types import (
     ResultArtifactReadError,
+    ResultMetadata,
     ScheduledJobMutationAction,
     ScheduledJobMutationOutcome,
 )
@@ -100,6 +111,17 @@ logger = logging.getLogger(__name__)
 # SQLite binds OFFSET as a signed 64-bit integer; a larger value is a client
 # error, not a database failure.
 _MAX_LIST_OFFSET = 2**63 - 1
+
+
+def _optional_store_method(store: Any, name: str) -> Callable[..., Any] | None:
+    """Return an optional concrete-store fast-path method without triggering mock synthesis."""
+    if name in getattr(store, "__dict__", ()):
+        attr = store.__dict__[name]
+        return attr if callable(attr) else None
+    if hasattr(type(store), name):
+        attr = getattr(store, name)
+        return attr if callable(attr) else None
+    return None
 
 
 def _register_schedule_snapshot(
@@ -173,6 +195,26 @@ async def _apply_scheduler_mutation(
 class ParsedYamlConfig:
     config_yaml: str
     config: ScrapeConfig
+    config_hash: str
+
+
+class _ProjectUnauthorizedError(Exception):
+    def __init__(self, project: str) -> None:
+        self.project = project
+        super().__init__(project)
+
+
+def _decode_and_load_yaml_config(
+    body: bytes,
+    caller: AuthenticatedCaller,
+) -> ParsedYamlConfig:
+    config_yaml = body.decode("utf-8")
+    config_hash = hashlib.sha256(body).hexdigest()
+    data, project = parse_config_project(config_yaml)
+    if not caller.permits_project(project):
+        raise _ProjectUnauthorizedError(project)
+    config = load_config_mapping(data)
+    return ParsedYamlConfig(config_yaml=config_yaml, config=config, config_hash=config_hash)
 
 
 def _is_yaml_request(request: Request) -> bool:
@@ -216,18 +258,20 @@ async def _read_valid_yaml_config(
 ) -> ParsedYamlConfig:
     if not _is_yaml_request(request):
         raise_json_error(415, "Content-Type must be application/x-yaml")
+    caller = authorize_request(request, scope)
     try:
         body = await request.body()
-        config_yaml = body.decode("utf-8")
-        data, project = await asyncio.to_thread(parse_config_project, config_yaml)
-        caller = authorize_request(request, scope, project=project)
-        config = await asyncio.to_thread(load_config_mapping, data)
+        parsed = await asyncio.to_thread(_decode_and_load_yaml_config, body, caller)
+        settings = get_settings()
         enforce_submission_transport_policy(
-            config,
+            parsed.config,
             caller=caller,
-            settings=get_settings(),
+            settings=settings,
         )
-        enforce_submission_page_cache_policy(config, settings=get_settings())
+        enforce_submission_page_cache_policy(parsed.config, settings=settings)
+    except _ProjectUnauthorizedError as exc:
+        authorize_request(request, scope, project=exc.project)
+        raise AssertionError("unreachable") from None  # pragma: no cover
     except RecursionError:
         raise_json_error(
             422,
@@ -235,7 +279,7 @@ async def _read_valid_yaml_config(
         )
     except (UnicodeDecodeError, ValidationError, TypeError, ValueError, YAMLError) as exc:
         raise_json_error(422, f"Invalid config: {_format_config_error(exc)}")
-    return ParsedYamlConfig(config_yaml, config)
+    return parsed
 
 
 def _resolve_admin_read_limit(limit: int | None) -> int:
@@ -367,6 +411,7 @@ async def scrape(
             sync_poll_delay_seconds=settings.sync_poll_delay_seconds,
             idempotency=idempotency,
             idempotency_retention_hours=settings.idempotency_retention_hours,
+            config_hash=parsed.config_hash,
         )
     except IdempotencyConflictError:
         raise_json_error(409, "Idempotency-Key was already used with different request content")
@@ -393,17 +438,20 @@ async def scrape(
             )
         except (KeyError, FileNotFoundError, ResultArtifactReadError):
             raise_json_error(404, "Completed result artifact is no longer available")
-        response = await encoded_result_response(
-            request,
-            pool=response_pool,
-            slot=slot,
-            job_id=submission.job_id,
-            run_id=submission.run_id,
-            status=submission.status,
-            artifact=payload.data,
-            compatibility=compatibility,
-            max_bytes=2 * settings.run_max_serialized_result_bytes,
-        )
+        try:
+            response = await encoded_result_response(
+                request,
+                pool=response_pool,
+                slot=slot,
+                job_id=submission.job_id,
+                run_id=submission.run_id,
+                status=submission.status,
+                artifact=payload.data,
+                compatibility=compatibility,
+                max_bytes=2 * settings.run_max_serialized_result_bytes,
+            )
+        except ResultResponseSizeExceeded:
+            raise_json_error(500, "Result response exceeds the configured response size ceiling")
     if submission.replayed:
         response.headers["Idempotency-Replayed"] = "true"
     return response
@@ -641,18 +689,51 @@ async def get_job(
     scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Any:
     """Get a single job by ID."""
-    authorize_request(request, AuthScope.read)
-    try:
-        job, run_count, last_run_at = await job_store.get_job_with_stats(job_id)
-    except KeyError:
-        raise_json_error(404, f"Job {job_id!r} not found")
-    _require_job_project(request, job.project, job_id)
+    caller = authorize_request(request, AuthScope.read)
+    fast_get = _optional_store_method(job_store, "get_job_with_stats_for_project")
+    if fast_get is not None:
+        try:
+            (
+                job,
+                run_count,
+                last_run_at,
+                runs,
+                cached_redacted,
+                verified_hash,
+            ) = await fast_get(
+                job_id,
+                allowed_projects=caller.projects,
+                runs_limit=10,
+                redacted_cache_lookup=lookup_redacted_job_config,
+            )
+        except KeyError:
+            raise_json_error(404, f"Job {job_id!r} not found")
+        redacted_config_yaml = (
+            cached_redacted
+            if cached_redacted is not None
+            else await redact_job_config(job.config_yaml, config_hash=verified_hash or None)
+        )
+    else:
+        if caller.projects is not None:
+            get_project = _optional_store_method(job_store, "get_job_project")
+            if get_project is not None:
+                try:
+                    project = await get_project(job_id)
+                except KeyError:
+                    raise_json_error(404, f"Job {job_id!r} not found")
+                _require_job_project(request, project, job_id)
+        try:
+            job, run_count, last_run_at = await job_store.get_job_with_stats(job_id)
+        except KeyError:
+            raise_json_error(404, f"Job {job_id!r} not found")
+        _require_job_project(request, job.project, job_id)
+        runs = await job_store.get_job_runs(job_id, limit=10)
+        redacted_config_yaml = await redact_job_config(job.config_yaml)
 
-    runs = await job_store.get_job_runs(job_id, limit=10)
     next_run_at = scheduler.get_next_run_time(job_id)
     return serialize_job_detail(
         job,
-        redacted_config_yaml=await redact_job_config(job.config_yaml),
+        redacted_config_yaml=redacted_config_yaml,
         runs=runs,
         run_count=run_count,
         last_run_at=last_run_at,
@@ -668,7 +749,20 @@ async def get_exact_run(
     job_store: JobStore = Depends(get_job_store),
 ) -> Any:
     """Read one immutable accepted run; unavailable history returns 404."""
-    authorize_request(request, AuthScope.read)
+    caller = authorize_request(request, AuthScope.read)
+    fast_get = _optional_store_method(job_store, "get_job_run_state_for_project")
+    if fast_get is not None:
+        permitted_job, state = await fast_get(
+            job_id,
+            run_id,
+            allowed_projects=caller.projects,
+        )
+        if not permitted_job:
+            raise_json_error(404, f"Job {job_id!r} not found")
+        if state is None:
+            raise_json_error(404, "Exact run identity is unavailable")
+        return state
+
     try:
         project = await job_store.get_job_project(job_id)
     except KeyError:
@@ -692,14 +786,14 @@ async def delete_job(
     worker_pool: WorkerPool = Depends(get_worker_pool),
 ) -> Response:
     """Reserve or resume safe deletion of a terminal/cancelled job."""
-    authorize_request(request, AuthScope.delete)
+    caller = authorize_request(request, AuthScope.delete)
     try:
         job = await job_store.get_job_metadata(job_id)
     except KeyError:
         job = None
-    if job is not None and not get_authenticated_caller(request).permits_project(job.project):
+    if job is None or not caller.permits_project(job.project):
         # An absent job's deletion is already done; another project's job must
-        # read the same, and is left alone.
+        # read the same, and is left alone without acquiring a write lock.
         return no_content_response()
     try:
         await delete_reserved_job(
@@ -726,18 +820,22 @@ async def cancel_job(
     scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Response:
     """Cancel the current queued/running delivery and wait for quiescence."""
-    if not {AuthScope.submit, AuthScope.delete} & get_authenticated_caller(request).scopes:
+    caller = get_authenticated_caller(request)
+    if run_id is None:
+        # Cancelling without an exact run_id always requires delete scope;
+        # enforce before the lookup so submit-only callers cannot probe existence.
+        authorize_request(request, AuthScope.delete)
+    elif not {AuthScope.submit, AuthScope.delete} & caller.scopes:
         # Before the lookup: a caller that may cancel nothing learns nothing.
-        # The scope named depends on the request alone: submit is the least
-        # that may cancel an exact run.
-        authorize_request(request, AuthScope.submit if run_id is not None else AuthScope.delete)
+        # submit is the least scope that may cancel an exact run.
+        authorize_request(request, AuthScope.submit)
     job = await _get_job_metadata_or_404(job_store, job_id)
     _require_job_project(request, job.project, job_id)
     scope = AuthScope.delete
     if (
         run_id is not None
         and job.schedule_cron is None
-        and AuthScope.delete not in get_authenticated_caller(request).scopes
+        and AuthScope.delete not in caller.scopes
     ):
         # A caller that may start an ad-hoc run may stop that exact run. Whatever
         # currently owns a job, and any scheduled job (cancelling one disables
@@ -766,7 +864,7 @@ async def get_results(
     job_id: str,
     request: Request,
     latest: bool = Query(True),
-    run_id: str | None = Query(None),
+    run_id: str | None = Query(None, min_length=1, max_length=256),
     compatibility: APICompatibility = Query(APICompatibility.v1),
     job_store: JobStore = Depends(get_job_store),
     result_store: ResultStore = Depends(get_result_store),
@@ -781,8 +879,8 @@ async def get_results(
     except KeyError:
         job = None
     if job is not None and not caller.permits_project(job.project):
-        # Another project's live job reads as absent, as its retained results do.
-        job = None
+        # Another project's live job reads as absent without touching results_meta.db.
+        raise_json_error(404, f"No results found for job {job_id!r}")
 
     if (
         run_id is None
@@ -802,32 +900,45 @@ async def get_results(
         if run_id is not None
         else (None if job is None else job.current_run_id)
     )
+    retained_metadata: ResultMetadata | None = None
     if job is None and caller.projects is not None:
         metadata = await result_store.get_result_metadata(job_id, result_run_id)
         if metadata is None or not caller.permits_project(metadata.project):
             # Retained-result ownership and absence intentionally share one
             # response so cross-project job/run IDs are not an enumeration oracle.
             raise_json_error(404, f"No results found for job {job_id!r}")
+        retained_metadata = metadata
         result_run_id = metadata.run_id
     settings = get_settings()
     response_pool = get_result_response_thread_pool()
     async with response_pool.request_capacity() as slot:
+        fast_get_result = (
+            _optional_store_method(result_store, "get_result_for_metadata")
+            if retained_metadata is not None
+            else None
+        )
         try:
-            payload = await result_store.get_result(job_id, run_id=result_run_id)
+            if fast_get_result is not None and retained_metadata is not None:
+                payload = await fast_get_result(retained_metadata)
+            else:
+                payload = await result_store.get_result(job_id, run_id=result_run_id)
         except (KeyError, FileNotFoundError, ResultArtifactReadError):
             raise_json_error(404, f"No results found for job {job_id!r}")
 
-        return await encoded_result_response(
-            request,
-            pool=response_pool,
-            slot=slot,
-            job_id=job_id,
-            run_id=payload.run_id,
-            status=payload.status,
-            artifact=payload.data,
-            compatibility=compatibility,
-            max_bytes=2 * settings.run_max_serialized_result_bytes,
-        )
+        try:
+            return await encoded_result_response(
+                request,
+                pool=response_pool,
+                slot=slot,
+                job_id=job_id,
+                run_id=payload.run_id,
+                status=payload.status,
+                artifact=payload.data,
+                compatibility=compatibility,
+                max_bytes=2 * settings.run_max_serialized_result_bytes,
+            )
+        except ResultResponseSizeExceeded:
+            raise_json_error(500, "Result response exceeds the configured response size ceiling")
 
 
 @router.get(

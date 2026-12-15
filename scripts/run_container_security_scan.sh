@@ -36,7 +36,7 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 # once instead of once per image, and every image is judged against the same
 # data. The volume lives only as long as this run.
 TRIVY_CACHE="$(docker volume create)"
-trap 'docker volume rm --force "$TRIVY_CACHE" >/dev/null' EXIT
+trap 'docker volume rm --force "$TRIVY_CACHE" >/dev/null 2>&1 || true' EXIT
 
 docker run --rm \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \

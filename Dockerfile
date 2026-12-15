@@ -169,19 +169,16 @@ RUN test "${TARGETARCH:-amd64}" = "amd64" && \
     && python -m camoufox path \
     && chown -R "${SCRAPEYARD_UID}:${SCRAPEYARD_GID}" /data /home/scrapeyard \
     && chmod 0750 /data /data/db /data/results /data/adaptive /data/logs \
+    # Camoufox verifies its pinned model archive and file hashes. Prepare the
+    # model and each OS identity's fontconfig before switching users: runtime
+    # browsers must not download or write package data or the browser cache.
+    && python -c 'from camoufox.utils import launch_options; [launch_options(os=os, headless=True) for os in ("linux", "windows", "macos")]' \
     && chmod -R a-w "${PLAYWRIGHT_BROWSERS_PATH}" "${XDG_CACHE_HOME}" /opt/node \
     && apt-get purge -y unzip \
     && apt-get autoremove -y \
     && dpkg-query -W -f='${Package}=${Version}\n' | sort \
         > /usr/share/scrapeyard-os-packages.txt \
     && rm -rf /var/lib/apt/lists/*
-
-# Camoufox verifies its pinned model archive and file hashes. Prepare the
-# model and each OS identity's fontconfig before switching users: runtime
-# browsers must not download or write package data or the browser cache.
-RUN chmod u+w "${XDG_CACHE_HOME}/camoufox" && \
-    python -c 'from camoufox.utils import launch_options; [launch_options(os=os, headless=True) for os in ("linux", "windows", "macos")]' && \
-    chmod -R a-w "${XDG_CACHE_HOME}"
 
 COPY src/ src/
 COPY sql/ sql/

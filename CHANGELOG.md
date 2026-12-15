@@ -13,6 +13,55 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
 
 ## Unreleased
 
+### Bug fixes, performance, accuracy, and cleanup
+- **Engine, transforms & extraction:** Fixed an infinite-loop DoS in regex flag
+  parsing (`_collect_global_flags`), colon-syntax regex quotes (`extract:([^"]+)`),
+  `(?r)` reverse regex replacement corruption, and multiline function-call
+  transforms; fixed browser/basic `Content-Type` charset DoS and libxml2
+  `LookupError` crashes; wired Scrapling 0.2.99 adaptive matching with
+  direct-then-relocate guardrails (`percentage=70`, immutable fingerprints,
+  child `_storage` binding, disabled on `_selector_debug`/pagination/optional
+  sibling fields); improved extraction speed ~1.9× via compiled `lxml.etree.XPath`
+  caching, fast iterative `dom_text`, lazy detection text extraction, and
+  shared per-target caches; improved MAP/stock/price/pagination accuracy
+  (multiline/`&nbsp;` collapsing, Unicode dashes and currency pairs, HTML ASCII
+  whitespace and `::attr(href)` in `resolve_href`, `repeated_url` before
+  `max_pages`); offloaded `populate_fetch_debug` off the event loop.
+- **Fetching, caches & guards:** Added post-click `page.url` SSRF validation;
+  fixed Playwright `request.failure` property capture and stripped internal
+  `_page_action_exception`/`_html_excerpt_captured` keys from `exc.debug`;
+  attached console/`requestfailed` listeners before `page.goto()`; hardened
+  `AssetCache`, `_ZstdDecoder`, IP-pinned `Domain=` cookies, `BrowserPool`,
+  `LocalDomainRateLimiter`, Redis Lua microsecond precision, `redact_proxy_url`,
+  `url_host_label` IP folding, `normalize_guard_host`, and `SubrequestFilter`.
+- **Queue, scheduler & common:** Prevented cancelled/deleting job resurrection
+  after stale-run recovery; ensured repaired terminal webhooks notify the
+  dispatcher even on partial reconciliation failure or scheduler recovery;
+  closed cancellation races in `RunHeartbeat.stop`, `RunBudget._cancel_owned`,
+  `WorkerPool`, `handle_budget_exhaustion`, `handle_worker_cancellation`, and
+  `process_all_targets`; fixed `7/step` and `n/step` cron day-of-week wrapping;
+  sped up `compact_json_size` ~4.2× and cgroup/settings/merge hot paths.
+- **Storage & webhooks:** Prevented `GET /jobs/{id}/runs/{run_id}` from
+  returning `status="deleting"` for cancelled-then-deleting unstarted runs;
+  shielded `db_transaction` commits and `LocalResultStore.save_result` rollback;
+  cleaned up superseded `queued_run_snapshots` in `queue_run()`; eliminated the
+  webhook coordinator's 20 Hz busy-loop during in-flight deliveries; sped up
+  scheduled/ad-hoc/excess-result retention, outbox summaries, startup secret
+  migration, and `AESGCM` cipher reuse with zero schema or envelope changes;
+  offloaded large AES-GCM crypto out of SQLite locks; added WAL truncation on
+  key rotation.
+- **API, runtime & ops:** Closed the `submit`-only cancel existence oracle;
+  enforced project auth before config decryption on `GET /jobs/{id}` with
+  per-store verified ciphertext caching; replaced `RateLimitMiddleware`
+  saturation scans with O(1) `OrderedDict` `Retry-After` (~650× faster) and
+  credential-identity bucketing; added single-flight concurrent probes in
+  `_refresh_metrics`, `ClientDisconnect` (499) and `ResultResponseSizeExceeded`
+  handlers, and `-inf` monotonic sentinels; fixed `security/deploy-release.sh`
+  oneshot `activating` detection, `scripts/benchmark_metadata.py`, failure-path
+  secret scanning in `scripts/run_release_qualification.sh`, `Dockerfile`
+  Camoufox layer copy-up, and shell/script hygiene; removed verified zero-ref
+  dead code across the repository.
+
 ### Monitoring
 - The host check judges a planned stop after 180 s instead of 600 s, and a
   failure then says `maintenance overdue:` with what has the application

@@ -69,6 +69,19 @@ DENIED_ADDRESS_NETWORKS: tuple[IPNetwork, ...] = _networks(
     "ff00::/8",
 )
 
+_DENIED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
+    network for network in DENIED_ADDRESS_NETWORKS if isinstance(network, ipaddress.IPv4Network)
+)
+_DENIED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = tuple(
+    network for network in DENIED_ADDRESS_NETWORKS if isinstance(network, ipaddress.IPv6Network)
+)
+_PUBLIC_IPV4_EXCEPTIONS: tuple[ipaddress.IPv4Network, ...] = tuple(
+    network for network in PUBLIC_ADDRESS_EXCEPTIONS if isinstance(network, ipaddress.IPv4Network)
+)
+_PUBLIC_IPV6_EXCEPTIONS: tuple[ipaddress.IPv6Network, ...] = tuple(
+    network for network in PUBLIC_ADDRESS_EXCEPTIONS if isinstance(network, ipaddress.IPv6Network)
+)
+
 _IPV4_EMBEDDING_PREFIXES = (
     ipaddress.IPv6Network("64:ff9b::/96"),
     ipaddress.IPv6Network("64:ff9b:1::/48"),
@@ -94,9 +107,13 @@ def embedded_ipv4_addresses(address: ipaddress.IPv6Address) -> tuple[ipaddress.I
 def ip_is_blocked(address: IPAddress) -> bool:
     """Return whether the reviewed policy rejects a connected destination."""
 
-    if any(address in network for network in PUBLIC_ADDRESS_EXCEPTIONS):
+    if address.version == 4:
+        if any(address in network for network in _PUBLIC_IPV4_EXCEPTIONS):
+            return False
+        return any(address in network for network in _DENIED_IPV4_NETWORKS)
+    if any(address in network for network in _PUBLIC_IPV6_EXCEPTIONS):
         return False
-    if any(address in network for network in DENIED_ADDRESS_NETWORKS):
+    if any(address in network for network in _DENIED_IPV6_NETWORKS):
         return True
     if isinstance(address, ipaddress.IPv6Address):
         return any(ip_is_blocked(embedded) for embedded in embedded_ipv4_addresses(address))

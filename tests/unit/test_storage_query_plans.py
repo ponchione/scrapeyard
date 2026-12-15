@@ -95,7 +95,66 @@ WHERE jobs.status = 'queued'
   AND jobs.updated_at <= ?
 ORDER BY jobs.updated_at ASC, jobs.job_id ASC LIMIT ? OFFSET ?"""
 
-_OLD_SCHEDULED_FROM = "FROM job_runs JOIN jobs ON jobs.job_id = job_runs.job_id WHERE "
+_OLD_SCHEDULED_WHERE = """
+jobs.schedule_cron IS NOT NULL
+AND job_runs.status IN ('complete', 'partial', 'failed')
+AND job_runs.run_id IS NOT jobs.current_run_id
+AND job_runs.webhook_reconciled_at IS NOT NULL
+AND NOT EXISTS (
+    SELECT 1 FROM webhook_deliveries
+    WHERE webhook_deliveries.job_id = job_runs.job_id
+      AND webhook_deliveries.run_id = job_runs.run_id
+      AND (
+          webhook_deliveries.status NOT IN ('delivered', 'failed')
+          OR webhook_deliveries.scrubbed_at IS NULL
+          OR webhook_deliveries.scrubbed_at > ?
+      )
+)
+AND (
+    COALESCE(job_runs.completed_at, job_runs.started_at) <= ?
+    OR (
+        SELECT COUNT(*)
+        FROM job_runs AS newer_runs
+        WHERE newer_runs.job_id = job_runs.job_id
+          AND newer_runs.status IN ('complete', 'partial', 'failed')
+          AND (
+              newer_runs.started_at > job_runs.started_at
+              OR (
+                  newer_runs.started_at = job_runs.started_at
+                  AND newer_runs.run_id > job_runs.run_id
+              )
+          )
+    ) >= ?
+)
+"""
+
+_OLD_ADHOC_WHERE = """
+jobs.schedule_cron IS NULL
+AND (
+    (
+        jobs.status IN ('complete', 'partial', 'failed', 'cancelled')
+        AND COALESCE(jobs.updated_at, jobs.created_at) <= ?
+    )
+    OR (
+        jobs.status = 'deleting'
+        AND jobs.delete_results_on_delete = 0
+    )
+)
+AND NOT EXISTS (
+    SELECT 1 FROM webhook_deliveries
+    WHERE webhook_deliveries.job_id = jobs.job_id
+      AND (
+          webhook_deliveries.status NOT IN ('delivered', 'failed')
+          OR webhook_deliveries.scrubbed_at IS NULL
+          OR webhook_deliveries.scrubbed_at > ?
+      )
+)
+AND NOT EXISTS (
+    SELECT 1 FROM scrape_idempotency
+    WHERE scrape_idempotency.job_id = jobs.job_id
+      AND scrape_idempotency.expires_at > ?
+)
+"""
 
 _OLD_STALE_RUNNING = """SELECT jobs.job_id, jobs.current_run_id
 FROM jobs
@@ -391,17 +450,34 @@ async def test_scheduled_history_scans_start_from_scheduled_jobs(statements):
         max_runs_per_job=2,
         limit=10,
     )
-    count_sql, count_params = _statement(statements, "MIN(COALESCE(job_runs.completed_at")
-    list_sql, list_params = _statement(statements, "SELECT job_runs.job_id, job_runs.run_id")
+    count_sql, count_params = _statement(statements, "MIN(COALESCE(ranked_runs.completed_at")
+    list_sql, list_params = _statement(statements, "SELECT ranked_runs.job_id, ranked_runs.run_id")
 
-    for sql, params in ((count_sql, count_params), (list_sql, list_params)):
-        old_sql = sql.replace(
-            "FROM jobs CROSS JOIN job_runs ON job_runs.job_id = jobs.job_id WHERE ",
-            _OLD_SCHEDULED_FROM,
-        )
+    old_count_sql = (
+        "SELECT COUNT(*) AS eligible_count, "
+        "MIN(COALESCE(job_runs.completed_at, job_runs.started_at)) AS oldest_eligible_at "
+        "FROM job_runs JOIN jobs ON jobs.job_id = job_runs.job_id WHERE "
+        + _OLD_SCHEDULED_WHERE
+    )
+    old_list_sql = (
+        "SELECT job_runs.job_id, job_runs.run_id "
+        "FROM job_runs JOIN jobs ON jobs.job_id = job_runs.job_id WHERE "
+        + _OLD_SCHEDULED_WHERE
+        + " ORDER BY COALESCE(job_runs.completed_at, job_runs.started_at), "
+        "job_runs.job_id, job_runs.run_id LIMIT ?"
+    )
+
+    for sql, params, old_sql in (
+        (count_sql, count_params, old_count_sql),
+        (list_sql, list_params, old_list_sql),
+    ):
         assert await _rows("jobs.db", sql, params) == await _rows("jobs.db", old_sql, params)
         plan = await _plan("jobs.db", sql, params)
-        assert plan[0] == "SCAN jobs USING INDEX idx_jobs_scheduled"
+        assert any(line == "SCAN jobs USING INDEX idx_jobs_scheduled" for line in plan), plan
+        assert any(
+            "idx_job_runs_scheduled_history_retention" in line for line in plan
+        ), plan
+        assert not any(line in {"SCAN jobs", "SCAN job_runs"} for line in plan), plan
         assert not any("idx_job_runs_terminal_reconciliation" in line for line in plan)
 
     assert await _rows("jobs.db", list_sql, list_params) == [
@@ -411,6 +487,75 @@ async def test_scheduled_history_scans_start_from_scheduled_jobs(statements):
         ("scheduled", "s-3"),
     ]
     assert (await _rows("jobs.db", count_sql, count_params))[0][0] == 4
+
+
+async def test_adhoc_retention_uses_partial_index_and_keeps_results(statements):
+    store = SQLiteJobStore()
+    await _seed(_INSERT_JOB, [
+        ("expired-updated", "a", "complete", _ts(1), _ts(2), None, "r-1", None),
+        ("expired-null-updated", "b", "failed", _ts(1), None, None, "r-2", None),
+        ("fresh-updated", "c", "complete", _ts(1), _ts(25), None, "r-3", None),
+        ("fresh-null-updated", "d", "cancelled", _ts(25), None, None, "r-4", None),
+        ("deleting-keep-results", "e", "deleting", _ts(25), _ts(25), None, "r-5", 0),
+        ("deleting-drop-results", "f", "deleting", _ts(1), _ts(1), None, "r-6", 1),
+        ("scheduled-old", "g", "complete", _ts(1), _ts(1), "0 * * * *", "r-7", None),
+        ("running-old", "h", "running", _ts(1), _ts(1), None, "r-8", None),
+        ("blocked-webhook", "i", "complete", _ts(1), _ts(1), None, "r-9", None),
+    ])
+    await _seed(_INSERT_DELIVERY, [
+        ("d-pending", "blocked-webhook", "r-9", "job.complete", "pending",
+         _ts(2), None, _ts(2), _ts(2)),
+    ])
+    expired_before = datetime(2026, 9, 10, tzinfo=timezone.utc)
+
+    statements.clear()
+    backlog = await store.summarize_cleanup_backlog(
+        observed_at=_NOW,
+        adhoc_expired_before=expired_before,
+        scheduled_expired_before=expired_before,
+        tombstone_expired_before=expired_before,
+        max_scheduled_runs_per_job=2,
+    )
+    listed = await store.list_adhoc_jobs_for_retention(
+        expired_before,
+        idempotency_observed_at=_NOW,
+        tombstone_expired_before=expired_before,
+        limit=10,
+    )
+
+    count_sql, count_params = _statement(statements, "MIN(COALESCE(jobs.deletion_requested_at")
+    list_sql, list_params = _statement(statements, "SELECT jobs.job_id")
+
+    old_count_sql = (
+        "SELECT COUNT(*) AS eligible_count, "
+        "MIN(COALESCE(jobs.deletion_requested_at, jobs.updated_at, jobs.created_at)) "
+        "AS oldest_eligible_at FROM jobs WHERE "
+        + _OLD_ADHOC_WHERE
+    )
+    old_list_sql = (
+        "SELECT jobs.job_id FROM jobs WHERE "
+        + _OLD_ADHOC_WHERE
+        + " ORDER BY COALESCE(jobs.deletion_requested_at, jobs.updated_at, jobs.created_at), "
+        "jobs.job_id LIMIT ?"
+    )
+    old_base = (expired_before.isoformat(), expired_before.isoformat(), _NOW.isoformat())
+
+    assert await _rows("jobs.db", count_sql, count_params) == await _rows(
+        "jobs.db", old_count_sql, old_base
+    )
+    assert await _rows("jobs.db", list_sql, list_params) == await _rows(
+        "jobs.db", old_list_sql, (*old_base, 10)
+    )
+    assert listed == ["expired-null-updated", "expired-updated", "deleting-keep-results"]
+    assert backlog["adhoc_jobs"].eligible_count == 3
+
+    for sql, params in ((count_sql, count_params), (list_sql, list_params)):
+        plan = await _plan("jobs.db", sql, params)
+        index_seeks = [
+            line for line in plan if "idx_jobs_adhoc_history_retention" in line
+        ]
+        assert len(index_seeks) == 3, plan
+        assert not any(line == "SCAN jobs" for line in plan), plan
 
 
 async def test_idempotency_lookups_by_job_use_job_index(statements):

@@ -6,6 +6,7 @@ import math
 import re
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Optional, Union, get_args, get_origin
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -215,6 +216,28 @@ class StockStatus(str, Enum):
 # --- Detection Config Models ---
 
 
+def _annotation_contains(annotation: object, expected: type[object]) -> bool:
+    if annotation is expected:
+        return True
+    return any(_annotation_contains(arg, expected) for arg in get_args(annotation))
+
+
+@lru_cache(maxsize=512)
+def _numeric_boolean_policy(
+    model_cls: type[StrictConfigModel],
+    field_name: str,
+) -> tuple[bool, bool]:
+    """Return ``(reject_scalar_bool, reject_list_bool)`` for one model field."""
+    annotation = model_cls.model_fields[field_name].annotation
+    accepts_bool = _annotation_contains(annotation, bool)
+    numeric = _annotation_contains(annotation, int) or _annotation_contains(annotation, float)
+    reject_scalar_bool = numeric and not accepts_bool
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    reject_list_bool = bool(origin is list and args and _annotation_contains(args[0], int))
+    return reject_scalar_bool, reject_list_bool
+
+
 class StrictConfigModel(BaseModel):
     """Base for user-facing YAML config models; unknown keys are errors."""
 
@@ -228,30 +251,14 @@ class StrictConfigModel(BaseModel):
         info: ValidationInfo,
     ) -> object:
         """Keep YAML booleans from silently becoming numeric controls."""
-
-        def contains(annotation: object, expected: type[object]) -> bool:
-            if annotation is expected:
-                return True
-            return any(contains(arg, expected) for arg in get_args(annotation))
-
-        if info.field_name is None:
+        if not isinstance(value, (bool, list)) or info.field_name is None:
             return value
-        field = cls.model_fields[info.field_name]
-        annotation = field.annotation
-        accepts_bool = contains(annotation, bool)
-        numeric = contains(annotation, int) or contains(annotation, float)
-        if isinstance(value, bool) and numeric and not accepts_bool:
-            raise ValueError("numeric configuration values must not be booleans")
-
-        origin = get_origin(annotation)
-        args = get_args(annotation)
-        if (
-            origin is list
-            and args
-            and contains(args[0], int)
-            and isinstance(value, list)
-            and any(isinstance(item, bool) for item in value)
-        ):
+        reject_scalar_bool, reject_list_bool = _numeric_boolean_policy(cls, info.field_name)
+        if isinstance(value, bool):
+            if reject_scalar_bool:
+                raise ValueError("numeric configuration values must not be booleans")
+            return value
+        if reject_list_bool and any(isinstance(item, bool) for item in value):
             raise ValueError("numeric configuration values must not be booleans")
         return value
 

@@ -26,7 +26,7 @@ def smoke_install(dist_dir: Path, project_file: Path = Path("pyproject.toml")) -
     with tempfile.TemporaryDirectory(prefix="scrapeyard-wheel-smoke-") as temp_dir:
         environment = Path(temp_dir) / "venv"
         venv.EnvBuilder(with_pip=True, clear=True).create(environment)
-        python = environment / ("Scripts/python.exe" if environment.name == "Scripts" else "bin/python")
+        python = environment / "bin" / "python"
         if not python.exists():
             python = environment / "Scripts" / "python.exe"
         subprocess.run(

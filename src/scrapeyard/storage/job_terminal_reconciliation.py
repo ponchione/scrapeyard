@@ -6,6 +6,7 @@ Each function runs on a jobs.db connection, and inside any transaction, that
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from datetime import datetime
@@ -16,6 +17,7 @@ import aiosqlite
 from scrapeyard.common.dt import fmt_dt, parse_dt
 from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.models.job import JobStatus
+from scrapeyard.storage import job_crud
 from scrapeyard.storage.secret_envelope import reveal_text
 from scrapeyard.storage.types import (
     TerminalIntentAction,
@@ -253,10 +255,82 @@ def terminal_webhook_candidates(
     return candidates
 
 
+async def fetch_terminal_webhook_config_row(
+    db: aiosqlite.Connection,
+    candidate: TerminalWebhookCandidate,
+) -> tuple[str, str] | None:
+    """Pre-read stored ciphertext on a readonly connection before BEGIN IMMEDIATE."""
+
+    cursor = await db.execute(
+        """SELECT job_runs.status AS run_status,
+                  job_runs.config_hash,
+                  job_runs.config_yaml AS run_config_yaml,
+                  jobs.status AS parent_status,
+                  jobs.config_yaml AS parent_config_yaml
+           FROM job_runs
+           JOIN jobs ON jobs.job_id = job_runs.job_id
+           WHERE job_runs.job_id = ? AND job_runs.run_id = ?""",
+        (candidate.job_id, candidate.run_id),
+    )
+    row = await cursor.fetchone()
+    if (
+        row is None
+        or row["run_status"] != candidate.status.value
+        or row["run_status"] not in TERMINAL_RUN_STATUSES
+        or row["config_hash"] != candidate.config_hash
+        or row["parent_status"] == JobStatus.deleting.value
+    ):
+        return None
+    stored_snapshot = cast(str | None, row["run_config_yaml"])
+    if candidate.has_config_snapshot:
+        if stored_snapshot is None:
+            return None
+        return ("run", stored_snapshot)
+    if stored_snapshot is not None:
+        return None
+    return ("parent", cast(str, row["parent_config_yaml"]))
+
+
+def _compare_revealed_config(ciphertext: str, *, purpose: str, expected_yaml: str) -> bool:
+    return reveal_text(ciphertext, purpose=purpose) == expected_yaml
+
+
+async def verify_terminal_webhook_config_async(
+    candidate: TerminalWebhookCandidate,
+    fetched: tuple[str, str] | None,
+) -> tuple[str, str, bool] | None:
+    """Decrypt and compare candidate config outside the write transaction."""
+
+    if fetched is None:
+        return None
+    source, ciphertext = fetched
+    purpose = (
+        f"job_runs.config_yaml:{candidate.run_id}"
+        if source == "run"
+        else f"jobs.config_yaml:{candidate.job_id}"
+    )
+    if len(ciphertext) >= job_crud.OFFLOAD_CRYPTO_THRESHOLD_CHARS:
+        matches = await asyncio.to_thread(
+            _compare_revealed_config,
+            ciphertext,
+            purpose=purpose,
+            expected_yaml=candidate.config_yaml,
+        )
+    else:
+        matches = _compare_revealed_config(
+            ciphertext,
+            purpose=purpose,
+            expected_yaml=candidate.config_yaml,
+        )
+    return source, ciphertext, matches
+
+
 async def reconcile_terminal_webhook_candidate(
     db: aiosqlite.Connection,
     candidate: TerminalWebhookCandidate,
     webhook_delivery: WebhookDeliveryCreate | None,
+    *,
+    verified_config: tuple[str, str, bool] | None = None,
 ) -> TerminalIntentReconcileResult:
     cursor = await db.execute(
         """SELECT job_runs.status AS run_status,
@@ -283,15 +357,35 @@ async def reconcile_terminal_webhook_candidate(
 
     stored_snapshot = cast(str | None, row["run_config_yaml"])
     if candidate.has_config_snapshot:
-        config_matches = stored_snapshot is not None and reveal_text(
-            stored_snapshot,
-            purpose=f"job_runs.config_yaml:{candidate.run_id}",
-        ) == candidate.config_yaml
+        if stored_snapshot is None:
+            config_matches = False
+        elif verified_config is not None and verified_config[:2] == ("run", stored_snapshot):
+            config_matches = verified_config[2]
+        else:
+            config_matches = (
+                reveal_text(
+                    stored_snapshot,
+                    purpose=f"job_runs.config_yaml:{candidate.run_id}",
+                )
+                == candidate.config_yaml
+            )
     else:
-        config_matches = stored_snapshot is None and reveal_text(
-            cast(str, row["parent_config_yaml"]),
-            purpose=f"jobs.config_yaml:{candidate.job_id}",
-        ) == candidate.config_yaml
+        parent_ciphertext = cast(str, row["parent_config_yaml"])
+        if stored_snapshot is not None:
+            config_matches = False
+        elif verified_config is not None and verified_config[:2] == (
+            "parent",
+            parent_ciphertext,
+        ):
+            config_matches = verified_config[2]
+        else:
+            config_matches = (
+                reveal_text(
+                    parent_ciphertext,
+                    purpose=f"jobs.config_yaml:{candidate.job_id}",
+                )
+                == candidate.config_yaml
+            )
     if not config_matches:
         await db.rollback()
         return TerminalIntentReconcileResult(TerminalIntentAction.race_noop)

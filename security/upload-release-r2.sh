@@ -16,6 +16,7 @@ given=${2:-}
 [[ $name =~ ^scrapeyard-release-[0-9a-f]{40}$ ]] || { echo "not a release name: $name" >&2; exit 2; }
 releases=/srv/scrapeyard-releases
 store=/etc/scrapeyard/backup-store.json
+work_root=/var/backups/scrapeyard
 read_store() { python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$store" "$1"; }
 # s3 KEY [curl options...]: the HTTP status of a signed request for KEY.
 s3() {
@@ -38,7 +39,8 @@ if ((present == 2)); then
   echo "releases/$name.tar.zst is already in the store; it is not replaced"
   exit 0
 fi
-work=$(mktemp -d /var/backups/scrapeyard/.release-upload.XXXXXX)
+install -d -m 700 "$work_root"
+work=$(mktemp -d "$work_root/.release-upload.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 archive=$work/$name.tar.zst
 if [[ -n $given ]]; then

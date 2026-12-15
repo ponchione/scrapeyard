@@ -26,6 +26,7 @@ class OwnerFinalization:
     """The completed_at this worker gave finalize_owned_run, once it has."""
 
     completed_at: datetime | None = None
+    committed_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,6 @@ class JobExecutionContext:
 class PersistedJobResult:
     final_status: JobStatus
     flat_data: list[dict[str, Any]]
-    all_errors: list[str]
     save_meta: SaveResultMeta
 
 

@@ -44,7 +44,10 @@ def normalize_guard_host(value: str) -> str:
     candidate = value.strip().lower()
     if not candidate or not _HOST_PATTERN.fullmatch(candidate):
         raise ValueError(f"Invalid host {value!r}")
-    return domain_guard_host(f"https://{candidate}/")
+    origin = canonical_url_origin(f"https://{candidate}/")
+    if origin is None:
+        raise ValueError(f"Invalid host {value!r}")
+    return origin[1].removeprefix("www.")
 
 
 def utc_day(now: datetime | None = None) -> str:

@@ -165,7 +165,11 @@ class SingleInstanceLock:
         if self._descriptor is not None:
             raise SingleInstanceError(f"Single-instance lock is already acquired: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        descriptor = os.open(
+            self.path,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+            0o600,
+        )
         try:
             os.set_inheritable(descriptor, False)
             os.fchmod(descriptor, 0o600)
@@ -195,7 +199,7 @@ class SingleInstanceLock:
             os.write(descriptor, payload)
             os.fsync(descriptor)
             self._descriptor = descriptor
-        except Exception:
+        except BaseException:
             os.close(descriptor)
             raise
 

@@ -15,7 +15,7 @@ import importlib
 import zlib
 from collections.abc import Callable, Iterator, Sequence
 from types import ModuleType
-from typing import Any, Protocol
+from typing import Protocol
 
 import httpx
 
@@ -119,31 +119,37 @@ class _BrotliDecoder:
 
 class _ZstdDecoder:
     def __init__(self) -> None:
-        self._decompressor = self._new()
-        self._seen_data = False
-
-    @staticmethod
-    def _new() -> Any:
         assert _zstandard is not None
-        return _zstandard.ZstdDecompressor(
+        self._factory = _zstandard.ZstdDecompressor(
             max_window_size=_ZSTD_MAX_WINDOW_BYTES,
-        ).decompressobj()
+        )
+        self._decompressor = self._factory.decompressobj()
+        self._seen_data = False
 
     def decode(self, data: bytes) -> Iterator[bytes]:
         assert _zstandard is not None
+        if not data:
+            return
         self._seen_data = True
         for start in range(0, len(data), _ZSTD_SLICE_BYTES):
+            if self._decompressor.eof:
+                self._decompressor = self._factory.decompressobj()
             try:
                 piece = self._decompressor.decompress(data[start:start + _ZSTD_SLICE_BYTES])
-                # A body may hold several frames, as httpx accepts.
-                while self._decompressor.eof and self._decompressor.unused_data:
-                    unused = self._decompressor.unused_data
-                    self._decompressor = self._new()
-                    piece += self._decompressor.decompress(unused)
             except _zstandard.ZstdError as exc:
                 raise httpx.DecodingError(str(exc)) from exc
             if piece:
                 yield piece
+            # A body may hold several frames, as httpx accepts.
+            while self._decompressor.eof and self._decompressor.unused_data:
+                unused = self._decompressor.unused_data
+                self._decompressor = self._factory.decompressobj()
+                try:
+                    piece = self._decompressor.decompress(unused)
+                except _zstandard.ZstdError as exc:
+                    raise httpx.DecodingError(str(exc)) from exc
+                if piece:
+                    yield piece
 
     def flush(self) -> Iterator[bytes]:
         if self._seen_data and not self._decompressor.eof:
@@ -198,14 +204,14 @@ def content_decoder(headers: httpx.Headers) -> ContentDecoder:
     came. More than ``MAX_CONTENT_CODINGS`` codings is refused.
     """
 
-    decoders = [
-        _DECODERS[name]()
+    names = [
+        name
         for value in headers.get_list("content-encoding", split_commas=True)
         if (name := value.strip().lower()) in _DECODERS
     ]
-    if len(decoders) > MAX_CONTENT_CODINGS:
+    if len(names) > MAX_CONTENT_CODINGS:
         raise httpx.DecodingError(
-            f"Response applies {len(decoders)} content codings; at most "
+            f"Response applies {len(names)} content codings; at most "
             f"{MAX_CONTENT_CODINGS} are decoded"
         )
-    return ContentDecoder(decoders[::-1])
+    return ContentDecoder([_DECODERS[name]() for name in reversed(names)])

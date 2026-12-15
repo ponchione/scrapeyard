@@ -88,22 +88,28 @@ class RunHeartbeat:
         self._task = None
         if not task.done():
             task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except BaseException as exc:
-            logger.error(
-                "Heartbeat shutdown failed job_id=%s run_id=%s "
-                "last_heartbeat=%s failure_count=%d timeout_seconds=%s "
-                "error_type=%s",
-                self.job_id,
-                self.run_id,
-                self.last_success_at.isoformat(),
-                self.failure_count,
-                self.timeout_seconds,
-                type(exc).__name__,
-            )
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.wait((task,))
+            except asyncio.CancelledError:
+                cancelled = True
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    "Heartbeat shutdown failed job_id=%s run_id=%s "
+                    "last_heartbeat=%s failure_count=%d timeout_seconds=%s "
+                    "error_type=%s",
+                    self.job_id,
+                    self.run_id,
+                    self.last_success_at.isoformat(),
+                    self.failure_count,
+                    self.timeout_seconds,
+                    type(exc).__name__,
+                )
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _mark_lost(self, reason: str, *, lease_elapsed: float) -> None:
         if self._lost_reason is not None:
@@ -141,6 +147,7 @@ class RunHeartbeat:
                 )
                 return
 
+            attempt_monotonic = self._monotonic()
             heartbeat_at = self._utc_clock()
             try:
                 await self._job_store.heartbeat_run(
@@ -182,7 +189,7 @@ class RunHeartbeat:
                     return
             else:
                 self.last_success_at = heartbeat_at
-                self._last_success_monotonic = self._monotonic()
+                self._last_success_monotonic = attempt_monotonic
                 self.failure_count = 0
 
             next_tick += self.interval_seconds

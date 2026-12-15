@@ -26,10 +26,6 @@ from scrapeyard.webhook.payload import (
 logger = logging.getLogger(__name__)
 
 
-class TerminalIntentReconciliationError(RuntimeError):
-    """Raised when startup cannot safely determine or persist required intent."""
-
-
 @dataclass(frozen=True, slots=True)
 class TerminalIntentReconciliationSummary:
     """Operational counts from one complete terminal-intent repair pass."""
@@ -42,6 +38,21 @@ class TerminalIntentReconciliationSummary:
     race_noop: int = 0
     metadata_missing: int = 0
     parent_converged: int = 0
+
+
+class TerminalIntentReconciliationError(RuntimeError):
+    """Raised when startup cannot safely determine or persist required intent."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        summary: TerminalIntentReconciliationSummary | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.summary: TerminalIntentReconciliationSummary = (
+            summary or TerminalIntentReconciliationSummary()
+        )
 
 
 def _event(candidate: TerminalWebhookCandidate) -> str:
@@ -103,30 +114,18 @@ def _declares_webhook(config_yaml: str) -> bool:
 
 
 async def _load_terminal_config(candidate: TerminalWebhookCandidate) -> ScrapeConfig | None:
-    """Load the run's config, or ``None`` when it cannot load and declares no webhook.
+    """Load the run's config, or ``None`` when it declares no webhook.
 
     A config can stop loading after the run ends, for example when a referenced
     deployment secret is removed or validation tightens. Without a ``webhook``
     block no delivery could ever be owed, so the run reconciles as not required
-    instead of failing every pass. Runs that declare a webhook still fail closed.
+    without full config validation or secret resolution. Runs that declare a
+    webhook (or whose YAML cannot be parsed) still load the full config and
+    fail closed.
     """
-    try:
-        return await asyncio.to_thread(load_config, candidate.config_yaml)
-    except Exception as exc:
-        if await asyncio.to_thread(_declares_webhook, candidate.config_yaml):
-            raise
-        logger.warning(
-            "Terminal webhook config unloadable without a webhook "
-            "job_id=%s run_id=%s event=%s delivery_id=%s terminal_status=%s "
-            "recovery_action=config_unloadable_not_required error_type=%s",
-            candidate.job_id,
-            candidate.run_id,
-            _event(candidate),
-            _delivery_id(candidate),
-            candidate.status.value,
-            type(exc).__name__,
-        )
+    if not await asyncio.to_thread(_declares_webhook, candidate.config_yaml):
         return None
+    return await asyncio.to_thread(load_config, candidate.config_yaml)
 
 
 async def reconcile_terminal_webhook_intents(
@@ -371,6 +370,7 @@ async def reconcile_terminal_webhook_intents(
         failed_candidate, failure = first_failure
         raise TerminalIntentReconciliationError(
             "Terminal webhook intent reconciliation failed after inspecting the full batch "
-            f"for job_id={failed_candidate.job_id!r} run_id={failed_candidate.run_id!r}"
+            f"for job_id={failed_candidate.job_id!r} run_id={failed_candidate.run_id!r}",
+            summary=summary,
         ) from failure
     return summary

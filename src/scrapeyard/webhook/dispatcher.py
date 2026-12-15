@@ -17,7 +17,6 @@ from scrapeyard.engine.url_guard import resolve_public_url
 from scrapeyard.storage.protocols import WebhookOutboxStore
 from scrapeyard.webhook.client_pool import WebhookClientPool, _ClientCacheEntry
 from scrapeyard.webhook.http_delivery import (
-    drain_response,
     is_retryable_status,
     parse_retry_after,
     send_webhook_request,
@@ -41,8 +40,6 @@ from scrapeyard.webhook.types import (
 
 __all__ = [
     "HttpWebhookDispatcher",
-    "QueuedWebhookDelivery",
-    "WebhookClientPool",
     "WebhookDispatchReason",
     "WebhookDispatchResult",
     "WebhookDispatchStatus",
@@ -147,10 +144,6 @@ class HttpWebhookDispatcher:
         """Return live coordinator/worker task count for boundedness checks."""
 
         return sum(1 for task in self._tasks if not task.done())
-
-    @property
-    def dispatch_concurrency(self) -> int:
-        return self._dispatch_concurrency
 
     @property
     def client_cache_size(self) -> int:
@@ -265,10 +258,6 @@ class HttpWebhookDispatcher:
         now: datetime,
     ) -> tuple[float | None, str]:
         return parse_retry_after(response, now=now)
-
-    @staticmethod
-    async def _drain_response(response: httpx.Response) -> None:
-        await drain_response(response)
 
     @staticmethod
     def _as_utc(value: datetime) -> datetime:
@@ -543,8 +532,14 @@ class HttpWebhookDispatcher:
 
     async def _wait_until_next_outbox_event(self) -> None:
         assert self._outbox_store is not None
-        next_due = await self._outbox_store.next_pending_due_at()
-        oldest_pending = await self._outbox_store.oldest_pending_created_at()
+        wakeup_fetcher = getattr(self._outbox_store, "next_pending_wakeup", None)
+        if wakeup_fetcher is not None:
+            next_due, oldest_pending = await wakeup_fetcher(
+                exclude_ids=self._scheduled_ids
+            )
+        else:
+            next_due = await self._outbox_store.next_pending_due_at()
+            oldest_pending = await self._outbox_store.oldest_pending_created_at()
         age_deadline = (
             None
             if oldest_pending is None

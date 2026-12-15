@@ -219,23 +219,24 @@ async def _guarded_async_intercept_route(route: Any) -> None:
             raise
 
     scoped_headers = _BROWSER_ORIGIN_SCOPED_HEADERS.get()
-    target_origin = _BROWSER_TARGET_ORIGIN.get()
-    request_origin = canonical_url_origin(request_url) if isinstance(request_url, str) else None
-    if scoped_headers and target_origin is not None and request_origin != target_origin:
-        headers = await _request_header_mapping(request)
-        if headers is None:
-            await route.abort()
-            raise UnsafeURLError(
-                "Browser could not safely remove target-origin headers from a "
-                "cross-origin request"
-            )
-        filtered = {
-            name: value
-            for name, value in headers.items()
-            if name.lower() not in scoped_headers
-        }
-        await route.continue_(headers=filtered)
-        return
+    if scoped_headers:
+        target_origin = _BROWSER_TARGET_ORIGIN.get()
+        request_origin = canonical_url_origin(request_url) if isinstance(request_url, str) else None
+        if target_origin is None or request_origin != target_origin:
+            headers = await _request_header_mapping(request)
+            if headers is None:
+                await route.abort()
+                raise UnsafeURLError(
+                    "Browser could not safely remove target-origin headers from a "
+                    "cross-origin request"
+                )
+            filtered = {
+                name: value
+                for name, value in headers.items()
+                if name.lower() not in scoped_headers
+            }
+            await route.continue_(headers=filtered)
+            return
 
     if block_resources is None:
         await scrapling_async_intercept_route(route)
@@ -306,16 +307,21 @@ def _register_request_failure_capture(page: Any, capture: dict[str, Any]) -> Non
         return
 
     def _on_request_failed(request: Any) -> None:
-        failure = None
+        failure: Any = None
         try:
-            failure = request.failure() if hasattr(request, "failure") else None
+            raw = getattr(request, "failure", None)
+            failure = raw() if callable(raw) else raw
         except Exception:
             failure = None
+        if isinstance(failure, str):
+            error_text = truncate_text(redact_userinfo_in_text(failure), _EVENT_TEXT_CHARS)
+        else:
+            error_text = _safe_text_attr(failure, "error_text") or ""
         entry = {
             "url": _safe_text_attr(request, "url") or "",
             "method": _safe_text_attr(request, "method") or "unknown",
             "resource_type": _safe_text_attr(request, "resource_type") or "unknown",
-            "error_text": _safe_text_attr(failure, "error_text") or "",
+            "error_text": error_text,
         }
         _bounded_append(capture["request_failures"], entry, limit=_MAX_REQUEST_FAILURES)
 
@@ -677,11 +683,13 @@ async def capture_browser_state(
     artifacts_dir: str | None,
     capture: dict[str, Any],
     budget: RunBudget | None = None,
+    register_listeners: bool = True,
 ) -> Any:
     capture.setdefault("console_messages", [])
     capture.setdefault("request_failures", [])
-    _register_console_capture(page, capture)
-    _register_request_failure_capture(page, capture)
+    if register_listeners:
+        _register_console_capture(page, capture)
+        _register_request_failure_capture(page, capture)
     if browser is not None and browser.click_selector:
         try:
             click = _click_selector(page, browser.click_selector, browser.click_timeout_ms)
@@ -776,6 +784,16 @@ async def fetch_basic_response(
     )
 
 
+def _fetch_accepts_kwarg(fetch_method: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fetch_method).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
 async def fetch_browser_response(
     fetcher_cls: BrowserSession,
     url: str,
@@ -789,7 +807,15 @@ async def fetch_browser_response(
     response_observer: Callable[[], None] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     capture: dict[str, Any] = {}
+    attached_pages: list[Any] = []
     browser = target_browser_config(target)
+
+    def _on_page(page: Any) -> None:
+        capture.setdefault("console_messages", [])
+        capture.setdefault("request_failures", [])
+        _register_console_capture(page, capture)
+        _register_request_failure_capture(page, capture)
+        attached_pages.append(page)
 
     async def _page_action(page: Any) -> Any:
         # Scrapling invokes this only after navigation has produced a page, so
@@ -804,6 +830,7 @@ async def fetch_browser_response(
                 artifacts_dir=artifacts_dir,
                 capture=capture,
                 budget=budget,
+                register_listeners=not any(seen is page for seen in attached_pages),
             )
         except BudgetExceeded as exc:
             capture[_PAGE_ACTION_EXCEPTION_KEY] = exc
@@ -840,13 +867,22 @@ async def fetch_browser_response(
     )
     filter_token = _BROWSER_SUBREQUEST_FILTER.set(SubrequestFilter.for_target(browser, target.url))
     try:
+        fetch_kwargs: dict[str, Any] = {
+            "budget": budget,
+            "site": url_site(target.url),
+        }
+        if _fetch_accepts_kwarg(fetcher_cls.fetch, "on_page"):
+            fetch_kwargs["on_page"] = _on_page
+        if _fetch_accepts_kwarg(fetcher_cls.fetch, "allow_unresolved_dns"):
+            fetch_kwargs["allow_unresolved_dns"] = not require_resolved_dns
         fetch = fetcher_cls.fetch(
-            url, call_kwargs, _guarded_async_intercept_route,
-            budget=budget, site=url_site(target.url),
+            url, call_kwargs, _guarded_async_intercept_route, **fetch_kwargs,
         )
         try:
             response = await fetch if budget is None else await budget.wait_for_owned(fetch)
         except _BROWSER_TIMEOUT_ERRORS as exc:
+            capture.pop(_PAGE_ACTION_EXCEPTION_KEY, None)
+            capture.pop("_html_excerpt_captured", None)
             original_debug = getattr(exc, "debug", None)
             timeout_debug = dict(original_debug) if isinstance(original_debug, dict) else {}
             timeout_debug.update(capture)
@@ -854,13 +890,16 @@ async def fetch_browser_response(
                 timeout_debug["blocked_requests"] = blocked_requests
             raise BrowserTransportTimeout(str(exc), debug=timeout_debug) from exc
         except Exception as exc:
+            action_exc = capture.pop(_PAGE_ACTION_EXCEPTION_KEY, None)
+            capture.pop("_html_excerpt_captured", None)
             if blocked_requests:
                 capture["blocked_requests"] = blocked_requests
+            if blocked_requests or (isinstance(exc, UnsafeURLError) and action_exc is exc):
                 try:
                     cast(Any, exc).debug = capture
                 except Exception as attach_exc:
                     logger.debug(
-                        "Could not attach blocked-request diagnostics to %s: %s",
+                        "Could not attach browser diagnostics to %s: %s",
                         type(exc).__name__,
                         type(attach_exc).__name__,
                     )
@@ -877,18 +916,10 @@ async def fetch_browser_response(
         capture["blocked_requests"] = blocked_requests
     action_exc = capture.pop(_PAGE_ACTION_EXCEPTION_KEY, None)
     if action_exc is not None:
-        if isinstance(action_exc, BudgetExceeded):
-            raise action_exc
+        capture.pop("_html_excerpt_captured", None)
         if isinstance(action_exc, UnsafeURLError):
             cast(Any, action_exc).debug = capture
-            raise action_exc
-        if isinstance(action_exc, BrowserPageActionError):
-            raise action_exc
-        message = capture.get("page_action_error", {}).get("message") or type(action_exc).__name__
-        raise BrowserPageActionError(
-            f"Browser page action failed: {message}",
-            debug=capture,
-        ) from action_exc
+        raise action_exc
     return response, capture
 
 

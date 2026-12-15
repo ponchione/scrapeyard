@@ -7,7 +7,7 @@ import json
 import re
 from functools import lru_cache
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from scrapeyard.common.request_hosts import parse_allowed_hosts
@@ -144,6 +144,10 @@ class ServiceSettings(BaseSettings):
     qualification_crash_point: str = ""
     qualification_marker_dir: str = "/run/scrapeyard-qualification"
 
+    _secret_reference_allowlist_cache: tuple[str, dict[str, frozenset[str]]] | None = PrivateAttr(
+        default=None
+    )
+
     model_config = {
         "env_prefix": "SCRAPEYARD_",
         # Service delays and limits are resource-safety boundaries. Pydantic's
@@ -251,16 +255,22 @@ class ServiceSettings(BaseSettings):
     def parsed_secret_reference_allowlist(self) -> dict[str, frozenset[str]]:
         """Return the project-to-secret-name policy for submitted YAML references."""
 
-        if not self.secret_reference_allowlist.strip():
-            return {}
+        raw = self.secret_reference_allowlist
+        cached = self._secret_reference_allowlist_cache
+        if cached is not None and cached[0] == raw:
+            return cached[1]
+        if not raw.strip():
+            policy: dict[str, frozenset[str]] = {}
+            self._secret_reference_allowlist_cache = (raw, policy)
+            return policy
         try:
-            parsed = json.loads(self.secret_reference_allowlist)
+            parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError("SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST must be a JSON object")
 
-        policy: dict[str, frozenset[str]] = {}
+        policy = {}
         for project, names in parsed.items():
             if not isinstance(project, str):
                 raise ValueError(
@@ -286,6 +296,7 @@ class ServiceSettings(BaseSettings):
                     "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST contains duplicate secret names"
                 )
             policy[project] = frozenset(names)
+        self._secret_reference_allowlist_cache = (raw, policy)
         return policy
 
 

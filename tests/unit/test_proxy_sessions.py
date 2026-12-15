@@ -19,7 +19,7 @@ from scrapeyard.engine.proxy import (
 )
 from scrapeyard.engine.url_guard import redact_userinfo_in_text
 from scrapeyard.queue.target_execution import resolve_target_runtime_context
-from scrapeyard.queue.worker import TargetProcessingContext
+from scrapeyard.queue.worker_context import TargetProcessingContext
 
 _TEMPLATE = "http://customer-acme-session-{session}:secret@gate.example.test:7000"
 

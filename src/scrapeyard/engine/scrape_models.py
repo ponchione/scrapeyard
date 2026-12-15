@@ -112,8 +112,7 @@ class ClickSnapshot:
         """Parse the page, and free its tree on exit rather than at a later GC pass."""
         from scrapling.engines.toolbelt.custom import Response
 
-        html = self.html
-        response = Response(text=html, body=html.encode("utf-8"), **self.response_kwargs)
+        response = Response(text=self.html, body=b"", **self.response_kwargs)
         drop_self_reference(response)
         yield response
 

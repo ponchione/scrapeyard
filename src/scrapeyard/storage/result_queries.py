@@ -24,20 +24,25 @@ def build_result_lookup_query(
 
 EXPIRED_RESULTS_QUERY = (
     "SELECT id, file_path FROM results_meta WHERE created_at < ? "
-    "ORDER BY created_at ASC, id ASC LIMIT ?"
+    "ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
 )
 
 JOB_RESULTS_DELETE_QUERY = "SELECT id, file_path FROM results_meta WHERE job_id=?"
 
 EXCESS_RESULTS_PER_JOB_QUERY = """
 SELECT id, file_path FROM (
-    SELECT id, file_path, created_at,
+    SELECT r.id, r.file_path, r.created_at,
            ROW_NUMBER() OVER (
-               PARTITION BY job_id
-               ORDER BY created_at DESC, id DESC
+               PARTITION BY r.job_id
+               ORDER BY r.created_at DESC, r.id DESC
            ) AS rn
-    FROM results_meta
+    FROM (
+        SELECT job_id FROM results_meta
+        GROUP BY job_id
+        HAVING COUNT(*) > ?
+    ) AS over_cap
+    CROSS JOIN results_meta AS r ON r.job_id = over_cap.job_id
 ) WHERE rn > ?
 ORDER BY created_at ASC, id ASC
-LIMIT ?
+LIMIT ? OFFSET ?
 """

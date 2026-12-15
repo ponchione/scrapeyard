@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Protocol, TypedDict
 
 from scrapeyard.common.async_tools import shield
+from scrapeyard.engine.url_guard import redact_userinfo_in_text
 from scrapeyard.storage.database import get_db
 from scrapeyard.storage.protocols import JobStore
 
@@ -58,15 +59,15 @@ class ProbeResult:
     detail: str | None = None
 
 
-class SingleFlightSyncProbe:
+class SingleFlightSyncProbe[T]:
     """Admit at most one underlying synchronous probe until it really exits."""
 
     def __init__(self, executor: Executor) -> None:
         self._executor = executor
-        self._future: Future[ProbeResult] | None = None
+        self._future: Future[T] | None = None
         self._lock = threading.Lock()
 
-    def submit(self, function: Callable[[], ProbeResult]) -> Future[ProbeResult]:
+    def submit(self, function: Callable[[], T]) -> Future[T]:
         with self._lock:
             if self._future is None or self._future.done():
                 self._future = self._executor.submit(function)
@@ -78,7 +79,7 @@ async def probe_redis(pool: RedisHealthPool) -> ProbeResult:
     try:
         await pool.ping()
     except Exception as exc:  # pragma: no cover — exercised via live tests
-        return ProbeResult(False, f"redis ping failed: {exc}")
+        return ProbeResult(False, f"redis ping failed: {redact_userinfo_in_text(str(exc))}")
     return ProbeResult(True)
 
 
@@ -139,10 +140,16 @@ def probe_disk(path: str, min_free_mb: int) -> ProbeResult:
     try:
         usage = shutil.disk_usage(path)
     except OSError as exc:
-        return ProbeResult(False, f"disk_usage({path!r}) failed: {exc}")
+        detail = exc.strerror or str(exc)
+        if path:
+            detail = detail.replace(path, "<path>")
+        return ProbeResult(
+            False,
+            f"disk usage probe failed: {type(exc).__name__}: {redact_userinfo_in_text(detail)}",
+        )
     free_mb = usage.free // (1024 * 1024)
     if free_mb < min_free_mb:
-        return ProbeResult(False, f"only {free_mb}MB free on {path!r} (min {min_free_mb}MB)")
+        return ProbeResult(False, f"only {free_mb}MB free (min {min_free_mb}MB)")
     return ProbeResult(True, f"{free_mb}MB free")
 
 
@@ -203,7 +210,7 @@ class HealthCache:
         self._get_job_store = get_job_store
         self.start_time: float = 0.0
         self._projects_cache: ProjectSummary = {}
-        self._projects_cache_refreshed_at: float = 0.0
+        self._projects_cache_refreshed_at: float = float("-inf")
         self._cache_ttl = cache_ttl_seconds
         self._projects_refresh_lock = asyncio.Lock()
         self._projects_refresh_task: asyncio.Task[ProjectSummary] | None = None
@@ -257,4 +264,6 @@ class HealthCache:
                 self._projects_refresh_task = refresh
                 refresh.add_done_callback(self._refresh_finished)
 
-        return await shield(refresh)
+        if timeout is None:
+            return await shield(refresh)
+        return await asyncio.wait_for(shield(refresh), timeout=timeout)

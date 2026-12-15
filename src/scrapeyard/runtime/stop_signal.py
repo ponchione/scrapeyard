@@ -43,6 +43,8 @@ class StopSignalHook:
             return False
         for signum in self._signals:
             previous = signal.getsignal(signum)
+            if previous == self._handle:
+                continue
             if callable(previous):
                 self._previous[signum] = previous
                 signal.signal(signum, self._handle)

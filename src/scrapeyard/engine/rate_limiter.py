@@ -11,6 +11,7 @@ from typing import Protocol
 from arq.connections import ArqRedis
 from redis.exceptions import NoScriptError
 
+from scrapeyard.common.async_tools import await_cleanup
 from scrapeyard.runtime.metrics import observe_rate_limit_state, observe_rate_limit_wait
 
 logger = logging.getLogger(__name__)
@@ -46,26 +47,30 @@ class LocalDomainRateLimiter:
         self._max_domains = max_domains
         self._state_condition = asyncio.Condition()
 
+    async def _notify_state_waiters(self) -> None:
+        async with self._state_condition:
+            self._state_condition.notify_all()
+
     async def acquire(self, domain: str, min_interval: float) -> None:
         if min_interval <= 0:
             return
         domain_lock = await self._acquire_domain_lock(domain)
         try:
             now = time.monotonic()
-            last = self._last_request.get(domain, 0.0)
-            wait = min_interval - (now - last)
-            if wait > 0:
-                logger.debug(
-                    "Domain rate limit: waiting %.1fs for %s (local)", wait, domain,
-                )
-                observe_rate_limit_wait("domain", wait)
-                await asyncio.sleep(wait)
+            last = self._last_request.get(domain)
+            if last is not None:
+                wait = min_interval - (now - last)
+                if wait > 0:
+                    logger.debug(
+                        "Domain rate limit: waiting %.1fs for %s (local)", wait, domain,
+                    )
+                    observe_rate_limit_wait("domain", wait)
+                    await asyncio.sleep(wait)
             self._last_request[domain] = time.monotonic()
         finally:
             domain_lock.release()
-            async with self._state_condition:
-                self._domain_users[domain] -= 1
-                self._state_condition.notify_all()
+            self._domain_users[domain] -= 1
+            await await_cleanup(self._notify_state_waiters())
 
     async def _acquire_domain_lock(self, domain: str) -> asyncio.Lock:
         while True:
@@ -83,7 +88,7 @@ class LocalDomainRateLimiter:
                 else:
                     if len(self._locks) >= self._max_domains:
                         idle = [
-                            (self._last_request.get(name, float("inf")), name, candidate)
+                            (self._last_request.get(name, float("-inf")), name, candidate)
                             for name, candidate in self._locks.items()
                             if not candidate.locked()
                             and self._domain_users.get(name, 0) == 0
@@ -107,9 +112,8 @@ class LocalDomainRateLimiter:
                 await wait_for_lock.acquire()
                 return wait_for_lock
             except BaseException:
-                async with self._state_condition:
-                    self._domain_users[domain] -= 1
-                    self._state_condition.notify_all()
+                self._domain_users[domain] -= 1
+                await await_cleanup(self._notify_state_waiters())
                 raise
 
     def _prune_stale_domains(self, now: float) -> None:
@@ -125,6 +129,15 @@ class LocalDomainRateLimiter:
                 and self._domain_users.get(domain, 0) == 0
             ):
                 self._last_request.pop(domain, None)
+                self._locks.pop(domain, None)
+                self._domain_users.pop(domain, None)
+                observe_rate_limit_state("domain", "expired")
+        for domain, lock in list(self._locks.items()):
+            if (
+                domain not in self._last_request
+                and not lock.locked()
+                and self._domain_users.get(domain, 0) == 0
+            ):
                 self._locks.pop(domain, None)
                 self._domain_users.pop(domain, None)
                 observe_rate_limit_state("domain", "expired")
@@ -153,22 +166,39 @@ local key = KEYS[1]
 local min_interval = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local redis_time = redis.call('TIME')
-local now = tonumber(redis_time[1]) + tonumber(redis_time[2]) / 1000000
+local now_sec = tonumber(redis_time[1])
+local now_usec = tonumber(redis_time[2])
+local now_us = now_sec * 1000000 + now_usec
+local now_str = string.format('%s.%06d', redis_time[1], now_usec)
 local last = redis.call('GET', key)
 if last == false then
-    redis.call('SET', key, tostring(now), 'EX', ttl)
+    redis.call('SET', key, now_str, 'EX', ttl)
     return {1, 0}
 end
-local elapsed = now - tonumber(last)
-if elapsed < 0 then
-    redis.call('SET', key, tostring(now), 'EX', ttl)
+local last_sec, last_frac = string.match(last, '^(%d+)%.?(%d*)$')
+local last_us
+if last_sec ~= nil and #last_frac <= 6 then
+    local frac = string.sub(last_frac .. '000000', 1, 6)
+    last_us = tonumber(last_sec) * 1000000 + tonumber(frac)
+else
+    local last_num = tonumber(last)
+    if last_num == nil then
+        redis.call('SET', key, now_str, 'EX', ttl)
+        return {1, 0}
+    end
+    last_us = math.floor(last_num * 1000000 + 0.5)
+end
+local elapsed_us = now_us - last_us
+local min_interval_us = math.floor(min_interval * 1000000 + 0.5)
+if elapsed_us < 0 then
+    redis.call('SET', key, now_str, 'EX', ttl)
     return {0, math.ceil(min_interval * 1000)}
 end
-if elapsed >= min_interval then
-    redis.call('SET', key, tostring(now), 'EX', ttl)
+if elapsed_us >= min_interval_us then
+    redis.call('SET', key, now_str, 'EX', ttl)
     return {1, 0}
 end
-local remaining_ms = math.ceil((min_interval - elapsed) * 1000)
+local remaining_ms = math.ceil((min_interval_us - elapsed_us) / 1000)
 return {0, remaining_ms}
 """
 

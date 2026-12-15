@@ -18,15 +18,10 @@ class BrowserExecutionLimiter:
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be at least 1")
-        self._max_concurrent = max_concurrent
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._active = 0
         self._memory_limit_mb = memory_limit_mb
         self._memory_reserve_mb = memory_reserve_mb
-
-    @property
-    def max_concurrent(self) -> int:
-        return self._max_concurrent
 
     @property
     def active(self) -> int:

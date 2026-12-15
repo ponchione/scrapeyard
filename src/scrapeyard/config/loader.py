@@ -34,11 +34,12 @@ def _surrogate_location(value: Any, location: tuple[str, ...] = ()) -> str | Non
         return None
     if isinstance(value, dict):
         for key, item in value.items():
-            # Escaped, so the error message itself stays encodable.
-            part = str(key).encode("utf-8", "backslashreplace").decode("utf-8")
-            if _SURROGATE_RE.search(str(key)):
+            key_str = key if isinstance(key, str) else str(key)
+            if _SURROGATE_RE.search(key_str):
+                # Escaped, so the error message itself stays encodable.
+                part = key_str.encode("utf-8", "backslashreplace").decode("utf-8")
                 return ".".join((*location, part))
-            found = _surrogate_location(item, (*location, part))
+            found = _surrogate_location(item, (*location, key_str))
             if found is not None:
                 return found
     if isinstance(value, list):
@@ -245,9 +246,10 @@ def load_config_mapping(data: dict[str, Any]) -> ScrapeConfig:
                     f"{MIN_DEPLOYMENT_SECRET_LENGTH} characters"
                 )
             resolved_secrets[reference] = resolved
+    payload = _resolve_secret_references(data, resolved_secrets) if resolved_secrets else data
     try:
         with config_regex_budget():
-            config = ScrapeConfig(**_resolve_secret_references(data, resolved_secrets))
+            config = ScrapeConfig(**payload)
     except Exception as exc:
         if not resolved_secrets:
             raise

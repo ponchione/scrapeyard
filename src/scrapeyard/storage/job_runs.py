@@ -188,21 +188,79 @@ async def fetch_job_run_state_row(
            LEFT JOIN job_runs r ON r.job_id = j.job_id AND r.run_id = ?
            LEFT JOIN queued_run_snapshots q
              ON q.job_id = j.job_id AND q.run_id = ? AND q.run_id = j.current_run_id
-           WHERE j.job_id = ? AND (r.run_id IS NOT NULL OR q.run_id IS NOT NULL)""",
+           WHERE j.job_id = ?
+             AND (
+                 r.run_id IS NOT NULL
+                 OR (q.run_id IS NOT NULL AND j.status IN ('queued', 'cancelled'))
+             )""",
         (run_id, run_id, job_id),
     )
     row = await cursor.fetchone()
-    return None if row is None else cast(Mapping[str, object], row)
+    return None if row is None else dict(row)
 
 
-async def get_queued_run_config(
+async def fetch_job_run_state_for_project_row(
     db: aiosqlite.Connection,
     job_id: str,
     run_id: str,
+) -> dict[str, object] | None:
+    cursor = await db.execute(
+        """SELECT j.job_id, j.project, j.name,
+                  COALESCE(r.run_id, q.run_id) AS run_id,
+                  CASE WHEN r.config_yaml IS NOT NULL THEN r.config_hash
+                       ELSE COALESCE(q.config_hash, r.config_hash) END AS config_hash,
+                  COALESCE(r.status, j.status) AS status,
+                  r.started_at, r.completed_at, r.failure_code,
+                  COALESCE(r.config_yaml, q.config_yaml) AS config_yaml,
+                  CASE WHEN r.config_yaml IS NOT NULL THEN 'job_runs' ELSE 'queued_run_snapshots' END AS origin,
+                  CASE
+                      WHEN r.run_id IS NOT NULL
+                        OR (q.run_id IS NOT NULL AND j.status IN ('queued', 'cancelled'))
+                      THEN 1 ELSE 0
+                  END AS has_run
+           FROM jobs j
+           LEFT JOIN job_runs r ON r.job_id = j.job_id AND r.run_id = ?
+           LEFT JOIN queued_run_snapshots q
+             ON q.job_id = j.job_id AND q.run_id = ? AND q.run_id = j.current_run_id
+           WHERE j.job_id = ?""",
+        (run_id, run_id, job_id),
+    )
+    row = await cursor.fetchone()
+    return None if row is None else dict(row)
+
+
+async def resolve_job_run_state_for_project(
+    row: Mapping[str, object] | None,
     *,
-    reveal_verified: RevealVerifiedFn,
-) -> str:
-    """Load the encrypted immutable config for one accepted delivery."""
+    job_id: str,
+    run_id: str,
+    allowed_projects: frozenset[str] | None,
+    cache: RunStateCache,
+    reveal_identity: RevealIdentityFn,
+) -> tuple[bool, dict[str, object] | None]:
+    if row is None:
+        return False, None
+    if allowed_projects is not None and str(row["project"]) not in allowed_projects:
+        return False, None
+    if not row["has_run"]:
+        return True, None
+    state_row = dict(row)
+    state_row.pop("has_run", None)
+    state = await cache.resolve_state(
+        state_row,
+        job_id=job_id,
+        run_id=run_id,
+        reveal_identity=reveal_identity,
+    )
+    return True, state
+
+
+async def fetch_queued_run_config_row(
+    db: aiosqlite.Connection,
+    job_id: str,
+    run_id: str,
+) -> tuple[str, str, str, str]:
+    """Fetch encrypted queued config metadata without decrypting inside the borrow."""
 
     cursor = await db.execute(
         """SELECT queued_run_snapshots.config_yaml,
@@ -217,14 +275,12 @@ async def get_queued_run_config(
     )
     row = await cursor.fetchone()
     if row is not None:
-        config_yaml = reveal_verified(
+        return (
             cast(str, row["config_yaml"]),
-            purpose=f"queued_run_snapshots.config_yaml:{run_id}",
-            expected_hash=cast(str, row["config_hash"]),
+            cast(str, row["config_hash"]),
+            f"queued_run_snapshots.config_yaml:{run_id}",
+            "Queued run configuration hash mismatch",
         )
-        if config_yaml is None:
-            raise ValueError("Queued run configuration hash mismatch")
-        return config_yaml
 
     # Upgrade compatibility for deliveries accepted before migration 019.
     cursor = await db.execute(
@@ -235,14 +291,141 @@ async def get_queued_run_config(
     legacy = await cursor.fetchone()
     if legacy is None:
         raise RunOwnershipError("load queued config", job_id, run_id)
-    config_yaml = reveal_verified(
+    return (
         cast(str, legacy["config_yaml"]),
-        purpose=f"jobs.config_yaml:{job_id}",
-        expected_hash=cast(str, legacy["config_hash"]),
+        cast(str, legacy["config_hash"]),
+        f"jobs.config_yaml:{job_id}",
+        "Legacy queued configuration hash mismatch",
+    )
+
+
+async def reveal_queued_run_config(
+    encrypted_config: str,
+    *,
+    config_hash: str,
+    purpose: str,
+    error_message: str,
+    reveal_verified: RevealVerifiedFn,
+) -> str:
+    """Decrypt and verify a fetched queued config outside any DB borrow."""
+    if len(encrypted_config) >= job_crud.OFFLOAD_CRYPTO_THRESHOLD_CHARS:
+        config_yaml = await asyncio.to_thread(
+            reveal_verified,
+            encrypted_config,
+            purpose=purpose,
+            expected_hash=config_hash,
+        )
+    else:
+        config_yaml = reveal_verified(
+            encrypted_config,
+            purpose=purpose,
+            expected_hash=config_hash,
+        )
+    if config_yaml is None:
+        raise ValueError(error_message)
+    return config_yaml
+
+
+async def fetch_claim_preread_row(
+    db: aiosqlite.Connection,
+    run_id: str,
+    job_id: str,
+    trigger: str,
+    config_hash: str,
+) -> tuple[str, str, str] | None:
+    """Pre-read a queued run's ciphertext on a readonly connection before claiming."""
+
+    cursor = await db.execute(
+        """SELECT queued_run_snapshots.config_yaml,
+                  queued_run_snapshots.config_hash,
+                  queued_run_snapshots.trigger
+           FROM queued_run_snapshots
+           JOIN jobs ON jobs.job_id = queued_run_snapshots.job_id
+           WHERE queued_run_snapshots.job_id = ?
+             AND queued_run_snapshots.run_id = ?
+             AND jobs.status = 'queued'
+             AND jobs.current_run_id IS ?
+             AND (jobs.current_trigger = ? OR jobs.current_trigger IS NULL)""",
+        (job_id, run_id, run_id, trigger),
+    )
+    row = await cursor.fetchone()
+    if row is not None:
+        if row["trigger"] != trigger or row["config_hash"] != config_hash:
+            return None
+        return (
+            "snapshot",
+            cast(str, row["config_yaml"]),
+            f"queued_run_snapshots.config_yaml:{run_id}",
+        )
+
+    cursor = await db.execute(
+        """SELECT config_yaml, config_hash FROM jobs
+           WHERE job_id = ?
+             AND status = 'queued'
+             AND current_run_id IS ?
+             AND (current_trigger = ? OR current_trigger IS NULL)""",
+        (job_id, run_id, trigger),
+    )
+    legacy = await cursor.fetchone()
+    if legacy is None or legacy["config_hash"] != config_hash:
+        return None
+    return (
+        "legacy",
+        cast(str, legacy["config_yaml"]),
+        f"jobs.config_yaml:{job_id}",
+    )
+
+
+def _reencrypt_claimed_config(
+    ciphertext: str,
+    *,
+    purpose: str,
+    config_hash: str,
+    run_id: str,
+    reveal_verified: RevealVerifiedFn,
+) -> str | None:
+    config_yaml = reveal_verified(
+        ciphertext,
+        purpose=purpose,
+        expected_hash=config_hash,
     )
     if config_yaml is None:
-        raise ValueError("Legacy queued configuration hash mismatch")
-    return config_yaml
+        return None
+    return protect_text(
+        config_yaml,
+        purpose=f"job_runs.config_yaml:{run_id}",
+    )
+
+
+async def prepare_claimed_config_async(
+    preread: tuple[str, str, str] | None,
+    *,
+    run_id: str,
+    config_hash: str,
+    reveal_verified: RevealVerifiedFn,
+) -> tuple[str, str, str | None] | None:
+    """Verify and re-encrypt a pre-read queued config outside the write lock."""
+    if preread is None:
+        return None
+    source, ciphertext, purpose = preread
+    if len(ciphertext) >= job_crud.OFFLOAD_CRYPTO_THRESHOLD_CHARS:
+        reencrypted = await asyncio.to_thread(
+            _reencrypt_claimed_config,
+            ciphertext,
+            purpose=purpose,
+            config_hash=config_hash,
+            run_id=run_id,
+            reveal_verified=reveal_verified,
+        )
+    else:
+        reencrypted = _reencrypt_claimed_config(
+            ciphertext,
+            purpose=purpose,
+            config_hash=config_hash,
+            run_id=run_id,
+            reveal_verified=reveal_verified,
+        )
+    return source, ciphertext, reencrypted
 
 
 async def claim_run(
@@ -254,6 +437,7 @@ async def claim_run(
     started_at: datetime,
     *,
     reveal_verified: RevealVerifiedFn,
+    prepared_config: tuple[str, str, str | None] | None = None,
 ) -> bool:
     """Atomically transition one queued delivery to an owned running run."""
 
@@ -286,21 +470,33 @@ async def claim_run(
             (job_id,),
         )
         config_row = await cursor.fetchone()
+        config_source = "legacy"
         config_purpose = f"jobs.config_yaml:{job_id}"
     else:
         if config_row["trigger"] != trigger:
             await db.rollback()
             return False
+        config_source = "snapshot"
         config_purpose = f"queued_run_snapshots.config_yaml:{run_id}"
     if config_row is None or config_row["config_hash"] != config_hash:
         await db.rollback()
         return False
-    config_yaml = reveal_verified(
-        cast(str, config_row["config_yaml"]),
-        purpose=config_purpose,
-        expected_hash=config_hash,
-    )
-    if config_yaml is None:
+    stored_ciphertext = cast(str, config_row["config_yaml"])
+    if (
+        prepared_config is not None
+        and prepared_config[0] == config_source
+        and prepared_config[1] == stored_ciphertext
+    ):
+        run_ciphertext = prepared_config[2]
+    else:
+        run_ciphertext = _reencrypt_claimed_config(
+            stored_ciphertext,
+            purpose=config_purpose,
+            config_hash=config_hash,
+            run_id=run_id,
+            reveal_verified=reveal_verified,
+        )
+    if run_ciphertext is None:
         await db.rollback()
         return False
     await db.execute(
@@ -313,10 +509,7 @@ async def claim_run(
             job_id,
             trigger,
             config_hash,
-            protect_text(
-                config_yaml,
-                purpose=f"job_runs.config_yaml:{run_id}",
-            ),
+            run_ciphertext,
             timestamp,
             timestamp,
         ),
@@ -591,6 +784,10 @@ async def queue_run(
             config_yaml,
             purpose=f"queued_run_snapshots.config_yaml:{new_run_id}",
         )
+    await db.execute(
+        "DELETE FROM queued_run_snapshots WHERE job_id = ? AND run_id != ?",
+        (job_id, new_run_id),
+    )
     await db.execute(
         """INSERT INTO queued_run_snapshots
                (run_id, job_id, trigger, config_hash, config_yaml, queued_at)

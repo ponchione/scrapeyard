@@ -136,14 +136,20 @@ recover_application() {
     say "restarting $APP_UNIT did not complete; it retries by itself (systemctl status $APP_UNIT)"
 }
 
+unit_is_busy() {
+  case "$(systemctl is-active "$1" 2>/dev/null || true)" in
+    active|activating|deactivating|reloading) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 finish() {
   local status=$?
   trap '' TERM INT HUP
   if ((MAINTENANCE == 1 && status != 0)); then
     # A backup or a promotion that is still running ends by itself within
     # its own limits and starts or leaves the application as it says.
-    if [[ "$(systemctl is-active "$BACKUP_UNIT" 2>/dev/null || true)" == active* ||
-      "$(systemctl is-active "$PROMOTE_UNIT" 2>/dev/null || true)" == active* ]]; then
+    if unit_is_busy "$BACKUP_UNIT" || unit_is_busy "$PROMOTE_UNIT"; then
       say "the backup or a promotion is still running; it starts or leaves the application itself"
     else
       recover_application

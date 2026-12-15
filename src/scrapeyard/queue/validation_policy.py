@@ -13,6 +13,7 @@ from scrapeyard.config.schema import OnEmptyAction, ScrapeConfig, TargetConfig
 from scrapeyard.engine.fetch_classifier import ACCESS_DENIAL_TYPES
 from scrapeyard.engine.rate_limiter import DomainRateLimiter
 from scrapeyard.engine.resilience import ResultValidator, ValidationResult
+from scrapeyard.engine.scrape_models import SELF_IMPOSED_ERROR_TYPES
 from scrapeyard.engine.scraper import TargetResult, TargetStatus
 from scrapeyard.engine.url_guard import redact_userinfo_in_url
 from scrapeyard.models.job import ActionTaken, ErrorRecord, ErrorType
@@ -155,9 +156,11 @@ def _handle_skip_action(result: TargetResult, target_cfg: TargetConfig, message:
         url=target_cfg.url,
         status=TargetStatus.success,
         data=[],
-        errors=[message],
+        errors=[*result.errors, message],
         pages_scraped=result.pages_scraped,
         debug=result.debug,
+        pagination_stop_reason=result.pagination_stop_reason,
+        recorded_at=result.recorded_at,
     )
 
 
@@ -206,6 +209,14 @@ async def _retry_after_validation_failure(
         "after_validation_retry",
     )
     if not retry_result.is_success:
+        if replay or retry_result.error_type in SELF_IMPOSED_ERROR_TYPES:
+            recorder.record_uncounted_failure(
+                target_url=target_cfg.url,
+                fetcher_used=target_cfg.fetcher.value,
+                result=retry_result,
+                attempt=2,
+            )
+            return retry_result
         logger.info("Recording failure for domain %s after validation retry", domain)
         recorder.record_target_failure(
             domain=domain,
@@ -216,9 +227,6 @@ async def _retry_after_validation_failure(
             result=retry_result,
             default_error_type=ErrorType.http_error,
             combine_errors=True,
-            # A replayed page never reached the site, so it says nothing
-            # about the site's availability.
-            update_circuit=not replay,
         )
         return retry_result
 
@@ -249,11 +257,13 @@ def _build_validation_failed_result(
         url=target_cfg.url,
         status=TargetStatus.failed,
         data=[],
-        errors=[message],
+        errors=[*result.errors, message],
         pages_scraped=result.pages_scraped,
         error_type=validation_error_type(result),
         error_detail=message,
         debug=result.debug,
+        pagination_stop_reason=result.pagination_stop_reason,
+        recorded_at=result.recorded_at,
     )
 
 

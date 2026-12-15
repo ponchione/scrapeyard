@@ -170,7 +170,7 @@ class SQLiteErrorStore:
             raise ValueError("Unsupported error retention key")
         if limit < 1:
             raise ValueError("Error cleanup limit must be positive")
-        async with get_db("errors.db") as db, db_transaction(db):
+        async with get_db("errors.db") as db, db_transaction(db, immediate=True):
             cursor = await db.execute(
                 f"""DELETE FROM errors
                     WHERE id IN (
@@ -182,6 +182,8 @@ class SQLiteErrorStore:
                 (value, limit),
             )
             deleted = cursor.rowcount
+            if deleted < limit:
+                return deleted, False
             remaining_cursor = await db.execute(
                 f"SELECT 1 FROM errors WHERE {column} = ? LIMIT 1",
                 (value,),

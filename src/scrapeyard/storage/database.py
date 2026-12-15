@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import importlib.resources
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -413,6 +413,7 @@ async def db_transaction(
     db: aiosqlite.Connection,
     *,
     immediate: bool = False,
+    on_commit: Callable[[], None] | None = None,
 ) -> AsyncIterator[None]:
     """Commit one explicit transaction or roll it back on any cancellation/fault.
 
@@ -420,22 +421,36 @@ async def db_transaction(
     context. In that case there is no active transaction left to commit.
     """
 
+    commit_succeeded = False
     try:
         await db.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield
         if db.in_transaction:
-            await db.commit()
+            commit_task = asyncio.create_task(db.commit())
+            cancelled_during_commit = False
+            while not commit_task.done():
+                try:
+                    await shield(commit_task)
+                except asyncio.CancelledError:
+                    cancelled_during_commit = True
+            commit_task.result()
+            commit_succeeded = True
+            if on_commit is not None:
+                on_commit()
+            if cancelled_during_commit:
+                raise asyncio.CancelledError
     except BaseException:
-        # aiosqlite still executes queued SQL after its awaiter is cancelled.
-        # Always queue rollback behind it, even if BEGIN has not taken effect,
-        # and retain the caller's connection lock until cleanup finishes.
-        rollback = asyncio.create_task(db.rollback())
-        while not rollback.done():
-            try:
-                await shield(rollback)
-            except asyncio.CancelledError:
-                continue
-        rollback.result()
+        if not commit_succeeded:
+            # aiosqlite still executes queued SQL after its awaiter is cancelled.
+            # Always queue rollback behind it, even if BEGIN has not taken effect,
+            # and retain the caller's connection lock until cleanup finishes.
+            rollback = asyncio.create_task(db.rollback())
+            while not rollback.done():
+                try:
+                    await shield(rollback)
+                except asyncio.CancelledError:
+                    continue
+            rollback.result()
         raise
 
 

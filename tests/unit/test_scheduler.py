@@ -305,6 +305,7 @@ async def test_trigger_job_recovers_and_requeues_stale_running_run():
     terminal_reconciliation.assert_awaited_once_with(
         job_store=job_store,
         result_store=result_store,
+        batch_size=100,
     )
     job_store.queue_run.assert_awaited_once_with(
         "job-1",

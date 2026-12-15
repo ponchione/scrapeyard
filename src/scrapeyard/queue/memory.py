@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import math
 import os
 import re
 import sys
@@ -42,15 +43,22 @@ def _reclaimable_page_cache_mb(directory: Path, v2: bool) -> float:
     usage they are subtracted from; v1 falls back to the group's own
     ``inactive_file``. Active file pages stay counted.
     """
-    keys = ("inactive_file",) if v2 else ("total_inactive_file", "inactive_file")
     try:
-        fields: dict[str, str] = {}
+        if v2:
+            for line in (directory / "memory.stat").read_text().splitlines():
+                name, _, value = line.partition(" ")
+                if name == "inactive_file":
+                    return max(int(value), 0) / _MIB
+            return 0.0
+        fallback: str | None = None
         for line in (directory / "memory.stat").read_text().splitlines():
             name, _, value = line.partition(" ")
-            fields[name] = value
-        for key in keys:
-            if key in fields:
-                return max(int(fields[key]), 0) / _MIB
+            if name == "total_inactive_file":
+                return max(int(value), 0) / _MIB
+            if name == "inactive_file":
+                fallback = value
+        if fallback is not None:
+            return max(int(fallback), 0) / _MIB
     except (OSError, ValueError):
         pass
     return 0.0
@@ -127,10 +135,12 @@ def _cgroup_memory(proc_root: Path) -> list[tuple[float, float]]:
         return samples
     for directory, v2 in directories:
         try:
-            usage = int((directory / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text())
             raw_limit = (directory / ("memory.max" if v2 else "memory.limit_in_bytes")).read_text().strip()
             limit = float("inf") if raw_limit == "max" else int(raw_limit) / _MIB
-            if usage >= 0 and limit >= 0:
+            if limit < 0 or (samples and math.isinf(limit)):
+                continue
+            usage = int((directory / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text())
+            if usage >= 0:
                 working_set = usage / _MIB - _reclaimable_page_cache_mb(directory, v2)
                 samples.append((max(working_set, 0.0), limit))
         except (OSError, ValueError):

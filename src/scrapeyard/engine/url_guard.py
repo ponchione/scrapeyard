@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import logging
 import re
 import socket
 from collections.abc import Mapping
@@ -11,7 +10,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote_plus, urlparse, urlunparse
+from urllib.parse import ParseResult, quote, quote_plus, unquote_plus, urlparse, urlunparse
 
 import idna
 import yaml
@@ -19,8 +18,6 @@ from yaml import YAMLError
 
 from scrapeyard.common.yaml import ScrapeyardSafeLoader
 from scrapeyard.engine.ip_policy import ip_is_blocked
-
-logger = logging.getLogger(__name__)
 
 
 class UnsafeURLError(ValueError):
@@ -65,6 +62,7 @@ _DISALLOWED_HOSTS: frozenset[str] = frozenset(
 _URL_IN_TEXT_RE = re.compile(
     r"(?<![a-z0-9+.-])([0-9+.-]*)([a-z][a-z0-9+.-]*://[^\s\"']+)", re.IGNORECASE
 )
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\\\s\x00-\x1f\x7f]")
 _URL_AUTHORITY_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)([^/?#]*)(.*)$", re.IGNORECASE)
 _QUERY_SEPARATOR_RE = re.compile(r"([&;])")
 
@@ -100,9 +98,6 @@ _SENSITIVE_KEY_PARTS = (
     "session",
 )
 _SECRET_CONTAINER_KEYS = frozenset({"headers", "extraheaders"})
-
-def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return ip_is_blocked(ip)
 
 
 def _hostname_is_blocked(host: str) -> bool:
@@ -273,25 +268,16 @@ def _folded_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | Non
     return literal
 
 
-def public_dns_hostname(
+def _parse_public_url(
     url: str,
     *,
     allowed_schemes: tuple[str, ...] = ("http", "https"),
-) -> str | None:
-    """Run the lexical checks and return the hostname DNS has yet to confirm.
-
-    Rejects a banned scheme, a banned hostname or a literal non-public IP, as
-    :func:`assert_public_url` does. Returns ``None`` when the host is an IP
-    literal: the checks have then judged the destination itself, and DNS has
-    nothing to add. Otherwise returns the canonical name that function
-    resolves, which is also the key of a run's cached verdicts.
-    """
-
-    if "\\" in url:
-        raise UnsafeURLError("URL must not contain backslashes")
-    if any(char.isspace() for char in url):
-        raise UnsafeURLError("URL must not contain whitespace")
-    if any(ord(char) < 32 or ord(char) == 127 for char in url):
+) -> tuple[ParseResult, str | None, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
+    if _UNSAFE_URL_CHARS_RE.search(url) is not None:
+        if "\\" in url:
+            raise UnsafeURLError("URL must not contain backslashes")
+        if any(char.isspace() for char in url):
+            raise UnsafeURLError("URL must not contain whitespace")
         raise UnsafeURLError("URL must not contain control characters")
 
     try:
@@ -313,20 +299,21 @@ def public_dns_hostname(
         raise UnsafeURLError("URL port is invalid") from exc
 
     ip_host = host.rstrip(".")
+    literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None
     try:
         literal = ipaddress.ip_address(ip_host)
     except ValueError:
         literal = None
     if literal is not None:
-        if _ip_is_blocked(literal):
+        if ip_is_blocked(literal):
             raise UnsafeURLError(f"URL points at non-public IP {literal}")
-        return None
+        return parsed, None, literal
 
     legacy_ipv4 = _legacy_ipv4_address(ip_host)
     if legacy_ipv4 is not None:
-        if _ip_is_blocked(legacy_ipv4):
+        if ip_is_blocked(legacy_ipv4):
             raise UnsafeURLError(f"URL points at non-public IP {legacy_ipv4}")
-        return None
+        return parsed, None, legacy_ipv4
 
     canonical = _idna2003_hostname(host)
     if _hostname_is_blocked(canonical):
@@ -338,7 +325,7 @@ def public_dns_hostname(
         literal = None
     if literal is None:
         literal = _legacy_ipv4_address(canonical)
-    if literal is not None and _ip_is_blocked(literal):
+    if literal is not None and ip_is_blocked(literal):
         raise UnsafeURLError(f"URL points at non-public IP {literal}")
     if literal is None and _ends_in_a_number(canonical.rstrip(".")):
         # A browser refuses such a host, or reads it as an address this
@@ -350,7 +337,27 @@ def public_dns_hostname(
     # (８.８.８.８) is refused too: httpx cannot request it, and every key
     # derived from the URL refuses it.
     _require_one_reading(host, canonical)
-    return None if literal is not None else canonical
+    if literal is not None:
+        return parsed, None, literal
+    return parsed, canonical, None
+
+
+def public_dns_hostname(
+    url: str,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+) -> str | None:
+    """Run the lexical checks and return the hostname DNS has yet to confirm.
+
+    Rejects a banned scheme, a banned hostname or a literal non-public IP, as
+    :func:`assert_public_url` does. Returns ``None`` when the host is an IP
+    literal: the checks have then judged the destination itself, and DNS has
+    nothing to add. Otherwise returns the canonical name that function
+    resolves, which is also the key of a run's cached verdicts.
+    """
+
+    _parsed, dns_host, _literal = _parse_public_url(url, allowed_schemes=allowed_schemes)
+    return dns_host
 
 
 def assert_public_url(
@@ -395,7 +402,7 @@ def assert_public_url(
             addr = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
-        if _ip_is_blocked(addr):
+        if ip_is_blocked(addr):
             raise UnsafeURLError(f"Hostname {host!r} resolves to non-public address {ip_str}")
 
 
@@ -406,24 +413,14 @@ def resolve_public_url(url: str) -> ResolvedPublicURL:
     socket destination uses the address validated here. This closes the DNS
     rebinding window for direct HTTP clients.
     """
-    assert_public_url(url, resolve_dns=False)
-    parsed = urlparse(url)
-    original_host = parsed.hostname
-    if original_host is None:  # Covered by assert_public_url; keeps typing honest.
-        raise UnsafeURLError("URL has no hostname")
-    canonical_host = canonical_hostname(original_host)
-
-    literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None
-    try:
-        literal = ipaddress.ip_address(canonical_host)
-    except ValueError:
-        literal = _legacy_ipv4_address(canonical_host)
+    parsed, dns_host, literal = _parse_public_url(url)
 
     if literal is None:
+        assert dns_host is not None
         try:
-            infos = socket.getaddrinfo(canonical_host, parsed.port, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(dns_host, parsed.port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
-            raise URLResolutionError(f"Hostname {canonical_host!r} could not be resolved") from exc
+            raise URLResolutionError(f"Hostname {dns_host!r} could not be resolved") from exc
         except UnicodeError as exc:
             raise UnsafeURLError("URL hostname is invalid") from exc
         addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
@@ -436,27 +433,31 @@ def resolve_public_url(url: str) -> ResolvedPublicURL:
             if str(address) in seen:
                 continue
             seen.add(str(address))
-            if _ip_is_blocked(address):
+            if ip_is_blocked(address):
                 raise UnsafeURLError(
-                    f"Hostname {canonical_host!r} resolves to non-public address {address}"
+                    f"Hostname {dns_host!r} resolves to non-public address {address}"
                 )
             addresses.append(address)
         if not addresses:
-            raise URLResolutionError(f"Hostname {canonical_host!r} resolved to no usable address")
+            raise URLResolutionError(f"Hostname {dns_host!r} resolved to no usable address")
         literal = addresses[0]
+        sni_hostname = dns_host
+        host_authority = f"[{dns_host}]" if ":" in dns_host else dns_host
+    else:
+        sni_hostname = str(literal)
+        host_authority = (
+            f"[{literal}]" if isinstance(literal, ipaddress.IPv6Address) else str(literal)
+        )
 
     ip_authority = f"[{literal}]" if isinstance(literal, ipaddress.IPv6Address) else str(literal)
     if parsed.port is not None:
         ip_authority = f"{ip_authority}:{parsed.port}"
+        host_authority = f"{host_authority}:{parsed.port}"
     userinfo = ""
     if "@" in parsed.netloc:
         userinfo = f"{parsed.netloc.rsplit('@', 1)[0]}@"
     connect_url = urlunparse(parsed._replace(netloc=f"{userinfo}{ip_authority}"))
-
-    host_authority = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
-    if parsed.port is not None:
-        host_authority = f"{host_authority}:{parsed.port}"
-    return ResolvedPublicURL(connect_url, host_authority, canonical_host)
+    return ResolvedPublicURL(connect_url, host_authority, sni_hostname)
 
 
 def activate_deployment_secret_redaction(
@@ -628,6 +629,31 @@ def redact_sensitive_mapping(
     )
 
 
+def _is_secret_container_key(key: str) -> bool:
+    return key.lower().replace("-", "").replace("_", "") in _SECRET_CONTAINER_KEYS
+
+
+def _is_redacted_yaml_key(key: str) -> bool:
+    return _is_sensitive_key(key) or _is_secret_container_key(key)
+
+
+def _redact_mapping_key(
+    key: Any,
+    existing: dict[Any, Any],
+    variants: tuple[str, ...],
+) -> Any:
+    redacted_key: Any = key
+    if isinstance(key, str):
+        redacted_key = _redact_variants(key, variants)[0] if variants else key
+        if redacted_key in existing:
+            base_key = redacted_key
+            suffix = 2
+            while redacted_key in existing:
+                redacted_key = f"{base_key}#{suffix}"
+                suffix += 1
+    return redacted_key
+
+
 def _redact_sensitive_mapping(
     value: Any,
     *,
@@ -640,20 +666,20 @@ def _redact_sensitive_mapping(
             return _REDACTED_VALUE
         redacted: dict[Any, Any] = {}
         for key, item in value.items():
-            redacted_key: Any = key
-            if isinstance(key, str):
-                redacted_key = _redact_variants(key, variants)[0] if variants else key
-                if redacted_key in redacted:
-                    base_key = redacted_key
-                    suffix = 2
-                    while redacted_key in redacted:
-                        redacted_key = f"{base_key}#{suffix}"
-                        suffix += 1
-            normalized = str(key).lower().replace("-", "").replace("_", "")
+            redacted_key = _redact_mapping_key(key, redacted, variants)
             if _is_sensitive_key(str(key)):
                 redacted[redacted_key] = _REDACTED_VALUE
-            elif normalized in _SECRET_CONTAINER_KEYS and isinstance(item, Mapping):
-                redacted[redacted_key] = dict.fromkeys(item, _REDACTED_VALUE)
+            elif _is_secret_container_key(str(key)) and isinstance(item, Mapping):
+                if variants:
+                    container_redacted: dict[Any, Any] = {}
+                    for inner_key in item:
+                        redacted_inner_key = _redact_mapping_key(
+                            inner_key, container_redacted, variants,
+                        )
+                        container_redacted[redacted_inner_key] = _REDACTED_VALUE
+                    redacted[redacted_key] = container_redacted
+                else:
+                    redacted[redacted_key] = dict.fromkeys(item, _REDACTED_VALUE)
             else:
                 redacted[redacted_key] = _redact_sensitive_mapping(
                     item,
@@ -722,7 +748,7 @@ def _redact_sensitive_yaml_lines(text: str) -> str:
                 pending_sensitive_key_indent = None
 
         if not stripped or stripped.startswith("#") or ":" not in body:
-            if stripped.startswith(("? ", "- ? ")) and _is_sensitive_key(
+            if stripped.startswith(("? ", "- ? ")) and _is_redacted_yaml_key(
                 _yaml_fallback_key_name(stripped)
             ):
                 pending_sensitive_key_indent = indent
@@ -731,7 +757,7 @@ def _redact_sensitive_yaml_lines(text: str) -> str:
 
         key, _separator, value = body.partition(":")
         key_name = _yaml_fallback_key_name(key)
-        if not _is_sensitive_key(key_name):
+        if not _is_redacted_yaml_key(key_name):
             lines.append(line)
             continue
 
@@ -878,13 +904,14 @@ def url_host_label(url: str) -> str:
         raise UnsafeURLError("URL is malformed") from exc
     if raw_host is None:
         return "unknown-host"
-    host = canonical_hostname(raw_host)
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
+    literal = _folded_ip(raw_host.rstrip("."))
+    if literal is not None:
         host = str(literal)
+    else:
+        host = canonical_hostname(raw_host)
+        literal = _folded_ip(host)
+        if literal is not None:
+            host = str(literal)
     if ":" in host:
         host = f"[{host}]"
     try:

@@ -43,8 +43,8 @@ def standard_day_of_week(field: str) -> str:
             if first > last:
                 raise ValueError(f"Invalid day-of-week range {base!r}")
         else:
-            first = _day_number(base)
-            last = 7 if slash else first
+            first = _day_number(base) % 7
+            last = 6 if slash else first
         days.update(day % 7 for day in range(first, last + 1, step))
     return ",".join(_DAY_NAMES[day] for day in sorted(days))
 

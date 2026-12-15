@@ -53,32 +53,39 @@ add_repository() {
   if grep -rqsF "${REPOSITORY#https://}" "$APT_DIR/sources.list" "$APT_DIR/sources.list.d"; then
     return
   fi
-  local key home keyring codename primaries
-  key="$(mktemp)"
-  home="$(mktemp -d)"
-  keyring="$(mktemp)"
-  curl -fsSL --retry 3 "$REPOSITORY/gpg" -o "$key"
-  # Apt gets only the pinned key, exported from a throwaway keyring, never
-  # the served file: apt reads every armored block in a file whatever its
-  # label, including blocks gpg does not list as public keys. An export of
-  # a key the file lacks is empty, which the check below refuses.
-  gpg --batch --quiet --homedir "$home" --import "$key" >/dev/null 2>&1 || true
-  gpg --batch --quiet --homedir "$home" --export "$REPOSITORY_KEY_FINGERPRINT" > "$keyring"
-  primaries="$(gpg --homedir "$home" --show-keys --with-colons "$keyring" 2>/dev/null | awk -F: '
-      $1 == "pub" || $1 == "sec" { primary = 1; next }
-      $1 == "fpr" && primary { print $10; primary = 0 }')" || true
-  gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || true
-  rm -rf -- "$key" "$home"
-  if [[ "$primaries" != "$REPOSITORY_KEY_FINGERPRINT" ]]; then
-    rm -f -- "$keyring"
-    fail "the key served by $REPOSITORY is not Docker's release key"
-  fi
-  install -D -m 0644 "$keyring" "$APT_DIR/keyrings/docker.gpg"
-  rm -f -- "$keyring"
-  codename="$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")"
-  printf 'deb [arch=%s signed-by=%s] %s %s stable\n' \
-    "$(dpkg --print-architecture)" "$APT_DIR/keyrings/docker.gpg" "$REPOSITORY" "$codename" \
-    > "$APT_DIR/sources.list.d/docker.list"
+  (
+    key=""
+    home=""
+    keyring=""
+    cleanup_repo_tmp() {
+      if [[ -n "$home" ]]; then
+        gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || true
+      fi
+      rm -rf -- ${key:+"$key"} ${home:+"$home"} ${keyring:+"$keyring"}
+    }
+    trap cleanup_repo_tmp EXIT
+    key="$(mktemp)"
+    home="$(mktemp -d)"
+    keyring="$(mktemp)"
+    curl -fsSL --retry 3 "$REPOSITORY/gpg" -o "$key"
+    # Apt gets only the pinned key, exported from a throwaway keyring, never
+    # the served file: apt reads every armored block in a file whatever its
+    # label, including blocks gpg does not list as public keys. An export of
+    # a key the file lacks is empty, which the check below refuses.
+    gpg --batch --quiet --homedir "$home" --import "$key" >/dev/null 2>&1 || true
+    gpg --batch --quiet --homedir "$home" --export "$REPOSITORY_KEY_FINGERPRINT" > "$keyring"
+    primaries="$(gpg --homedir "$home" --show-keys --with-colons "$keyring" 2>/dev/null | awk -F: '
+        $1 == "pub" || $1 == "sec" { primary = 1; next }
+        $1 == "fpr" && primary { print $10; primary = 0 }')" || true
+    if [[ "$primaries" != "$REPOSITORY_KEY_FINGERPRINT" ]]; then
+      fail "the key served by $REPOSITORY is not Docker's release key"
+    fi
+    install -D -m 0644 "$keyring" "$APT_DIR/keyrings/docker.gpg"
+    codename="$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")"
+    printf 'deb [arch=%s signed-by=%s] %s %s stable\n' \
+      "$(dpkg --print-architecture)" "$APT_DIR/keyrings/docker.gpg" "$REPOSITORY" "$codename" \
+      > "$APT_DIR/sources.list.d/docker.list"
+  )
 }
 
 # The repository's package version for an upstream version: an epoch in front

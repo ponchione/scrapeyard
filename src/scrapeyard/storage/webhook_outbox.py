@@ -443,6 +443,77 @@ class SQLiteWebhookOutboxStore:
             row = await cursor.fetchone()
         return None if row is None else parse_dt(cast(str | None, row[0]))
 
+    async def next_pending_wakeup(
+        self,
+        *,
+        exclude_ids: Collection[str] = (),
+    ) -> tuple[datetime | None, datetime | None]:
+        """Return earliest pending (due, created) timestamps excluding in-flight IDs."""
+
+        excluded_list = sorted(set(exclude_ids)) if exclude_ids else []
+        async with get_db("jobs.db", readonly=True) as db:
+            if not excluded_list:
+                cursor = await db.execute(
+                    """SELECT
+                           (SELECT MIN(next_attempt_at)
+                            FROM webhook_deliveries WHERE status = 'pending'),
+                           (SELECT MIN(created_at)
+                            FROM webhook_deliveries WHERE status = 'pending')"""
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    return None, None
+                return (
+                    parse_dt(cast(str | None, row[0])),
+                    parse_dt(cast(str | None, row[1])),
+                )
+            if len(excluded_list) <= _MAX_SQL_EXCLUDE_IDS // 2:
+                placeholders = ",".join("?" for _ in excluded_list)
+                cursor = await db.execute(
+                    f"""SELECT
+                            (SELECT next_attempt_at FROM webhook_deliveries
+                             WHERE status = 'pending'
+                               AND delivery_id NOT IN ({placeholders})
+                             ORDER BY next_attempt_at ASC LIMIT 1),
+                            (SELECT created_at FROM webhook_deliveries
+                             WHERE status = 'pending'
+                               AND delivery_id NOT IN ({placeholders})
+                             ORDER BY created_at ASC LIMIT 1)""",
+                    (*excluded_list, *excluded_list),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    return None, None
+                return (
+                    parse_dt(cast(str | None, row[0])),
+                    parse_dt(cast(str | None, row[1])),
+                )
+            excluded_set = set(excluded_list)
+            fetch_limit = len(excluded_set) + 1
+            due_cursor = await db.execute(
+                """SELECT delivery_id, next_attempt_at FROM webhook_deliveries
+                   WHERE status = 'pending'
+                   ORDER BY next_attempt_at ASC LIMIT ?""",
+                (fetch_limit,),
+            )
+            earliest_due: datetime | None = None
+            for due_row in await due_cursor.fetchall():
+                if str(due_row[0]) not in excluded_set:
+                    earliest_due = parse_dt(cast(str | None, due_row[1]))
+                    break
+            created_cursor = await db.execute(
+                """SELECT delivery_id, created_at FROM webhook_deliveries
+                   WHERE status = 'pending'
+                   ORDER BY created_at ASC LIMIT ?""",
+                (fetch_limit,),
+            )
+            earliest_created: datetime | None = None
+            for created_row in await created_cursor.fetchall():
+                if str(created_row[0]) not in excluded_set:
+                    earliest_created = parse_dt(cast(str | None, created_row[1]))
+                    break
+            return earliest_due, earliest_created
+
     async def summarize(self, *, now: datetime | None = None) -> WebhookOutboxSummary:
         """Return status counts, oldest pending age, and pending attempt range."""
 
@@ -450,14 +521,15 @@ class SQLiteWebhookOutboxStore:
         async with get_db("jobs.db", readonly=True) as db:
             cursor = await db.execute(
                 """SELECT
-                       SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END),
-                       MIN(CASE WHEN status = 'pending' THEN created_at END),
-                       MIN(CASE WHEN status = 'pending' THEN attempts END),
-                       MAX(CASE WHEN status = 'pending' THEN attempts END),
-                       SUM(CASE WHEN status = 'pending' THEN attempts ELSE 0 END)
-                   FROM webhook_deliveries"""
+                       (SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'pending'),
+                       (SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'delivered'),
+                       (SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed'),
+                       MIN(created_at),
+                       MIN(attempts),
+                       MAX(attempts),
+                       SUM(attempts)
+                   FROM webhook_deliveries
+                   WHERE status = 'pending'"""
             )
             row = await cursor.fetchone()
         assert row is not None
@@ -622,6 +694,7 @@ class SQLiteWebhookOutboxStore:
 
         assignments = [
             "status = 'failed'",
+            "delivered_at = NULL",
             "failed_at = ?",
             "failure_reason = ?",
             "last_error = ?",
@@ -661,6 +734,7 @@ class SQLiteWebhookOutboxStore:
         """Scrub bounded terminal rows while retaining logical tombstones."""
 
         _validate_limit(limit)
+        scrubbed_text = fmt_dt(scrubbed_at)
         async with (
             get_db("jobs.db") as db,
             db_transaction(db, immediate=True),
@@ -671,27 +745,29 @@ class SQLiteWebhookOutboxStore:
                    WHERE scrubbed_at IS NULL
                      AND (
                          (status = 'delivered' AND delivered_at <= ?)
-                         OR (status = 'failed' AND failed_at <= ?)
+                         OR (
+                             status = 'failed'
+                             AND delivered_at IS NULL
+                             AND failed_at <= ?
+                         )
                      )
                    ORDER BY COALESCE(delivered_at, failed_at), delivery_id
                    LIMIT ?""",
                 (fmt_dt(delivered_before), fmt_dt(failed_before), limit),
             )
             rows = await cursor.fetchall()
-            delivered_ids = [
-                str(row["delivery_id"])
-                for row in rows
-                if row["status"] == WebhookDeliveryStatus.delivered.value
-            ]
-            failed_ids = [
-                str(row["delivery_id"])
-                for row in rows
-                if row["status"] == WebhookDeliveryStatus.failed.value
-            ]
-            for delivery_ids in (delivered_ids, failed_ids):
-                if not delivery_ids:
-                    continue
-                placeholders = ",".join("?" for _ in delivery_ids)
+            delivered_count = 0
+            failed_count = 0
+            all_ids: list[str] = []
+            for row in rows:
+                all_ids.append(str(row["delivery_id"]))
+                if row["status"] == WebhookDeliveryStatus.delivered.value:
+                    delivered_count += 1
+                else:
+                    failed_count += 1
+            for start in range(0, len(all_ids), _MAX_SQL_EXCLUDE_IDS):
+                chunk = all_ids[start : start + _MAX_SQL_EXCLUDE_IDS]
+                placeholders = ",".join("?" for _ in chunk)
                 await db.execute(
                     f"""UPDATE webhook_deliveries
                             SET url = '',
@@ -704,11 +780,11 @@ class SQLiteWebhookOutboxStore:
                             WHERE delivery_id IN ({placeholders})
                               AND status IN ('delivered', 'failed')
                               AND scrubbed_at IS NULL""",
-                    (fmt_dt(scrubbed_at), fmt_dt(scrubbed_at), *delivery_ids),
+                    (scrubbed_text, scrubbed_text, *chunk),
                 )
         return WebhookRetentionSummary(
-            delivered_scrubbed=len(delivered_ids),
-            failed_scrubbed=len(failed_ids),
+            delivered_scrubbed=delivered_count,
+            failed_scrubbed=failed_count,
         )
 
     async def summarize_cleanup_backlog(
@@ -727,7 +803,11 @@ class SQLiteWebhookOutboxStore:
                    WHERE scrubbed_at IS NULL
                      AND (
                          (status = 'delivered' AND delivered_at <= ?)
-                         OR (status = 'failed' AND failed_at <= ?)
+                         OR (
+                             status = 'failed'
+                             AND delivered_at IS NULL
+                             AND failed_at <= ?
+                         )
                      )""",
                 (fmt_dt(delivered_before), fmt_dt(failed_before)),
             )
@@ -815,41 +895,45 @@ class SQLiteWebhookOutboxStore:
         *,
         limit: int | None = None,
     ) -> list[WebhookDelivery]:
-        async with get_db("jobs.db") as db, db_transaction(db):
-            deliveries: list[WebhookDelivery] = []
-            inspected = 0
-            inspection_limit = None if limit is None else limit * 2
-            while limit is None or len(deliveries) < limit:
-                query = sql
-                query_params: tuple[object, ...] = tuple(params)
-                if limit is not None:
-                    assert inspection_limit is not None
-                    remaining_inspections = inspection_limit - inspected
-                    if remaining_inspections <= 0:
-                        break
-                    fetch_limit = min(limit - len(deliveries), remaining_inspections)
-                    query += " LIMIT ? OFFSET ?"
-                    query_params += (fetch_limit, len(deliveries))
+        deliveries: list[WebhookDelivery] = []
+        inspected = 0
+        inspection_limit = None if limit is None else limit * 2
+        while limit is None or len(deliveries) < limit:
+            query = sql
+            query_params: tuple[object, ...] = tuple(params)
+            if limit is not None:
+                assert inspection_limit is not None
+                remaining_inspections = inspection_limit - inspected
+                if remaining_inspections <= 0:
+                    break
+                fetch_limit = min(limit - len(deliveries), remaining_inspections)
+                query += " LIMIT ? OFFSET ?"
+                query_params += (fetch_limit, len(deliveries))
+            async with get_db("jobs.db", readonly=True) as db:
                 cursor = await db.execute(query, query_params)
                 rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
-                if not rows:
-                    break
-                inspected += len(rows)
-                malformed = 0
-                for row in rows:
-                    decoded = _decode_webhook_delivery(row)
-                    if decoded.delivery is not None:
-                        deliveries.append(decoded.delivery)
-                        continue
-                    malformed += 1
-                    await self._quarantine_malformed_row(
-                        db,
-                        decoded,
-                        failed_at=utc_now(),
-                    )
-                if limit is None or malformed == 0:
-                    break
-            return deliveries
+            if not rows:
+                break
+            inspected += len(rows)
+            malformed: list[WebhookDecodeResult] = []
+            for row in rows:
+                decoded = _decode_webhook_delivery(row)
+                if decoded.delivery is not None:
+                    deliveries.append(decoded.delivery)
+                else:
+                    malformed.append(decoded)
+            if malformed:
+                failed_at = utc_now()
+                for bad in malformed:
+                    if bad.delivery_id is not None:
+                        await self.quarantine_malformed_delivery(
+                            bad.delivery_id,
+                            failed_at=failed_at,
+                            decode_error_type=bad.error_type or "UnknownDecodeError",
+                        )
+            if limit is None or not malformed:
+                break
+        return deliveries
 
     @staticmethod
     async def _quarantine_malformed_row(

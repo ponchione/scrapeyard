@@ -79,12 +79,17 @@ class _Host:
             # A backup that stops the application and never ends, as one
             # held up by a lock did on 2026-10-21.
             '    [[ "${BACKUP_HANGS:-}" != yes ]] || { echo inactive > "$STATE/app"; exec /usr/bin/sleep 60; }\n'
+            '    [[ "${BACKUP_STOPS_APP:-}" != yes ]] || echo inactive > "$STATE/app"\n'
             '    [[ "${BACKUP_FAILS:-}" != yes ]] || exit 1\n'
             '    printf \'{"completed_at":"%s","uploaded":%s,"release":"%s","archive":"/b/x.age"}\' "$now" '
             '"${BACKUP_UPLOADED:-true}" "$(basename "$(readlink "$CURRENT")")" > "$STATE/backup.json" ;;\n'
             # The application's unit: active unless something stopped it.
             '  "is-active scrapeyard.service")\n'
             '    state=$(cat "$STATE/app" 2>/dev/null || echo active); echo "$state"; [[ $state == active ]] ;;\n'
+            '  "is-active scrapeyard-backup.service")\n'
+            '    state=${BACKUP_UNIT_STATE:-inactive}; echo "$state"; [[ $state == active ]] ;;\n'
+            '  "is-active scrapeyard-promote.service")\n'
+            '    state=${PROMOTE_UNIT_STATE:-inactive}; echo "$state"; [[ $state == active ]] ;;\n'
             '  "is-active "*) echo inactive; exit 3 ;;\n'
             '  "restart scrapeyard.service") echo active > "$STATE/app" ;;\n'
             "esac\n",
@@ -325,3 +330,26 @@ def test_a_deployment_stopped_during_the_backup_leaves_the_application_started(h
     assert "scrapeyard.service is not active 1s after the maintenance ended; restarting it" in out
     assert _application_state(host) == "active"
     assert not [line for line in host.log() if line.startswith("promote")]
+
+
+@pytest.mark.parametrize("unit_env", ["BACKUP_UNIT_STATE", "PROMOTE_UNIT_STATE"])
+@pytest.mark.parametrize("state", ["active", "activating", "deactivating", "reloading"])
+def test_finish_does_not_recover_application_while_backup_or_promotion_is_busy(
+    host: _Host, unit_env: str, state: str
+) -> None:
+    archive, checksum = host.archive()
+    result = host.run(
+        archive,
+        checksum,
+        BACKUP_STOPS_APP="yes",
+        BACKUP_FAILS="yes",
+        **{unit_env: state},
+    )
+
+    assert result.returncode == 2
+    assert (
+        "the backup or a promotion is still running; it starts or leaves the application itself"
+        in result.stdout
+    )
+    assert "systemctl restart scrapeyard.service" not in host.log()
+    assert _application_state(host) == "inactive"

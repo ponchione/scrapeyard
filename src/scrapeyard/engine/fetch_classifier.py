@@ -30,14 +30,12 @@ _CHALLENGE_MARKERS = (
     "press and hold",
     "security check",
     "bot verification",
-    "powered and protected by akamai",
     "akam-sw.js",
     "service worker bootstrap",
     "sec-if-cpt-container",
     "akamai",
 )
 _CONSENT_MARKERS = (
-    "cookie consent",
     "consent",
     "privacy settings",
     "accept cookies",
@@ -173,7 +171,7 @@ def classify_rendered_outcome(
         return ErrorType.rendered_empty
     if any(has_extracted_value(value) for row in data for value in row.values()):
         return None
-    if selector_counts and any(count > 0 for count in selector_counts.values()):
+    if selector_counts:
         return ErrorType.selector_miss
     return ErrorType.rendered_empty
 

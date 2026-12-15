@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 from scrapeyard.common.time import utc_now
 from scrapeyard.queue.terminal_reconciliation import (
+    TerminalIntentReconciliationError,
     TerminalIntentReconciliationSummary,
     reconcile_terminal_webhook_intents,
 )
@@ -58,12 +59,17 @@ async def reconcile_stale_running_jobs(
             recovery.action,
         )
 
-    terminal = await reconcile_terminal_webhook_intents(
-        job_store=job_store,
-        result_store=result_store,
-        batch_size=batch_size,
-    )
-    if terminal.repaired and webhook_notifier is not None:
+    try:
+        terminal = await reconcile_terminal_webhook_intents(
+            job_store=job_store,
+            result_store=result_store,
+            batch_size=batch_size,
+        )
+    except TerminalIntentReconciliationError as exc:
+        if webhook_notifier is not None and exc.summary.repaired > 0:
+            await webhook_notifier.notify()
+        raise
+    if webhook_notifier is not None and terminal.repaired > 0:
         await webhook_notifier.notify()
     logger.info(
         "Running reconciliation finished recovered_count=%s "
