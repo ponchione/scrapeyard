@@ -13,6 +13,7 @@ from scrapeyard.engine.fetch_classifier import (
 )
 from scrapeyard.engine.resilience import RetryableError
 from scrapeyard.engine.scraper import FetchError
+from scrapeyard.engine.url_guard import UnsafeURLError, URLResolutionError
 from scrapeyard.models.job import ErrorType
 
 
@@ -292,4 +293,62 @@ def test_a_selector_value_past_a_transform_limit_is_no_fetch_failure(exc, fetche
     error_type, http_status, _debug = classify_fetch_exception(exc, fetcher)
 
     assert error_type == ErrorType.selector_engine_error
+    assert http_status is None
+
+
+@pytest.mark.parametrize("fetcher", [FetcherType.basic, FetcherType.dynamic, FetcherType.stealthy])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UnsafeURLError("Hostname 'tunnel.localhost' is blocked"),
+        UnsafeURLError("Hostname 'proxy.localhost' resolves to non-public address 127.0.0.1"),
+        UnsafeURLError("Hostname 'network.localhost' is blocked"),
+        UnsafeURLError("Hostname 'chromium.localhost' is blocked"),
+    ],
+)
+def test_classify_fetch_exception_maps_unsafe_url_to_http_error_before_markers(exc, fetcher):
+    error_type, http_status, _debug = classify_fetch_exception(exc, fetcher)
+
+    assert error_type == ErrorType.http_error
+    assert http_status is None
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (httpx.ProxyError("502 Bad Gateway"), ErrorType.proxy_rejected),
+        (httpx.ProxyError("general SOCKS failure"), ErrorType.proxy_rejected),
+        (
+            httpx.RemoteProtocolError("Invalid URL in location header: Invalid port: ':1'."),
+            ErrorType.http_error,
+        ),
+        (
+            httpx.RemoteProtocolError(
+                "Invalid URL in location header: Invalid IDNA hostname: 'proxy\\ufffd.example'."
+            ),
+            ErrorType.http_error,
+        ),
+        (
+            httpx.RemoteProtocolError("Server disconnected without sending a response."),
+            ErrorType.network_error,
+        ),
+        (
+            httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+            ErrorType.network_error,
+        ),
+        (httpx.ReadError("reset"), ErrorType.network_error),
+        (httpx.WriteError("broken pipe"), ErrorType.network_error),
+        (httpx.LocalProtocolError("malformed request"), ErrorType.network_error),
+        (
+            URLResolutionError("Hostname 'proxy.example' could not be resolved"),
+            ErrorType.network_error,
+        ),
+    ],
+)
+def test_classify_fetch_exception_classifies_typed_httpx_and_dns_errors_before_markers(
+    exc, expected
+):
+    error_type, http_status, _debug = classify_fetch_exception(exc, FetcherType.basic)
+
+    assert error_type == expected
     assert http_status is None

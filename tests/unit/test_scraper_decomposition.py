@@ -12,6 +12,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from scrapling import Fetcher
 
 from scrapeyard.config.schema import FetcherType, RetryConfig, TargetConfig
+from scrapeyard.engine import basic_fetch
 from scrapeyard.engine.adaptive_diagnostics import (
     log_adaptive_selector_gap,
     missing_adaptive_selectors,
@@ -323,6 +324,174 @@ async def test_generated_basic_headers_preserve_explicit_referer(monkeypatch) ->
         if name.lower() == b"referer"
     ]
     assert referer_headers == [("Referer", "https://caller.example/source")]
+
+
+async def _capture_basic_wire_headers(
+    monkeypatch,
+    *,
+    headers: dict[str, str] | None = None,
+    stealthy_headers: bool = True,
+) -> list[tuple[str, str]]:
+    captured_headers: list[tuple[str, str]] = []
+
+    def handle_http(request: httpx.Request) -> httpx.Response:
+        captured_headers.extend(
+            (name.decode(), value.decode()) for name, value in request.headers.raw
+        )
+        return httpx.Response(200, stream=httpx.ByteStream(b"<h1>ok</h1>"))
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handle_http))
+
+    async def _fake_client(self, *_args, **_kwargs):
+        return mock_client
+
+    monkeypatch.setattr(BasicSession, "client", _fake_client)
+    try:
+        call_kwargs: dict[str, object] = {
+            "stealthy_headers": stealthy_headers,
+            "timeout": 5,
+        }
+        if headers is not None:
+            call_kwargs["headers"] = headers
+        await fetch_streaming_response(
+            Fetcher,
+            "https://shop.example/products",
+            call_kwargs,
+            budget=None,
+        )
+    finally:
+        await mock_client.aclose()
+    return captured_headers
+
+
+def _assert_unique_header_names(raw_headers: list[tuple[str, str]]) -> dict[str, list[tuple[str, str]]]:
+    by_lower: dict[str, list[tuple[str, str]]] = {}
+    for name, value in raw_headers:
+        by_lower.setdefault(name.lower(), []).append((name, value))
+    duplicates = {k: v for k, v in by_lower.items() if len(v) > 1}
+    assert duplicates == {}, f"duplicate headers emitted: {duplicates}"
+    return by_lower
+
+
+@pytest.mark.asyncio
+async def test_stealthy_basic_headers_normalize_sec_fetch_with_generated_referer(monkeypatch) -> None:
+    captured = await _capture_basic_wire_headers(monkeypatch, stealthy_headers=True)
+    by_lower = _assert_unique_header_names(captured)
+
+    assert by_lower["referer"] == [("referer", "https://www.google.com/search?q=example")]
+    assert by_lower["sec-fetch-site"] == [("Sec-Fetch-Site", "cross-site")]
+    assert by_lower["sec-fetch-mode"] == [("Sec-Fetch-Mode", "navigate")]
+    assert by_lower["sec-fetch-user"] == [("Sec-Fetch-User", "?1")]
+    assert by_lower["sec-fetch-dest"] == [("Sec-Fetch-Dest", "document")]
+
+
+@pytest.mark.asyncio
+async def test_stealthy_basic_headers_normalize_sec_fetch_with_explicit_referer_case(
+    monkeypatch,
+) -> None:
+    captured = await _capture_basic_wire_headers(
+        monkeypatch,
+        headers={"REFERER": "https://caller.example/source"},
+        stealthy_headers=True,
+    )
+    by_lower = _assert_unique_header_names(captured)
+
+    assert by_lower["referer"] == [("REFERER", "https://caller.example/source")]
+    assert by_lower["sec-fetch-site"] == [("Sec-Fetch-Site", "cross-site")]
+    assert by_lower["sec-fetch-mode"] == [("Sec-Fetch-Mode", "navigate")]
+    assert by_lower["sec-fetch-user"] == [("Sec-Fetch-User", "?1")]
+    assert by_lower["sec-fetch-dest"] == [("Sec-Fetch-Dest", "document")]
+
+
+@pytest.mark.asyncio
+async def test_stealthy_basic_headers_normalize_sec_fetch_without_referer(monkeypatch) -> None:
+    monkeypatch.setattr(basic_fetch, "generate_convincing_referer", lambda _url: "")
+    captured = await _capture_basic_wire_headers(monkeypatch, stealthy_headers=True)
+    by_lower = _assert_unique_header_names(captured)
+
+    assert "referer" not in by_lower
+    assert by_lower["sec-fetch-site"] == [("Sec-Fetch-Site", "none")]
+    assert by_lower["sec-fetch-mode"] == [("Sec-Fetch-Mode", "navigate")]
+    assert by_lower["sec-fetch-user"] == [("Sec-Fetch-User", "?1")]
+    assert by_lower["sec-fetch-dest"] == [("Sec-Fetch-Dest", "document")]
+
+
+@pytest.mark.asyncio
+async def test_stealthy_basic_headers_deduplicate_lowercase_generated_sec_fetch(monkeypatch) -> None:
+    monkeypatch.setattr(
+        basic_fetch,
+        "generate_headers",
+        lambda browser_mode=False: {
+            "User-Agent": "TestAgent/1.0",
+            "sec-fetch-site": "?1",
+            "sec-fetch-mode": "same-site",
+            "sec-fetch-user": "document",
+            "sec-fetch-dest": "navigate",
+        },
+    )
+    captured = await _capture_basic_wire_headers(monkeypatch, stealthy_headers=True)
+    by_lower = _assert_unique_header_names(captured)
+
+    assert by_lower["sec-fetch-site"] == [("Sec-Fetch-Site", "cross-site")]
+    assert by_lower["sec-fetch-mode"] == [("Sec-Fetch-Mode", "navigate")]
+    assert by_lower["sec-fetch-user"] == [("Sec-Fetch-User", "?1")]
+    assert by_lower["sec-fetch-dest"] == [("Sec-Fetch-Dest", "document")]
+
+
+@pytest.mark.asyncio
+async def test_stealthy_basic_headers_preserve_explicit_sec_fetch_overrides_case_insensitively(
+    monkeypatch,
+) -> None:
+    captured = await _capture_basic_wire_headers(
+        monkeypatch,
+        headers={
+            "sec-fetch-site": "same-origin",
+            "SEC-FETCH-MODE": "cors",
+        },
+        stealthy_headers=True,
+    )
+    by_lower = _assert_unique_header_names(captured)
+
+    assert by_lower["sec-fetch-site"] == [("sec-fetch-site", "same-origin")]
+    assert by_lower["sec-fetch-mode"] == [("SEC-FETCH-MODE", "cors")]
+    assert by_lower["sec-fetch-user"] == [("Sec-Fetch-User", "?1")]
+    assert by_lower["sec-fetch-dest"] == [("Sec-Fetch-Dest", "document")]
+
+
+@pytest.mark.asyncio
+async def test_stealthy_basic_headers_preserve_all_sec_fetch_overrides_without_referer(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(basic_fetch, "generate_convincing_referer", lambda _url: "")
+    captured = await _capture_basic_wire_headers(
+        monkeypatch,
+        headers={
+            "sec-fetch-site": "same-site",
+            "Sec-Fetch-Mode": "no-cors",
+            "sec-fetch-user": "?0",
+            "SEC-FETCH-DEST": "empty",
+        },
+        stealthy_headers=True,
+    )
+    by_lower = _assert_unique_header_names(captured)
+
+    assert "referer" not in by_lower
+    assert by_lower["sec-fetch-site"] == [("sec-fetch-site", "same-site")]
+    assert by_lower["sec-fetch-mode"] == [("Sec-Fetch-Mode", "no-cors")]
+    assert by_lower["sec-fetch-user"] == [("sec-fetch-user", "?0")]
+    assert by_lower["sec-fetch-dest"] == [("SEC-FETCH-DEST", "empty")]
+
+
+@pytest.mark.asyncio
+async def test_non_stealthy_basic_headers_do_not_inject_sec_fetch(monkeypatch) -> None:
+    captured = await _capture_basic_wire_headers(monkeypatch, stealthy_headers=False)
+    by_lower = _assert_unique_header_names(captured)
+
+    assert "referer" not in by_lower
+    assert "sec-fetch-site" not in by_lower
+    assert "sec-fetch-mode" not in by_lower
+    assert "sec-fetch-user" not in by_lower
+    assert "sec-fetch-dest" not in by_lower
 
 
 @pytest.mark.asyncio
