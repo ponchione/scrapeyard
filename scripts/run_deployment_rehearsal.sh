@@ -1072,6 +1072,8 @@ PY
   docker start "$REDIS_CONTAINER" >/dev/null
   BACK_AT=$SECONDS
   until [[ "$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$APP_CONTAINER")" == \
+           "running/healthy" && \
+           "$(docker inspect --format '{{.State.Status}}/{{.State.Health.Status}}' "$REDIS_CONTAINER")" == \
            "running/healthy" ]]; do
     ((SECONDS < BACK_AT + 240)) || fail "the application did not come back by itself after Redis returned"
     sleep 0.5

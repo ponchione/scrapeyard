@@ -175,7 +175,13 @@ install_pinned_packages() {
     -o Acquire::Retries=3 -o Dpkg::Options::=--force-confold \
     "${cache_options[@]}" \
     "docker-ce=$engine_package" "docker-ce-cli=$client_package" \
-    "containerd.io=$containerd_package" "docker-compose-plugin=$compose_package"
+    "containerd.io=$containerd_package" "docker-compose-plugin=$compose_package" || return $?
+  if [[ -n "$APT_CACHE_DIR" ]]; then
+    # Remove root-owned apt lock/partial state so non-root CI cache steps can archive the .deb files.
+    rm -rf -- "$APT_CACHE_DIR/lock" "$APT_CACHE_DIR/partial"
+    chmod a+rX "$APT_CACHE_DIR"
+    find "$APT_CACHE_DIR" -maxdepth 1 -type f -name '*.deb' -exec chmod a+r {} +
+  fi
 }
 
 restart_container_runtime() {

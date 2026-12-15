@@ -43,6 +43,8 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
+      start_period: 10s
+      start_interval: 1s
       retries: 5
     restart: unless-stopped
     networks:

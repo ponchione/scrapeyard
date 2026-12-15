@@ -42,8 +42,9 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
     skipped redundant multi-GiB `docker image load` streams in
     `release_artifact.py load` (after unconditionally verifying the release
     directory) when all three exact `sha256:` image IDs are already present in
-    the local Docker daemon, added `start_interval: 2s` to `scrapeyard`'s
-    container healthcheck (keeping steady-state `interval: 30s`), and tightened
+    the local Docker daemon, added `start_interval` startup healthcheck polling
+    for `scrapeyard` (`2s`, steady-state `interval: 30s`) and `redis` (`1s`
+    during `start_period: 10s`, steady-state `interval: 5s`), and tightened
     rehearsal/smoke readiness polling intervals.
   - Added optional verified `.deb` archive caching
     (`SCRAPEYARD_RUNTIME_APT_CACHE_DIR`), single-invocation `apt-cache madison`,

@@ -342,11 +342,31 @@ fi
 
 def test_installer_supports_optional_apt_deb_cache_directory(tmp_path: Path) -> None:
     cache_dir = tmp_path / "deb-cache"
+    apt_get_shim = f"""
+echo "apt-get $*" >> "$SHIM_LOG"
+if [ "${{1:-}}" = "install" ]; then
+  [ -d "{cache_dir}/partial" ] || exit 99
+  : > "{cache_dir}/lock"
+  chmod 0640 "{cache_dir}/lock"
+  : > "{cache_dir}/partial/in-flight.deb"
+  chmod 0700 "{cache_dir}/partial"
+  printf 'fake-deb' > "{cache_dir}/docker-ce.deb"
+  chmod 0600 "{cache_dir}/docker-ce.deb"
+fi
+"""
 
-    result, log, _ = _run(tmp_path, SCRAPEYARD_RUNTIME_APT_CACHE_DIR=str(cache_dir))
+    result, log, _ = _run(
+        tmp_path,
+        shim_overrides={"apt-get": apt_get_shim},
+        SCRAPEYARD_RUNTIME_APT_CACHE_DIR=str(cache_dir),
+    )
 
     assert result.returncode == 0, result.stderr
-    assert (cache_dir / "partial").is_dir()
+    assert not (cache_dir / "lock").exists()
+    assert not (cache_dir / "partial").exists()
+    deb_file = cache_dir / "docker-ce.deb"
+    assert deb_file.is_file()
+    assert deb_file.stat().st_mode & 0o444 == 0o444
     install = next(line for line in log.splitlines() if line.startswith("apt-get install "))
     assert f"Dir::Cache::Archives={cache_dir}" in install
     assert "APT::Keep-Downloaded-Packages=true" in install
