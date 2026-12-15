@@ -312,16 +312,12 @@ def test_release_image_name_is_valid_whatever_the_temporary_directory_is_called(
     assert tag.startswith("scrapeyard-release-") and tag.endswith("-scrapeyard")
 
 
-def test_release_create_accepts_verified_prebuilt_image_and_refuses_mismatch(
-    tmp_path, monkeypatch
-):
+def test_release_create_prepulls_scanners_and_sidecars_with_build(tmp_path, monkeypatch):
     commands = []
     monkeypatch.setattr(
         "scripts.release_artifact.shutil.disk_usage",
         lambda _path: SimpleNamespace(free=16 * 1024**3),
     )
-    head_sha = release_artifact.run("git", "rev-parse", "--verify", "HEAD^{commit}", cwd=release_artifact.ROOT)
-    labeled_revision = head_sha
 
     def execute(command, *, cwd, **kwargs):
         commands.append(command)
@@ -339,11 +335,13 @@ def test_release_create_accepts_verified_prebuilt_image_and_refuses_mismatch(
             return json.dumps(
                 {
                     "networks": {},
-                    "services": {"redis": {"image": "redis"}, "egress-probe": {"image": "probe"}},
+                    "services": {
+                        "redis": {"image": "redis"},
+                        "egress-probe": {"image": "probe"},
+                        "fixture": {"image": "fixture-img"},
+                    },
                 }
             )
-        if any("org.opencontainers.image.revision" in str(arg) for arg in args):
-            return labeled_revision
         return "sha256:" + "a" * 64
 
     original_run = subprocess.run
@@ -351,25 +349,21 @@ def test_release_create_accepts_verified_prebuilt_image_and_refuses_mismatch(
     monkeypatch.setattr(subprocess, "run", execute)
     monkeypatch.setattr(release_artifact, "run", output)
 
-    release_artifact.create(
-        tmp_path / "candidate",
-        "HEAD",
-        prebuilt_image="scrapeyard:prebuilt",
-    )
+    release_artifact.create(tmp_path / "candidate", "HEAD")
 
-    assert not any(command[:2] == ["docker", "build"] for command in commands)
-    assert any(
-        command[:4] == ["docker", "image", "tag", "scrapeyard:prebuilt"] for command in commands
+    pulled = {command[3] for command in commands if command[:3] == ["docker", "pull", "--quiet"]}
+    assert {"redis", "probe", "fixture-img"} <= pulled
+    assert any(image.startswith("anchore/syft:") for image in pulled)
+    assert any(image.startswith("aquasec/trivy:") for image in pulled)
+    # Security scan runs before qualification so Trivy/Syft image exports do not
+    # contend with qualification's SIGKILL recovery loop.
+    scan_index = next(
+        idx for idx, cmd in enumerate(commands) if cmd[0] == "./scripts/run_container_security_scan.sh"
     )
-
-    labeled_revision = "0" * 40
-    with pytest.raises(ValueError, match="does not match"):
-        release_artifact.create(
-            tmp_path / "mismatched",
-            "HEAD",
-            prebuilt_image="scrapeyard:prebuilt",
-        )
-    assert not (tmp_path / "mismatched").exists()
+    qual_index = next(
+        idx for idx, cmd in enumerate(commands) if cmd[0] == "./scripts/run_release_qualification.sh"
+    )
+    assert scan_index < qual_index
 
 
 # A start that succeeded ends with the kernel being asked what confines it.

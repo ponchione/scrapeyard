@@ -132,12 +132,7 @@ def verify_scanned(directory: Path, manifest: dict) -> None:
             raise ValueError(f"security-reports/{report} is not a scan of the {name} image")
 
 
-def create(
-    directory: Path,
-    revision: str,
-    *,
-    prebuilt_image: str | None = None,
-) -> None:
+def create(directory: Path, revision: str) -> None:
     revision = run("git", "rev-parse", "--verify", f"{revision}^{{commit}}", cwd=ROOT)
     directory.parent.mkdir(parents=True, exist_ok=True)
     if directory.exists():
@@ -238,64 +233,45 @@ def create(
         dependency_refs = {
             name: production["services"][name]["image"] for name in ("redis", "egress-probe")
         }
-        if prebuilt_image is not None:
-            labeled_revision = run(
-                "docker",
-                "image",
-                "inspect",
-                "--format",
-                '{{index .Config.Labels "org.opencontainers.image.revision"}}',
-                prebuilt_image,
-                cwd=source,
-            )
-            if labeled_revision != revision:
-                raise ValueError(
-                    f"prebuilt image revision {labeled_revision or 'missing'} does not match {revision}"
-                )
-            with ThreadPoolExecutor(max_workers=len(dependency_refs) + 1) as pool:
-                tag_future = pool.submit(
+        prepull_refs = list(dependency_refs.values())
+        fixture_image = config.get("services", {}).get("fixture", {}).get("image")
+        if isinstance(fixture_image, str) and fixture_image and fixture_image not in prepull_refs:
+            prepull_refs.append(fixture_image)
+        scan_script = source / "scripts" / "run_container_security_scan.sh"
+        if scan_script.is_file():
+            for match in re.finditer(
+                r'^(?:SYFT|TRIVY)_IMAGE="([^"]+)"$',
+                scan_script.read_text(encoding="utf-8"),
+                re.M,
+            ):
+                if match.group(1) not in prepull_refs:
+                    prepull_refs.append(match.group(1))
+        build_command = [
+            "docker",
+            "build",
+            "--label",
+            f"org.opencontainers.image.revision={revision}",
+            "--tag",
+            tag,
+            ".",
+        ]
+        # Pull the pinned sidecar, fixture, and scanner images while building
+        # the application image so security scanning and qualification start
+        # without waiting on image downloads.
+        with ThreadPoolExecutor(max_workers=len(prepull_refs) + 1) as pool:
+            build_future = pool.submit(subprocess.run, build_command, cwd=source, check=True)
+            pulls = [
+                pool.submit(
                     subprocess.run,
-                    ["docker", "image", "tag", prebuilt_image, tag],
+                    ["docker", "pull", "--quiet", reference],
                     cwd=source,
                     check=True,
                 )
-                pulls = {
-                    name: pool.submit(
-                        subprocess.run,
-                        ["docker", "pull", "--quiet", reference],
-                        cwd=source,
-                        check=True,
-                    )
-                    for name, reference in dependency_refs.items()
-                }
-                tag_future.result()
-                for future in pulls.values():
-                    future.result()
-        else:
-            build_command = [
-                "docker",
-                "build",
-                "--label",
-                f"org.opencontainers.image.revision={revision}",
-                "--tag",
-                tag,
-                ".",
+                for reference in prepull_refs
             ]
-            # Pull the pinned sidecar images while building the application image.
-            with ThreadPoolExecutor(max_workers=len(dependency_refs) + 1) as pool:
-                build_future = pool.submit(subprocess.run, build_command, cwd=source, check=True)
-                pulls = {
-                    name: pool.submit(
-                        subprocess.run,
-                        ["docker", "pull", "--quiet", reference],
-                        cwd=source,
-                        check=True,
-                    )
-                    for name, reference in dependency_refs.items()
-                }
-                build_future.result()
-                for future in pulls.values():
-                    future.result()
+            build_future.result()
+            for future in pulls:
+                future.result()
         image = run("docker", "image", "inspect", "--format", "{{.Id}}", tag, cwd=source)
         images = {"scrapeyard": image}
         for name, reference in dependency_refs.items():
@@ -303,32 +279,26 @@ def create(
                 "docker", "image", "inspect", "--format", "{{.Id}}", reference, cwd=source
             )
         # Root runs all three images on the host, so each passes the gate.
-        # The read-only security/SBOM scan and the quick qualification profile
-        # write to disjoint directories and leave the built image untouched, so
-        # overlapping them removes the scan (~2 min) from the critical path.
-        scan_env = dict(env, SCRAPEYARD_SECURITY_REPORT_DIR=str(bundle / "security-reports"))
-        qual_env = dict(
-            env,
+        # Keep security scanning and qualification sequential: running Trivy and
+        # Syft's 4+ GiB image exports concurrently with qualification's SIGKILL
+        # recovery loop saturates the Docker daemon and trips recovery timeouts.
+        env["SCRAPEYARD_SECURITY_REPORT_DIR"] = str(bundle / "security-reports")
+        subprocess.run(
+            ["./scripts/run_container_security_scan.sh", *images.values()],
+            cwd=source,
+            env=env,
+            check=True,
+        )
+        env.update(
             SCRAPEYARD_QUALIFICATION_PROJECT=project,
             SCRAPEYARD_QUALIFICATION_DIAGNOSTICS_DIR=str(bundle / "qualification-reports"),
         )
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            scan_future = pool.submit(
-                subprocess.run,
-                ["./scripts/run_container_security_scan.sh", *images.values()],
-                cwd=source,
-                env=scan_env,
-                check=True,
-            )
-            qual_future = pool.submit(
-                subprocess.run,
-                ["./scripts/run_release_qualification.sh", "--profile", "quick", "--no-build"],
-                cwd=source,
-                env=qual_env,
-                check=True,
-            )
-            scan_future.result()
-            qual_future.result()
+        subprocess.run(
+            ["./scripts/run_release_qualification.sh", "--profile", "quick", "--no-build"],
+            cwd=source,
+            env=env,
+            check=True,
+        )
         if run("docker", "image", "inspect", "--format", "{{.Id}}", tag, cwd=source) != image:
             raise ValueError("application image changed during qualification")
         (bundle / "images.json").write_text(
@@ -411,11 +381,6 @@ def main() -> None:
         "--revision", default="HEAD", help="committed source to build (create only)"
     )
     parser.add_argument(
-        "--prebuilt-image",
-        default=None,
-        help="use an already-built local image whose OCI revision label matches --revision (create only)",
-    )
-    parser.add_argument(
         "--scanned",
         action="store_true",
         help="also require a vulnerability report for each image (verify only)",
@@ -423,16 +388,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.scanned and args.action != "verify":
         parser.error("--scanned applies to verify only")
-    if args.prebuilt_image and args.action != "create":
-        parser.error("--prebuilt-image applies to create only")
     directory = args.directory.resolve()
     try:
         if args.action == "create":
-            create(
-                directory,
-                args.revision,
-                prebuilt_image=args.prebuilt_image,
-            )
+            create(directory, args.revision)
         elif args.action == "load":
             load_images(directory)
         else:

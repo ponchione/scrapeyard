@@ -155,7 +155,7 @@ def test_dependency_audit_remains_scheduled_and_required() -> None:
     )
 
 
-def test_container_verification_builds_once_fans_out_and_isolates_caches() -> None:
+def test_container_verification_consolidates_security_and_smoke_and_preserves_schedules() -> None:
     workflow = _workflow("container-verification.yml")
     assert set(workflow["on"]) == {
         "pull_request",
@@ -170,60 +170,40 @@ def test_container_verification_builds_once_fans_out_and_isolates_caches() -> No
     assert workflow["permissions"] == {"contents": "read"}
 
     jobs = workflow["jobs"]
-    assert {"build", "security", "browser-smoke", "quick-qualification", "full-load-soak"} <= set(
-        jobs
-    )
+    assert set(jobs) == {"security-and-smoke", "quick-qualification", "full-load-soak"}
 
-    # Single build-once job writes PR cache only to pr-<N>, never to main.
-    build_commands = _run_commands(jobs["build"])
-    assert 'cache_to=type=gha,mode=max,scope=pr-${PR_NUMBER}' in build_commands
-    assert 'if [ "$GITHUB_REF" = "refs/heads/main" ]' in build_commands
-
-    # Fan-out jobs depend on build and never export cache writes on PRs.
-    for fanout_name in ("security", "browser-smoke", "quick-qualification"):
-        assert jobs[fanout_name]["needs"] == "build"
-
-    security = jobs["security"]
-    security_commands = _run_commands(security)
-    assert "docker build --pull --no-cache --tag scrapeyard:security-scan ." in security_commands
+    combined = jobs["security-and-smoke"]
+    combined_commands = _run_commands(combined)
+    assert "install_container_runtime.sh" in combined_commands
+    assert "docker build --pull --no-cache" in combined_commands
+    assert "--print-scanner-images" in combined_commands
+    assert "run_container_browser_smoke.sh --no-build" in combined_commands
     assert (
         'run_container_security_scan.sh scrapeyard:security-scan "${dependencies[@]}"'
-        in security_commands
+        in combined_commands
     )
-    assert "config --images redis egress-probe" in security_commands
-    artifact = next(
+    assert "config --images redis egress-probe" in combined_commands
+    security_artifact = next(
         step
-        for step in security["steps"]
+        for step in combined["steps"]
         if step.get("uses", "").startswith("actions/upload-artifact@")
+        and step["with"]["name"] == "container-security-reports"
     )
-    assert artifact["if"] == "always()"
-
-    smoke = jobs["browser-smoke"]
-    smoke_commands = _run_commands(smoke)
-    assert "install_container_runtime.sh" in smoke_commands
-    assert "run_container_browser_smoke.sh --no-build" in smoke_commands
-    assert "run_container_browser_smoke.sh --no-cache" in smoke_commands
-    for step in smoke["steps"]:
-        if step.get("uses", "").startswith("docker/build-push-action@"):
-            assert "cache-to" not in step.get("with", {})
+    assert "always()" in security_artifact["if"]
 
     quick = jobs["quick-qualification"]
     quick_commands = _run_commands(quick)
+    assert "docker build --pull --no-cache" in quick_commands
     assert "run_release_qualification.sh --profile quick --no-build" in quick_commands
-    assert "run_release_qualification.sh --profile quick --no-cache" in quick_commands
-    for step in quick["steps"]:
-        if step.get("uses", "").startswith("docker/build-push-action@"):
-            assert "cache-to" not in step.get("with", {})
 
     full = jobs["full-load-soak"]
     assert "run_release_qualification.sh --profile full --no-cache" in _run_commands(full)
 
 
-def test_release_rehearsal_preserves_deploy_contract_and_cache_isolation() -> None:
+def test_release_rehearsal_preserves_deploy_contract_and_reuses_verified_previous() -> None:
     workflow = _workflow("release-rehearsal.yml")
     assert set(workflow["on"]) == {"pull_request", "workflow_dispatch"}
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["on"]["workflow_dispatch"]["inputs"]["use_build_cache"]["default"] == "false"
 
     jobs = workflow["jobs"]
     assert set(jobs) == {"revisions", "previous-release", "candidate-release", "release-rehearsal"}
@@ -232,16 +212,10 @@ def test_release_rehearsal_preserves_deploy_contract_and_cache_isolation() -> No
     assert jobs["release-rehearsal"]["permissions"] == {"contents": "read", "actions": "read"}
     assert "permissions" not in jobs["candidate-release"]
 
-    # Neither release builder writes to any shared BuildKit cache scope.
-    for role_job in (jobs["previous-release"], jobs["candidate-release"]):
-        for step in role_job["steps"]:
-            if step.get("uses", "").startswith("docker/build-push-action@"):
-                assert "cache-to" not in step.get("with", {})
-
     # Previous release reuses verified main artifacts and falls back to create().
     prev_commands = _run_commands(jobs["previous-release"])
     assert "resolve_reusable_release.py fetch" in prev_commands
-    assert "scripts/release_artifact.py" in prev_commands
+    assert "scripts/release_artifact.py create" in prev_commands
 
     # Exact deploy_production.sh artifact contract preserved on release-rehearsal.
     rehearsal = jobs["release-rehearsal"]

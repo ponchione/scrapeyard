@@ -16,34 +16,35 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
 ### CI & Release Infrastructure
 - **CI, container verification, and release-rehearsal structural optimizations (Phase 2):**
   Eliminated duplicate Docker builds, redundant 4+ GiB image reloads, and
-  serialized release-rehearsal work while preserving all pinned-SHA actions,
-  least-privilege permissions, Trivy/SBOM/misconfig gates, browser smoke,
-  recovery qualification, and `scripts/deploy_production.sh` artifact contracts:
+  unnecessary container-pull stalls while preserving all pinned-SHA actions,
+  least-privilege permissions, clean-room pinned builds, Trivy/SBOM/misconfig
+  gates, browser smoke, recovery qualification, and
+  `scripts/deploy_production.sh` artifact contracts:
   - Consolidated `container-security.yml`, `container-browser-smoke.yml`, and
-    `release-qualification.yml` into a build-once, fan-out
-    `.github/workflows/container-verification.yml` workflow backed by strictly
-    scoped BuildKit `type=gha` (`mode=max`) caching (`main` writes only to
-    `scope=main`; untrusted PR runs read `pr-<N>` + `main` and write only to
-    `pr-<N>`; weekly scheduled scans and full load/soak builds stay clean
-    `--no-cache`). Added `--no-build` support to
-    `scripts/run_container_browser_smoke.sh`.
+    `release-qualification.yml` into `.github/workflows/container-verification.yml`,
+    building the production image once directly on the host Docker daemon for
+    both real browser smoke (`run_container_browser_smoke.sh --no-build`) and
+    Trivy/Syft security/SBOM scans while pre-pulling pinned sidecars and
+    scanner images (`run_container_security_scan.sh --print-scanner-images`) in
+    parallel with `docker build`. (Live benchmarking on this 4.3 GiB image
+    showed `docker-container` Buildx `type=gha` + `--load` added ~150–210s of
+    tar export/import overhead alone—slower than direct host `docker build` at
+    ~104–139s—so direct clean-room host builds were retained.)
   - Added `scripts/resolve_reusable_release.py` so `release-rehearsal.yml`
     safely reuses a verified `main` `workflow_dispatch` release artifact for
     `previous_revision` (enforcing exact GitHub artifact `sha256:` digest,
     `.sha256`, root ownership/permissions, classic image-store IDs,
     `origin/main` ancestry, and `release_artifact.py verify --scanned`), with
     automatic fallback to building `previous` from source when no valid
-    artifact exists. Added opt-in `use_build_cache` (defaulting to `false` for
-    clean-room production `workflow_dispatch` releases) and `--prebuilt-image`
-    revision-label verification in `scripts/release_artifact.py`.
-  - Overlapped sidecar image pulls with the Docker build and parallelized
-    `run_container_security_scan.sh` with `run_release_qualification.sh` in
-    `scripts/release_artifact.py create`, skipped redundant multi-GiB
-    `docker image load` streams in `release_artifact.py load` after verifying
-    the release directory when all three exact `sha256:` image IDs are already
-    present in the local Docker daemon, added `start_interval: 2s` to
-    `scrapeyard`'s container healthcheck (keeping steady-state `interval: 30s`),
-    and tightened rehearsal/smoke readiness polling intervals.
+    artifact exists.
+  - Pre-pulled pinned sidecar, fixture, and Trivy/Syft scanner images
+    concurrently with `docker build` in `scripts/release_artifact.py create`,
+    skipped redundant multi-GiB `docker image load` streams in
+    `release_artifact.py load` (after unconditionally verifying the release
+    directory) when all three exact `sha256:` image IDs are already present in
+    the local Docker daemon, added `start_interval: 2s` to `scrapeyard`'s
+    container healthcheck (keeping steady-state `interval: 30s`), and tightened
+    rehearsal/smoke readiness polling intervals.
   - Added optional verified `.deb` archive caching
     (`SCRAPEYARD_RUNTIME_APT_CACHE_DIR`), single-invocation `apt-cache madison`,
     and `-o Acquire::Languages=none` to `scripts/install_container_runtime.sh`,

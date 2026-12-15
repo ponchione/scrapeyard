@@ -23,11 +23,6 @@ on:
         description: Commit to roll back to (default, the release commit's parent)
         required: false
         type: string
-      use_build_cache:
-        description: Reuse main BuildKit layer cache instead of a clean no-cache build
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -148,35 +143,12 @@ jobs:
           runc --version
           df -h . /var/lib/docker "$RUNNER_TEMP" || true
           free -h
-      - name: Export previous revision source for cached build
-        if: steps.reuse.outputs.reused != 'true' && (github.event_name == 'pull_request' || inputs.use_build_cache == true)
-        run: |
-          mkdir -p "$RUNNER_TEMP/previous-src"
-          git archive "$REVISION" | tar -x -C "$RUNNER_TEMP/previous-src"
-      - if: steps.reuse.outputs.reused != 'true' && (github.event_name == 'pull_request' || inputs.use_build_cache == true)
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build previous image with read-only main BuildKit cache
-        if: steps.reuse.outputs.reused != 'true' && (github.event_name == 'pull_request' || inputs.use_build_cache == true)
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ runner.temp }}/previous-src
-          push: false
-          load: true
-          tags: scrapeyard-release-prebuilt:${{ env.REVISION }}
-          labels: org.opencontainers.image.revision=${{ env.REVISION }}
-          cache-from: type=gha,scope=main
       - name: Build, scan and qualify the previous release
         if: steps.reuse.outputs.reused != 'true'
-        run: |
-          args=(
-            create
-            "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
-            --revision "$REVISION"
-          )
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "${{ inputs.use_build_cache }}" = "true" ]; then
-            args+=(--prebuilt-image "scrapeyard-release-prebuilt:$REVISION")
-          fi
-          python3 scripts/release_artifact.py "${args[@]}"
+        run: >-
+          python3 scripts/release_artifact.py create
+          "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
+          --revision "$REVISION"
       - name: Pack the previous release as an operator receives it
         if: steps.reuse.outputs.reused != 'true'
         # Root runs a release, so the archive must not carry this runner's account.
@@ -200,9 +172,10 @@ jobs:
           retention-days: 1
 
   candidate-release:
-    # Dispatched production releases default to a clean no-cache build for
-    # supply-chain reproducibility. Pull request rehearsals may read the PR and
-    # main BuildKit caches (read-only) to avoid duplicating cold builds.
+    # Always build the candidate cleanly from git archive on the pinned classic-
+    # store runtime. Direct host `docker build` (~105-140s) avoids both external
+    # cache trust surfaces and the ~150s+ docker-container/--load overhead on
+    # this 4.3 GiB image.
     name: Build, scan and qualify the candidate release
     needs: revisions
     runs-on: ubuntu-24.04
@@ -230,48 +203,11 @@ jobs:
           runc --version
           df -h . /var/lib/docker "$RUNNER_TEMP" || true
           free -h
-      - name: Export candidate revision source for cached build
-        id: candidate_src
-        if: github.event_name == 'pull_request' || inputs.use_build_cache == true
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/candidate-src"
-          git archive "$REVISION" | tar -x -C "$RUNNER_TEMP/candidate-src"
-          # PR runs read PR + main scopes (never writing to main); dispatch cache reads only main.
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            {
-              echo "cache_from<<EOF"
-              echo "type=gha,scope=pr-${PR_NUMBER}"
-              echo "type=gha,scope=main"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "cache_from=type=gha,scope=main" >> "$GITHUB_OUTPUT"
-          fi
-      - if: github.event_name == 'pull_request' || inputs.use_build_cache == true
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build candidate image with read-only scoped BuildKit cache
-        if: github.event_name == 'pull_request' || inputs.use_build_cache == true
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ runner.temp }}/candidate-src
-          push: false
-          load: true
-          tags: scrapeyard-release-prebuilt:${{ env.REVISION }}
-          labels: org.opencontainers.image.revision=${{ env.REVISION }}
-          cache-from: ${{ steps.candidate_src.outputs.cache_from }}
       - name: Build, scan and qualify the candidate release
-        run: |
-          args=(
-            create
-            "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
-            --revision "$REVISION"
-          )
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "${{ inputs.use_build_cache }}" = "true" ]; then
-            args+=(--prebuilt-image "scrapeyard-release-prebuilt:$REVISION")
-          fi
-          python3 scripts/release_artifact.py "${args[@]}"
+        run: >-
+          python3 scripts/release_artifact.py create
+          "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
+          --revision "$REVISION"
       - name: Pack the candidate release as an operator receives it
         # Root runs a release, so the archive must not carry this runner's account.
         run: |
