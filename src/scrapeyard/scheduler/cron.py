@@ -23,7 +23,6 @@ from scrapeyard.common.ids import generate_run_id
 from scrapeyard.common.time import utc_now
 from scrapeyard.config.loader import load_config
 from scrapeyard.models.job import Job, JobStatus
-from scrapeyard.queue.delivery import queue_delivery_metadata
 from scrapeyard.queue.job_state import run_lease_is_active
 from scrapeyard.queue.pool import WorkerPool
 from scrapeyard.queue.reconciliation import (
@@ -145,10 +144,6 @@ class SchedulerService:
         )
         trigger.jitter = self._jitter_max
 
-        # Remove existing job with same id if present.
-        with suppress(JobLookupError):
-            self._scheduler.remove_job(job_id)
-
         self._scheduler.add_job(
             self._run_scheduled_callback,
             trigger=trigger,
@@ -224,7 +219,7 @@ class SchedulerService:
     @property
     def background_detail(self) -> str | None:
         if self._schedule_failures:
-            job_id = sorted(self._schedule_failures)[0]
+            job_id = min(self._schedule_failures)
             return (
                 "scheduled callback failures: "
                 f"count={len(self._schedule_failures)} "
@@ -256,8 +251,6 @@ class SchedulerService:
                 trigger="scheduled",
                 new_run_id=run_id,
             )
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             failure_code = self._failure_code(exc)
             try:
@@ -327,7 +320,6 @@ class SchedulerService:
         result = await self._trigger_job(
             job_id,
             trigger="manual",
-            raise_enqueue_errors=True,
             job=job,
             active_checked=True,
         )
@@ -342,7 +334,6 @@ class SchedulerService:
         job_id: str,
         *,
         trigger: str = "scheduled",
-        raise_enqueue_errors: bool = False,
         new_run_id: str | None = None,
         job: Job | None = None,
         active_checked: bool = False,
@@ -388,22 +379,14 @@ class SchedulerService:
                     "Recovering running job without run ownership job_id=%s run_id=None",
                     job_id,
                 )
-                recovered = await self._job_store.recover_stale_run(
-                    job_id,
-                    None,
-                    now - timedelta(seconds=self._running_heartbeat_timeout_seconds),
-                    now,
-                )
-                if not recovered:
-                    return None
-            else:
-                recovered = await self._job_store.recover_stale_run(
-                    job_id,
-                    run_id,
-                    now - timedelta(seconds=self._running_heartbeat_timeout_seconds),
-                    now,
-                )
-                if not recovered:
+            recovered = await self._job_store.recover_stale_run(
+                job_id,
+                run_id,
+                now - timedelta(seconds=self._running_heartbeat_timeout_seconds),
+                now,
+            )
+            if not recovered:
+                if run_id is not None:
                     logger.info(
                         "Scheduled stale recovery became a no-op job_id=%s run_id=%s "
                         "timeout_seconds=%s recovery_action=no_op",
@@ -411,7 +394,8 @@ class SchedulerService:
                         run_id,
                         self._running_heartbeat_timeout_seconds,
                     )
-                    return None
+                return None
+            if run_id is not None:
                 logger.warning(
                     "Recovered stale scheduled run job_id=%s run_id=%s "
                     "timeout_seconds=%s recovery_action=failed_stale_run",
@@ -474,7 +458,6 @@ class SchedulerService:
                 return None
 
         config = await asyncio.to_thread(load_config, job.config_yaml)
-        delivery = queue_delivery_metadata(config)
         run_id = new_run_id or generate_run_id()
         queued = await self._job_store.queue_run(
             job_id,
@@ -499,9 +482,7 @@ class SchedulerService:
         try:
             await self._pool.enqueue(
                 job.job_id,
-                job.config_yaml,
-                delivery.priority,
-                delivery.needs_browser,
+                priority=config.execution.priority.value,
                 run_id=run_id,
                 trigger=trigger,
             )
@@ -520,9 +501,7 @@ class SchedulerService:
                     job_id,
                     run_id,
                 )
-            if trigger == "scheduled" or raise_enqueue_errors:
-                raise
-            return None
+            raise
         return run_id, hashlib.sha256(job.config_yaml.encode("utf-8")).hexdigest()
 
     def get_next_run_time(self, job_id: str) -> datetime | None:

@@ -10,7 +10,6 @@ from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.paths import safe_join
 from scrapeyard.common.settings import ServiceSettings
 from scrapeyard.common.time import utc_now
-from scrapeyard.config.schema import ScrapeConfig
 from scrapeyard.models.job import JobStatus
 from scrapeyard.storage.protocols import JobStore, ResultStore
 from scrapeyard.storage.types import RunOwnershipError, SaveResultMeta
@@ -60,11 +59,10 @@ async def save_run_result(
 async def dispatch_webhook(
     *,
     webhook_dispatcher: WebhookNotifier | None,
-    config: ScrapeConfig,
     delivery: WebhookDeliveryCreate | None,
 ) -> None:
     """Schedule an already-durable terminal delivery without affecting status."""
-    if webhook_dispatcher is None or config.webhook is None or delivery is None:
+    if webhook_dispatcher is None or delivery is None:
         return
     try:
         await webhook_dispatcher.notify()

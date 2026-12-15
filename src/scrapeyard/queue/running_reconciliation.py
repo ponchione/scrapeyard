@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from scrapeyard.common.time import utc_now
+from scrapeyard.queue.reconciliation import start_periodic_loop
 from scrapeyard.queue.terminal_reconciliation import (
     TerminalIntentReconciliationError,
     TerminalIntentReconciliationSummary,
@@ -15,6 +16,7 @@ from scrapeyard.queue.terminal_reconciliation import (
 )
 from scrapeyard.runtime.background import BackgroundLoopMonitor
 from scrapeyard.storage.protocols import JobStore, ResultStore
+from scrapeyard.storage.types import RunRecovery as StaleRunRecovery
 from scrapeyard.webhook.dispatcher import WebhookNotifier
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,39 @@ logger = logging.getLogger(__name__)
 class RunningReconciliationSummary:
     recovered: int
     terminal_intents: TerminalIntentReconciliationSummary
+
+
+async def recover_stale_running_batch(
+    *,
+    job_store: JobStore,
+    heartbeat_timeout_seconds: int,
+    batch_size: int,
+    recovered_at: datetime | None = None,
+    log: logging.Logger = logger,
+) -> list[StaleRunRecovery]:
+    """Recover one bounded stale-running batch and log each repaired run."""
+    effective_recovered_at = recovered_at or utc_now()
+    cutoff = effective_recovered_at - timedelta(seconds=heartbeat_timeout_seconds)
+    recoveries = await job_store.recover_stale_running_jobs(
+        cutoff,
+        effective_recovered_at,
+        limit=batch_size,
+    )
+    for recovery in recoveries:
+        log.warning(
+            "Recovered running state job_id=%s run_id=%s last_heartbeat=%s "
+            "timeout_seconds=%s recovery_action=%s",
+            recovery.job_id,
+            recovery.run_id,
+            (
+                recovery.last_heartbeat_at.isoformat()
+                if recovery.last_heartbeat_at is not None
+                else None
+            ),
+            heartbeat_timeout_seconds,
+            recovery.action,
+        )
+    return recoveries
 
 
 async def reconcile_stale_running_jobs(
@@ -37,27 +72,12 @@ async def reconcile_stale_running_jobs(
 ) -> RunningReconciliationSummary:
     """Recover one bounded stale-running batch and repair terminal intent."""
 
-    recovered_at = now or utc_now()
-    cutoff = recovered_at - timedelta(seconds=heartbeat_timeout_seconds)
-    recoveries = await job_store.recover_stale_running_jobs(
-        cutoff,
-        recovered_at,
-        limit=batch_size,
+    recoveries = await recover_stale_running_batch(
+        job_store=job_store,
+        heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        batch_size=batch_size,
+        recovered_at=now,
     )
-    for recovery in recoveries:
-        logger.warning(
-            "Recovered running state job_id=%s run_id=%s last_heartbeat=%s "
-            "timeout_seconds=%s recovery_action=%s",
-            recovery.job_id,
-            recovery.run_id,
-            (
-                recovery.last_heartbeat_at.isoformat()
-                if recovery.last_heartbeat_at is not None
-                else None
-            ),
-            heartbeat_timeout_seconds,
-            recovery.action,
-        )
 
     try:
         terminal = await reconcile_terminal_webhook_intents(
@@ -96,30 +116,21 @@ def start_running_reconciliation_loop(
 ) -> asyncio.Task[None]:
     """Start bounded stale-running recovery under interval-aware supervision."""
 
-    loop_monitor = monitor or BackgroundLoopMonitor(
-        "running_reconciliation",
+    async def _step() -> None:
+        await reconcile_stale_running_jobs(
+            job_store=job_store,
+            result_store=result_store,
+            heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+            batch_size=batch_size,
+            webhook_notifier=webhook_notifier,
+        )
+
+    return start_periodic_loop(
+        service_name="running_reconciliation",
+        task_name="scrapeyard-running-reconciliation",
         interval_seconds=interval_seconds,
+        step=_step,
+        failure_message="Periodic running reconciliation failed; retrying next interval",
+        log=logger,
+        monitor=monitor,
     )
-
-    async def _loop() -> None:
-        while True:
-            await asyncio.sleep(interval_seconds)
-            try:
-                await reconcile_stale_running_jobs(
-                    job_store=job_store,
-                    result_store=result_store,
-                    heartbeat_timeout_seconds=heartbeat_timeout_seconds,
-                    batch_size=batch_size,
-                    webhook_notifier=webhook_notifier,
-                )
-                loop_monitor.record_success()
-            except Exception as exc:
-                loop_monitor.record_failure(exc)
-                logger.exception("Periodic running reconciliation failed; retrying next interval")
-
-    task = asyncio.create_task(
-        _loop(),
-        name="scrapeyard-running-reconciliation",
-    )
-    loop_monitor.bind(task)
-    return task

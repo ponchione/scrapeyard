@@ -16,6 +16,8 @@ from scrapeyard.runtime.metrics import MEMORY_HEADROOM
 
 _DEFAULT_PROC_ROOT = Path("/proc/self")
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+_MIB = 1024 * 1024
+_CgroupFiles = tuple[Path, Path, Path, bool]
 
 
 def get_process_rss_mb(proc_root: Path = _DEFAULT_PROC_ROOT) -> float | None:
@@ -28,13 +30,10 @@ def get_process_rss_mb(proc_root: Path = _DEFAULT_PROC_ROOT) -> float | None:
         page_size = os.sysconf("SC_PAGE_SIZE")
     except (OSError, IndexError, ValueError):
         return None
-    return (rss_pages * page_size) / (1024 * 1024)
+    return (rss_pages * page_size) / _MIB
 
 
-_MIB = 1024 * 1024
-
-
-def _reclaimable_page_cache_mb(directory: Path, v2: bool) -> float:
+def _reclaimable_page_cache_mb(stat_path: Path, v2: bool) -> float:
     """Inactive file cache charged to a memory cgroup, or 0 when unreadable.
 
     The kernel reclaims inactive file pages before a group's usage meets real
@@ -43,20 +42,16 @@ def _reclaimable_page_cache_mb(directory: Path, v2: bool) -> float:
     usage they are subtracted from; v1 falls back to the group's own
     ``inactive_file``. Active file pages stay counted.
     """
+    primary = "inactive_file" if v2 else "total_inactive_file"
+    fallback: str | None = None
     try:
-        if v2:
-            for line in (directory / "memory.stat").read_text().splitlines():
+        with stat_path.open(encoding="utf-8") as handle:
+            for line in handle:
                 name, _, value = line.partition(" ")
-                if name == "inactive_file":
+                if name == primary:
                     return max(int(value), 0) / _MIB
-            return 0.0
-        fallback: str | None = None
-        for line in (directory / "memory.stat").read_text().splitlines():
-            name, _, value = line.partition(" ")
-            if name == "total_inactive_file":
-                return max(int(value), 0) / _MIB
-            if name == "inactive_file":
-                fallback = value
+                if not v2 and name == "inactive_file":
+                    fallback = value
         if fallback is not None:
             return max(int(fallback), 0) / _MIB
     except (OSError, ValueError):
@@ -64,14 +59,15 @@ def _reclaimable_page_cache_mb(directory: Path, v2: bool) -> float:
     return 0.0
 
 
-def _discover_cgroup_directories(proc_root: Path) -> list[tuple[Path, bool]]:
-    """List the process's memory cgroup directories, its own group first.
+def _discover_cgroup_directories(proc_root: Path) -> list[_CgroupFiles]:
+    """List the process's memory cgroup file paths, its own group first.
 
-    Each entry is a directory and whether it is cgroup v2. Ancestors follow
-    their group up to the mount point. Reading either file can raise OSError;
-    a malformed line ends the listing with the directories found before it.
+    Each entry is pre-joined ``(usage_path, limit_path, stat_path, v2)``.
+    Ancestors follow their group up to the mount point. Reading either file can
+    raise OSError; a malformed line ends the listing with the directories found
+    before it.
     """
-    directories: list[tuple[Path, bool]] = []
+    directories: list[_CgroupFiles] = []
     memberships = [line.split(":", 2) for line in (proc_root / "cgroup").read_text().splitlines()]
     mounts = (proc_root / "mountinfo").read_text().splitlines()
     try:
@@ -88,6 +84,11 @@ def _discover_cgroup_directories(proc_root: Path) -> list[tuple[Path, bool]]:
                 Path(_OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m[1], 8)), part))
                 for part in fields[3:5]
             )
+            usage_name, limit_name = (
+                ("memory.current", "memory.max")
+                if v2
+                else ("memory.usage_in_bytes", "memory.limit_in_bytes")
+            )
             for _, controllers, member in memberships:
                 if (v2 and controllers) or (not v2 and "memory" not in controllers.split(",")):
                     continue
@@ -99,7 +100,14 @@ def _discover_cgroup_directories(proc_root: Path) -> list[tuple[Path, bool]]:
                 if ".." in relative.parts:
                     continue
                 while True:
-                    directories.append((directory, v2))
+                    directories.append(
+                        (
+                            directory / usage_name,
+                            directory / limit_name,
+                            directory / "memory.stat",
+                            v2,
+                        )
+                    )
                     if directory == mountpoint:
                         break
                     directory = directory.parent
@@ -110,10 +118,10 @@ def _discover_cgroup_directories(proc_root: Path) -> list[tuple[Path, bool]]:
 
 # A process keeps its cgroup membership and mounts, so admission checks on the
 # poll loop read only the usage files after the first successful discovery.
-_cgroup_directory_cache: dict[Path, list[tuple[Path, bool]]] = {}
+_cgroup_directory_cache: dict[Path, list[_CgroupFiles]] = {}
 
 
-def _cgroup_directories(proc_root: Path) -> list[tuple[Path, bool]]:
+def _cgroup_directories(proc_root: Path) -> list[_CgroupFiles]:
     directories = _cgroup_directory_cache.get(proc_root)
     if directories is None:
         directories = _discover_cgroup_directories(proc_root)
@@ -133,15 +141,15 @@ def _cgroup_memory(proc_root: Path) -> list[tuple[float, float]]:
         directories = _cgroup_directories(proc_root)
     except OSError:
         return samples
-    for directory, v2 in directories:
+    for usage_path, limit_path, stat_path, v2 in directories:
         try:
-            raw_limit = (directory / ("memory.max" if v2 else "memory.limit_in_bytes")).read_text().strip()
+            raw_limit = limit_path.read_text().strip()
             limit = float("inf") if raw_limit == "max" else int(raw_limit) / _MIB
             if limit < 0 or (samples and math.isinf(limit)):
                 continue
-            usage = int((directory / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text())
+            usage = int(usage_path.read_text())
             if usage >= 0:
-                working_set = usage / _MIB - _reclaimable_page_cache_mb(directory, v2)
+                working_set = usage / _MIB - _reclaimable_page_cache_mb(stat_path, v2)
                 samples.append((max(working_set, 0.0), limit))
         except (OSError, ValueError):
             pass
@@ -190,7 +198,7 @@ def memory_headroom_mb(limit_mb: int, proc_root: Path = _DEFAULT_PROC_ROOT) -> f
             usage = _process_tree_rss_mb(proc_root)
             if usage is not None:
                 headroom = limit_mb - usage
-    MEMORY_HEADROOM.set(headroom * 1024 * 1024)
+    MEMORY_HEADROOM.set(headroom * _MIB)
     return headroom
 
 

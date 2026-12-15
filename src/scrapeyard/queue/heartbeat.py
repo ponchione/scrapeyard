@@ -137,8 +137,6 @@ class RunHeartbeat:
             delay = max(0.0, next_tick - self._monotonic())
             try:
                 await self._wait(delay)
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 elapsed = self._monotonic() - self._last_success_monotonic
                 self._mark_lost(
@@ -155,8 +153,6 @@ class RunHeartbeat:
                     self.run_id,
                     heartbeat_at,
                 )
-            except asyncio.CancelledError:
-                raise
             except RunOwnershipError:
                 elapsed = self._monotonic() - self._last_success_monotonic
                 self._mark_lost(
