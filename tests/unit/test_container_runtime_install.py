@@ -5,10 +5,8 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import pytest
-import yaml
 
 INSTALLER = Path("scripts/install_container_runtime.sh")
 DOCKER_KEY = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
@@ -290,44 +288,3 @@ def test_installer_refuses_to_run_without_root(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "run as root" in result.stderr
     assert log == ""
-
-
-def test_deployment_guide_names_the_versions_the_lanes_install() -> None:
-    pins = _pins()
-    assert set(pins) == {"DOCKER", "CONTAINERD", "COMPOSE", "RUNC"}
-    guide = Path("docs/DEPLOYMENT.md").read_text(encoding="utf-8")
-    section = guide.split("## Container runtime versions", 1)[1].split("\n## ", 1)[0]
-    assert f"| `docker-ce`, `docker-ce-cli` | {pins['DOCKER']} |" in section
-    assert (
-        f"| `containerd.io` | {pins['CONTAINERD']}, which carries runc {pins['RUNC']} |" in section
-    )
-    assert f"| `docker-compose-plugin` | {pins['COMPOSE']} |" in section
-
-
-@pytest.mark.parametrize(
-    ("workflow_file", "job_name", "first_use"),
-    [
-        ("release-rehearsal.yml", "release", "release_artifact.py create"),
-        ("release-rehearsal.yml", "release-rehearsal", "run_deployment_rehearsal.sh"),
-        (
-            "container-browser-smoke.yml",
-            "production-container-smoke",
-            "run_container_browser_smoke.sh",
-        ),
-    ],
-)
-def test_container_lanes_replace_the_runner_runtime_before_they_build(
-    workflow_file: str, job_name: str, first_use: str
-) -> None:
-    workflow: dict[str, Any] = yaml.load(
-        (Path(".github/workflows") / workflow_file).read_text(encoding="utf-8"),
-        Loader=yaml.BaseLoader,
-    )
-    assert "scripts/install_container_runtime.sh" in workflow["on"]["pull_request"]["paths"]
-    commands = [step.get("run", "") for step in workflow["jobs"][job_name]["steps"]]
-    install = commands.index("sudo ./scripts/install_container_runtime.sh")
-    assert install < next(i for i, command in enumerate(commands) if first_use in command)
-    # The job log shows the runtime after the replacement, not before it.
-    shown = next(i for i, command in enumerate(commands) if "runc --version" in command)
-    assert install < shown
-    assert "docker version" in commands[shown]

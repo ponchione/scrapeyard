@@ -3,8 +3,11 @@
 import io
 import json
 import logging
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
 from scrapling.engines.toolbelt.custom import Response
 
 from scrapeyard.common.logging import setup_logging
@@ -17,8 +20,8 @@ from scrapeyard.engine.url_guard import (
 )
 
 
-def _installed_json_formatter(tmp_path: Path) -> logging.Formatter:
-    """Install logging via setup_logging and return its configured JSON formatter."""
+@pytest.fixture()
+def isolated_root_logging() -> Iterator[tuple[logging.Logger, logging.Logger]]:
     root = logging.getLogger()
     scrapling_logger = logging.getLogger("scrapling")
     original_root_handlers = list(root.handlers)
@@ -29,10 +32,7 @@ def _installed_json_formatter(tmp_path: Path) -> logging.Formatter:
         root.handlers.clear()
         if hasattr(root, "_scrapeyard_logging_initialized"):
             delattr(root, "_scrapeyard_logging_initialized")
-        setup_logging(str(tmp_path))
-        formatter = root.handlers[0].formatter
-        assert formatter is not None
-        return formatter
+        yield root, scrapling_logger
     finally:
         for handler in root.handlers:
             handler.close()
@@ -46,9 +46,28 @@ def _installed_json_formatter(tmp_path: Path) -> logging.Formatter:
             root._scrapeyard_logging_initialized = original_initialized
 
 
-def _format_message(tmp_path: Path, message: str, **kwargs) -> str:
-    """Create a log record and format it with the formatter configured by setup_logging."""
-    fmt = _installed_json_formatter(tmp_path)
+@pytest.fixture()
+def json_formatter(tmp_path: Path, isolated_root_logging) -> logging.Formatter:
+    """Install logging via setup_logging and return its configured JSON formatter."""
+    root, _scrapling_logger = isolated_root_logging
+    setup_logging(str(tmp_path))
+    formatter = root.handlers[0].formatter
+    assert formatter is not None
+    return formatter
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "hello world",
+        'key is "value"',
+        "path\\to\\file",
+        "line1\nline2\ttab",
+        "prix: 42€ — résultat",
+    ],
+    ids=["plain", "quotes", "backslashes", "newlines", "unicode"],
+)
+def test_message_produces_valid_json(json_formatter: logging.Formatter, message: str):
     record = logging.LogRecord(
         name="test.logger",
         level=logging.INFO,
@@ -58,52 +77,17 @@ def _format_message(tmp_path: Path, message: str, **kwargs) -> str:
         args=(),
         exc_info=None,
     )
-    for k, v in kwargs.items():
-        setattr(record, k, v)
-    return fmt.format(record)
-
-
-def test_plain_message_produces_valid_json(tmp_path):
-    raw = _format_message(tmp_path, "hello world")
-    parsed = json.loads(raw)
-    assert parsed["message"] == "hello world"
+    parsed = json.loads(json_formatter.format(record))
+    assert parsed["message"] == message
     assert parsed["level"] == "INFO"
     assert parsed["logger"] == "test.logger"
     assert "time" in parsed
 
 
-def test_message_with_double_quotes(tmp_path):
-    raw = _format_message(tmp_path, 'key is "value"')
-    parsed = json.loads(raw)
-    assert parsed["message"] == 'key is "value"'
-
-
-def test_message_with_backslashes(tmp_path):
-    raw = _format_message(tmp_path, "path\\to\\file")
-    parsed = json.loads(raw)
-    assert parsed["message"] == "path\\to\\file"
-
-
-def test_message_with_newlines(tmp_path):
-    raw = _format_message(tmp_path, "line1\nline2\ttab")
-    parsed = json.loads(raw)
-    assert parsed["message"] == "line1\nline2\ttab"
-
-
-def test_message_with_unicode(tmp_path):
-    raw = _format_message(tmp_path, "prix: 42€ — résultat")
-    parsed = json.loads(raw)
-    assert "42€" in parsed["message"]
-
-
-def test_message_with_exc_info(tmp_path):
-    import sys
-
-    fmt = _installed_json_formatter(tmp_path)
+def test_message_with_exc_info(json_formatter: logging.Formatter):
     try:
         raise ValueError("boom")
     except ValueError:
-        exc_info = sys.exc_info()
         record = logging.LogRecord(
             name="test",
             level=logging.ERROR,
@@ -111,18 +95,16 @@ def test_message_with_exc_info(tmp_path):
             lineno=1,
             msg="failed",
             args=(),
-            exc_info=exc_info,
+            exc_info=sys.exc_info(),
         )
-    raw = fmt.format(record)
-    parsed = json.loads(raw)
+    parsed = json.loads(json_formatter.format(record))
     assert "ValueError: boom" in parsed["message"]
     assert parsed["message"].startswith("failed\n")
 
 
-def test_formatter_redacts_run_scoped_secret_from_exception_traceback(tmp_path):
-    import sys
-
-    fmt = _installed_json_formatter(tmp_path)
+def test_formatter_redacts_run_scoped_secret_from_exception_traceback(
+    json_formatter: logging.Formatter,
+):
     secret = "formatter-secret-sentinel"
     token = activate_deployment_secret_redaction((secret,))
     try:
@@ -138,7 +120,7 @@ def test_formatter_redacts_run_scoped_secret_from_exception_traceback(tmp_path):
                 args=(),
                 exc_info=sys.exc_info(),
             )
-        parsed = json.loads(fmt.format(record))
+        parsed = json.loads(json_formatter.format(record))
         assert secret not in parsed["message"]
         assert "ValueError: <redacted>" in parsed["message"]
     finally:
@@ -146,7 +128,7 @@ def test_formatter_redacts_run_scoped_secret_from_exception_traceback(tmp_path):
 
 
 async def test_run_thread_pool_preserves_and_isolates_secret_redaction(
-    tmp_path, monkeypatch, caplog
+    json_formatter: logging.Formatter, monkeypatch, caplog
 ):
     first, second = "thread-secret-one", "thread-secret-two"
     target = TargetConfig(
@@ -159,7 +141,7 @@ async def test_run_thread_pool_preserves_and_isolates_secret_redaction(
     )
     output = io.StringIO()
     handler = logging.StreamHandler(output)
-    handler.setFormatter(_installed_json_formatter(tmp_path))
+    handler.setFormatter(json_formatter)
     logger = logging.getLogger("scrapeyard.engine.adaptive_diagnostics")
     monkeypatch.setattr(logger, "handlers", [handler])
     monkeypatch.setattr(logger, "propagate", False)
@@ -188,53 +170,34 @@ async def test_run_thread_pool_preserves_and_isolates_secret_redaction(
 def test_setup_logging_removes_scrapling_plaintext_handler_and_redacts_once(
     tmp_path,
     capsys,
+    isolated_root_logging,
 ):
-    root = logging.getLogger()
-    scrapling_logger = logging.getLogger("scrapling")
-    original_root_handlers = list(root.handlers)
-    original_scrapling_handlers = list(scrapling_logger.handlers)
-    original_propagate = scrapling_logger.propagate
-    original_initialized = getattr(root, "_scrapeyard_logging_initialized", None)
+    _root, scrapling_logger = isolated_root_logging
     plaintext = io.StringIO()
-    try:
-        root.handlers.clear()
-        if hasattr(root, "_scrapeyard_logging_initialized"):
-            delattr(root, "_scrapeyard_logging_initialized")
-        dependency_handler = logging.StreamHandler(plaintext)
-        scrapling_logger.handlers[:] = [dependency_handler]
-        scrapling_logger.propagate = True
+    dependency_handler = logging.StreamHandler(plaintext)
+    scrapling_logger.handlers[:] = [dependency_handler]
+    scrapling_logger.propagate = True
 
-        setup_logging(str(tmp_path))
-        Response(
-            url="https://user:url-secret@example.com/?token=query-secret",
-            text="<html></html>",
-            body=b"<html></html>",
-            status=200,
-            reason="OK",
-            cookies={},
-            headers={},
-            request_headers={
-                "referer": "https://ref:referrer-secret@example.net/path"
-            },
-        )
+    setup_logging(str(tmp_path))
+    Response(
+        url="https://user:url-secret@example.com/?token=query-secret",
+        text="<html></html>",
+        body=b"<html></html>",
+        status=200,
+        reason="OK",
+        cookies={},
+        headers={},
+        request_headers={
+            "referer": "https://ref:referrer-secret@example.net/path"
+        },
+    )
 
-        stderr = capsys.readouterr().err
-        file_log = (tmp_path / "scrapeyard.log").read_text()
-        combined = stderr + file_log
-        assert "url-secret" not in combined
-        assert "query-secret" not in combined
-        assert "referrer-secret" not in combined
-        assert len(stderr.splitlines()) == 1
-        assert len(file_log.splitlines()) == 1
-        assert plaintext.getvalue() == ""
-    finally:
-        for handler in root.handlers:
-            handler.close()
-        root.handlers[:] = original_root_handlers
-        scrapling_logger.handlers[:] = original_scrapling_handlers
-        scrapling_logger.propagate = original_propagate
-        if original_initialized is None:
-            if hasattr(root, "_scrapeyard_logging_initialized"):
-                delattr(root, "_scrapeyard_logging_initialized")
-        else:
-            root._scrapeyard_logging_initialized = original_initialized
+    stderr = capsys.readouterr().err
+    file_log = (tmp_path / "scrapeyard.log").read_text()
+    combined = stderr + file_log
+    assert "url-secret" not in combined
+    assert "query-secret" not in combined
+    assert "referrer-secret" not in combined
+    assert len(stderr.splitlines()) == 1
+    assert len(file_log.splitlines()) == 1
+    assert plaintext.getvalue() == ""

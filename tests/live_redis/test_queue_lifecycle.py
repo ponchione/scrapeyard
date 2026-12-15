@@ -29,97 +29,39 @@ from scrapeyard.webhook.payload import deterministic_delivery_id
 from tests.factories import fetch_webhook_delivery
 
 
-def _async_scrape_yaml() -> str:
-    return """
-project: live-redis
-name: async-scrape
-execution:
-  mode: async
-  concurrency: 1
-  delay_between: 0
-  domain_rate_limit: 0
-target:
-  url: https://example.com
-  fetcher: basic
-  selectors:
-    title: h1
-"""
-
-
-def _sync_scrape_yaml() -> str:
-    return """
-project: live-redis
-name: sync-scrape
-execution:
-  mode: sync
-  concurrency: 1
-  delay_between: 0
-  domain_rate_limit: 0
-target:
-  url: https://example.com
-  fetcher: basic
-  selectors:
-    title: h1
-"""
-
-
-def _webhook_scrape_yaml() -> str:
-    return """
-project: live-redis
-name: webhook-scrape
-execution:
-  mode: async
-  concurrency: 1
-  delay_between: 0
-  domain_rate_limit: 0
-webhook:
-  url: https://hooks.example.com/live-redis
-  on: [complete]
-target:
-  url: https://example.com
-  fetcher: basic
-  selectors:
-    title: h1
-"""
-
-
-def _secret_scrape_yaml() -> str:
-    return """
-project: live-redis
-name: secret-payload
-execution:
-  mode: async
-target:
-  url: https://example.com/?token=target-query-sentinel
-  fetcher: dynamic
-  proxy:
-    url: http://user:proxy-password-sentinel@93.184.216.34:8080
-  browser:
-    extra_headers:
-      Authorization: Bearer browser-authorization-sentinel
-  selectors:
-    title: h1
-webhook:
-  url: https://hooks.example.com/?token=webhook-query-sentinel
-  headers:
-    Authorization: Bearer webhook-header-sentinel
-"""
-
-
-def _scheduled_scrape_yaml(*, enabled: bool = False) -> str:
-    return f"""
-project: live-redis
-name: manual-schedule
-schedule:
-  cron: "0 9 * * *"
-  timezone: "America/New_York"
-  enabled: {str(enabled).lower()}
-target:
-  url: https://example.com
-  fetcher: basic
-  selectors:
-    title: h1
-"""
+def _scrape_yaml(
+    *,
+    name: str = "async-scrape",
+    mode: str | None = "async",
+    url: str = "https://example.com",
+    fetcher: str = "basic",
+    schedule_enabled: bool | None = None,
+    extra_top_level: str = "",
+    extra_target: str = "",
+) -> str:
+    lines = ["project: live-redis", f"name: {name}"]
+    if mode is not None:
+        lines.extend([
+            "execution:",
+            f"  mode: {mode}",
+            "  concurrency: 1",
+            "  delay_between: 0",
+            "  domain_rate_limit: 0",
+        ])
+    if schedule_enabled is not None:
+        lines.extend([
+            "schedule:",
+            '  cron: "0 9 * * *"',
+            '  timezone: "America/New_York"',
+            f"  enabled: {str(schedule_enabled).lower()}",
+        ])
+    if extra_top_level:
+        lines.append(extra_top_level.strip("\n"))
+    lines.extend(["target:", f"  url: {url}", f"  fetcher: {fetcher}"])
+    if extra_target:
+        lines.append(extra_target.strip("\n"))
+    lines.extend(["  selectors:", "    title: h1"])
+    return "\n".join(lines) + "\n"
 
 
 async def _await_terminal_status(client, job_id: str) -> str:
@@ -168,13 +110,13 @@ async def test_atomic_admission_cap_replay_recovery_cancellation_and_draining(
 
     async def submit(key):
         return await client.post(
-            "/scrape", content=_async_scrape_yaml(),
+            "/scrape", content=_scrape_yaml(),
             headers={"content-type": "application/x-yaml", "Idempotency-Key": key},
         )
 
     try:
         scheduled = await client.post(
-            "/jobs", content=_scheduled_scrape_yaml(enabled=True),
+            "/jobs", content=_scrape_yaml(name="manual-schedule", mode=None, schedule_enabled=True),
             headers={"content-type": "application/x-yaml"},
         )
         assert scheduled.status_code == 201
@@ -185,7 +127,7 @@ async def test_atomic_admission_cap_replay_recovery_cancellation_and_draining(
         assert len(accepted) == 3 and len(rejected) == 17
         assert all(responses[i].headers["Retry-After"] == "5" for i in rejected)
         without_key = await client.post(
-            "/scrape", content=_async_scrape_yaml(), headers={"content-type": "application/x-yaml"},
+            "/scrape", content=_scrape_yaml(), headers={"content-type": "application/x-yaml"},
         )
         assert without_key.status_code == 503
         async with get_db("jobs.db") as db:
@@ -278,7 +220,7 @@ async def test_concurrent_idempotent_submissions_enqueue_one_real_redis_run(
             *(
                 client.post(
                     "/scrape",
-                    content=_async_scrape_yaml(),
+                    content=_scrape_yaml(),
                     headers={
                         "content-type": "application/x-yaml",
                         "Idempotency-Key": "live-concurrent-key",
@@ -309,7 +251,24 @@ async def test_append_only_redis_payload_contains_identifiers_not_config_secrets
     try:
         response = await client.post(
             "/scrape",
-            content=_secret_scrape_yaml(),
+            content=_scrape_yaml(
+                name="secret-payload",
+                url="https://example.com/?token=target-query-sentinel",
+                fetcher="dynamic",
+                extra_target=(
+                    "  proxy:\n"
+                    "    url: http://user:proxy-password-sentinel@93.184.216.34:8080\n"
+                    "  browser:\n"
+                    "    extra_headers:\n"
+                    "      Authorization: Bearer browser-authorization-sentinel"
+                ),
+                extra_top_level=(
+                    "webhook:\n"
+                    "  url: https://hooks.example.com/?token=webhook-query-sentinel\n"
+                    "  headers:\n"
+                    "    Authorization: Bearer webhook-header-sentinel"
+                ),
+            ),
             headers={"content-type": "application/x-yaml"},
         )
         assert response.status_code == 202
@@ -354,7 +313,7 @@ async def test_manual_scheduled_trigger_uses_real_redis_and_explicit_trigger(
     monkeypatch.setattr("scrapeyard.queue.worker.scrape_target", _success)
     created = await client.post(
         "/jobs",
-        content=_scheduled_scrape_yaml(),
+        content=_scrape_yaml(name="manual-schedule", mode=None, schedule_enabled=False),
         headers={"content-type": "application/x-yaml"},
     )
     assert created.status_code == 201
@@ -375,7 +334,7 @@ async def test_manual_scheduled_trigger_uses_real_redis_and_explicit_trigger(
 async def test_stale_sqlite_age_never_supersedes_present_redis_delivery(
     client,
 ):
-    yaml = _scheduled_scrape_yaml(enabled=True)
+    yaml = _scrape_yaml(name="manual-schedule", mode=None, schedule_enabled=True)
     created = await client.post(
         "/jobs",
         content=yaml,
@@ -405,9 +364,7 @@ async def test_stale_sqlite_age_never_supersedes_present_redis_delivery(
         assert queued is True
         await pool.enqueue(
             job_id,
-            yaml,
             "normal",
-            False,
             run_id="run-old-present",
             trigger="scheduled",
         )
@@ -468,7 +425,6 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
     try:
         running_handle = await pool.enqueue(
             "normal-running",
-            "config: test",
             "normal",
             run_id="priority-run-running",
         )
@@ -493,7 +449,6 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
                     run_ids[name] = run_id
                     handle = await pool.enqueue(
                         name,
-                        "config: test",
                         priority,
                         run_id=run_id,
                     )
@@ -501,7 +456,6 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
 
             duplicate = await pool.enqueue(
                 "must-not-run-duplicate",
-                "config: duplicate",
                 "low",
                 run_id=run_ids["high-0"],
             )
@@ -597,7 +551,6 @@ async def test_real_redis_priority_backlog_refills_each_freed_worker_slot(
         handles = [
             await pool.enqueue(
                 name,
-                "config: test",
                 "normal",
                 run_id=f"parallel-refill-{name}",
             )
@@ -660,7 +613,7 @@ async def test_queued_cancellation_is_acknowledged_while_every_worker_slot_is_bu
     async def _submit() -> str:
         response = await client.post(
             "/scrape",
-            content=_async_scrape_yaml(),
+            content=_scrape_yaml(),
             headers={"content-type": "application/x-yaml"},
         )
         assert response.status_code == 202
@@ -707,7 +660,7 @@ async def test_async_scrape_lifecycle_uses_real_redis_queue(client, monkeypatch)
 
     response = await client.post(
         "/scrape",
-        content=_async_scrape_yaml(),
+        content=_scrape_yaml(),
         headers={"content-type": "application/x-yaml"},
     )
     assert response.status_code == 202
@@ -748,7 +701,7 @@ async def test_worker_that_loses_redis_asks_once_to_end_and_a_restart_runs_new_w
     async def _submit() -> tuple[str, str]:
         response = await client.post(
             "/scrape",
-            content=_async_scrape_yaml(),
+            content=_scrape_yaml(),
             headers={"content-type": "application/x-yaml"},
         )
         assert response.status_code == 202
@@ -851,7 +804,7 @@ async def test_worker_whose_redis_stops_answering_asks_once_to_end_and_a_restart
     try:
         response = await client.post(
             "/scrape",
-            content=_async_scrape_yaml(),
+            content=_scrape_yaml(),
             headers={"content-type": "application/x-yaml"},
         )
         assert response.status_code == 202
@@ -882,7 +835,7 @@ async def test_a_redis_stall_during_a_run_records_it_failed_and_the_stop_complet
     runner_exits = client._transport.app.state.live_runner_exits
     response = await client.post(
         "/scrape",
-        content=_async_scrape_yaml(),
+        content=_scrape_yaml(),
         headers={"content-type": "application/x-yaml"},
     )
     assert response.status_code == 202
@@ -922,7 +875,7 @@ async def test_sync_scrape_waits_for_real_redis_completion(client, monkeypatch):
 
     response = await client.post(
         "/scrape",
-        content=_sync_scrape_yaml(),
+        content=_scrape_yaml(name="sync-scrape", mode="sync"),
         headers={"content-type": "application/x-yaml"},
     )
 
@@ -955,7 +908,10 @@ async def test_real_arq_worker_finalization_creates_deterministic_intent(
 
     response = await client.post(
         "/scrape",
-        content=_webhook_scrape_yaml(),
+        content=_scrape_yaml(
+            name="webhook-scrape",
+            extra_top_level="webhook:\n  url: https://hooks.example.com/live-redis\n  on: [complete]",
+        ),
         headers={"content-type": "application/x-yaml"},
     )
     assert response.status_code == 202
@@ -991,7 +947,7 @@ async def test_failed_scrape_records_errors_through_real_redis_queue(client, mon
 
     response = await client.post(
         "/scrape",
-        content=_async_scrape_yaml(),
+        content=_scrape_yaml(),
         headers={"content-type": "application/x-yaml"},
     )
     assert response.status_code == 202
@@ -1019,7 +975,7 @@ async def test_delivery_inspection_reports_real_arq_present_and_missing(live_app
     queued = await redis.enqueue_job(
         "scrape_job",
         "job-live-inspection",
-        _async_scrape_yaml(),
+        _scrape_yaml(),
         run_id,
         _job_id=run_id,
         _queue_name=settings.queue_name,
@@ -1062,7 +1018,7 @@ async def test_missing_delivery_recovery_runs_through_real_arq_worker(
             project="live-redis",
             name="recovered-delivery",
             status=JobStatus.queued,
-            config_yaml=_async_scrape_yaml(),
+            config_yaml=_scrape_yaml(),
             updated_at=now - timedelta(seconds=2),
             current_run_id=run_id,
         )
@@ -1136,7 +1092,7 @@ async def test_expired_priority_payload_is_not_admitted_and_run_is_repaired(
     try:
         response = await client.post(
             "/scrape",
-            content=_async_scrape_yaml(),
+            content=_scrape_yaml(),
             headers={"content-type": "application/x-yaml"},
         )
         assert response.status_code == 202

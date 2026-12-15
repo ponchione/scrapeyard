@@ -303,6 +303,7 @@ def test_promotion_is_not_believed_unless_the_link_moved(host):
 def test_promotion_waits_for_a_stopped_unit_to_finish_before_judging(host):
     old, new = host.release("old"), host.release("new")
     host.current.symlink_to(old)
+    host.tool("sleep", "exit 0\n")
     # Not under way when asked; still stopping the application when systemd-run returns.
     host.states.write_text("inactive\ndeactivating\ndeactivating\n")
 
@@ -351,7 +352,7 @@ def test_a_start_that_waited_for_a_promotion_deploys_what_was_promoted(host):
     with (host.lock_dir / "release.lock").open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         waiting = subprocess.Popen([str(host.script), "start"], env=host.env)
-        time.sleep(0.5)
+        time.sleep(0.15)
         assert waiting.poll() is None and host.called() == []
         host.current.unlink()
         host.current.symlink_to(new)
@@ -439,25 +440,30 @@ def test_stop_needs_only_the_project_name_from_the_settings(host):
     assert host.run("stop").returncode == 2
 
 
+_MALFORMED_SETTINGS_LINES = [
+    "export SCRAPEYARD_ENCRYPTION_KEYS='hunter2-secret'",
+    "SCRAPEYARD_ENCRYPTION_KEYS=hunter2-secret",
+    'SCRAPEYARD_ENCRYPTION_KEYS="hunter2-secret"',
+    "SCRAPEYARD_ENCRYPTION-KEYS='hunter2-secret'",
+    "SCRAPEYARD_ENCRYPTION_KEYS='hunter2-secret",
+    "SCRAPEYARD_ENCRYPTION_KEYS='hunter2-secret' # rotated",
+    "SCRAPEYARD_ENCRYPTION_KEYS='hunter2'-secret'",
+    "LD_PRELOAD='hunter2-secret'",
+    "PATH='hunter2-secret'",
+    # Compose would read this second file and print what it cannot parse.
+    "COMPOSE_ENV_FILES='/etc/scrapeyard/hunter2-secret.env'",
+    "COMPOSE_FILE='hunter2-secret.yml'",
+    "   ",
+]
+
+
 @pytest.mark.parametrize(
-    "line",
+    ("line", "action"),
     [
-        "export SCRAPEYARD_ENCRYPTION_KEYS='hunter2-secret'",
-        "SCRAPEYARD_ENCRYPTION_KEYS=hunter2-secret",
-        'SCRAPEYARD_ENCRYPTION_KEYS="hunter2-secret"',
-        "SCRAPEYARD_ENCRYPTION-KEYS='hunter2-secret'",
-        "SCRAPEYARD_ENCRYPTION_KEYS='hunter2-secret",
-        "SCRAPEYARD_ENCRYPTION_KEYS='hunter2-secret' # rotated",
-        "SCRAPEYARD_ENCRYPTION_KEYS='hunter2'-secret'",
-        "LD_PRELOAD='hunter2-secret'",
-        "PATH='hunter2-secret'",
-        # Compose would read this second file and print what it cannot parse.
-        "COMPOSE_ENV_FILES='/etc/scrapeyard/hunter2-secret.env'",
-        "COMPOSE_FILE='hunter2-secret.yml'",
-        "   ",
+        *((line, "promote") for line in _MALFORMED_SETTINGS_LINES),
+        (_MALFORMED_SETTINGS_LINES[0], "start"),
     ],
 )
-@pytest.mark.parametrize("action", ["promote", "start"])
 def test_a_malformed_settings_line_is_refused_without_repeating_it(host, line, action):
     release = host.release("new")
     host.current.symlink_to(release)
@@ -491,17 +497,19 @@ def test_settings_file_must_be_private_and_name_the_project(host, problem):
 
 
 @pytest.mark.parametrize(
-    "problem",
+    ("problem", "action"),
     [
-        "group-writable",
-        "symlink-inside",
-        "writable-parent",
-        "linked-from-a-writable-directory",
-        "not-a-release",
-        "current-is-a-directory",
+        ("group-writable", "promote"),
+        ("symlink-inside", "promote"),
+        ("writable-parent", "promote"),
+        ("linked-from-a-writable-directory", "promote"),
+        ("not-a-release", "promote"),
+        ("current-is-a-directory", "promote"),
+        ("group-writable", "start"),
+        ("linked-from-a-writable-directory", "start"),
+        ("current-is-a-directory", "start"),
     ],
 )
-@pytest.mark.parametrize("action", ["promote", "start"])
 def test_a_tree_root_should_not_run_is_refused(host, problem, action):
     release = host.release("new")
     target = release

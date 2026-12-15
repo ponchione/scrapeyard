@@ -207,8 +207,16 @@ async def test_sync_and_polling_share_missing_terminal_artifact_semantics(
                 error_count=1,
             )
 
-    async def _enqueue(job_id, _config_yaml, _priority, **kwargs):
-        captured.update(job_id=job_id, run_id=kwargs["run_id"])
+    async def _enqueue(
+        job_id: str,
+        priority: str = "normal",
+        *,
+        run_id: str | None = None,
+        trigger: str = "adhoc",
+    ):
+        del priority, trigger
+        assert run_id is not None
+        captured.update(job_id=job_id, run_id=run_id)
         return _FailedWithoutArtifact()
 
     monkeypatch.setattr(get_worker_pool(), "enqueue", _enqueue)

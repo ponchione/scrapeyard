@@ -707,15 +707,14 @@ def test_a_run_that_was_killed_is_made_good_by_resume_and_by_the_next_run(host):
 def test_nothing_is_stopped_while_the_application_is_busy(host):
     (host.state / "busy").write_text("1000000")
 
-    result = host.run("run", SCRAPEYARD_BACKUP_IDLE_TIMEOUT_SECONDS="1")
+    result = host.run("run", SCRAPEYARD_BACKUP_IDLE_TIMEOUT_SECONDS="0")
 
     assert result.returncode == 2
     assert (
-        "was not idle within 1s (its last answer: not idle: status ok, 1 running, 0 queued); "
+        "was not idle within 0s (its last answer: not idle: status ok, 1 running, 0 queued); "
         "nothing was stopped"
     ) in result.stderr
-    # How many times it asked within the second depends on the machine.
-    assert host.called("docker exec -i a11 python - witness")
+    assert len(host.called("docker exec -i a11 python - witness")) == 1
     assert not host.stopped() and host.application_is_running()
     assert not host.marker.exists() and host.release_lock_is_free()
     assert host.left_in_backups() == set() and not host.status.exists()
@@ -731,7 +730,7 @@ def test_nothing_is_stopped_while_the_application_is_busy(host):
     ],
 )
 def test_only_an_idle_answer_lets_a_backup_stop_the_application(host, answer, said):
-    result = host.run("run", SCRAPEYARD_BACKUP_IDLE_TIMEOUT_SECONDS="1", **answer)
+    result = host.run("run", SCRAPEYARD_BACKUP_IDLE_TIMEOUT_SECONDS="0", **answer)
 
     assert result.returncode == 2
     assert said in result.stderr and "nothing was stopped" in result.stderr
@@ -978,9 +977,15 @@ def test_an_archive_is_never_written_over(host):
 
 
 def test_upload_hook_is_given_the_archive_and_its_failure_fails_the_run(host):
+    host.tool(
+        "date",
+        '#!/bin/bash\n'
+        'if [[ "$*" == "-u +%Y-%m-%dT%H:%M:%SZ" ]]; then echo "${FAKE_UTC_NOW:-2026-01-02T03:04:05Z}"; '
+        'else exec /usr/bin/date "$@"; fi\n',
+    )
     host.install_hook('echo "$1" > "$STATE/uploaded"\nenv > "$STATE/hook-environment"\n')
 
-    result = host.run("run")
+    result = host.run("run", FAKE_UTC_NOW="2026-01-02T03:04:05Z")
 
     assert result.returncode == 0, result.stderr
     (archive,) = host.archives()
@@ -996,8 +1001,7 @@ def test_upload_hook_is_given_the_archive_and_its_failure_fails_the_run(host):
     for name in ("unit-active", "app-running"):
         (host.state / name).touch()
     # The archive is named by the second of its copy.
-    time.sleep(1.1)
-    failed = host.run("run")
+    failed = host.run("run", FAKE_UTC_NOW="2026-01-02T03:04:06Z")
 
     assert failed.returncode == 2
     assert "failed; the archive is on this host only" in failed.stderr
@@ -1162,7 +1166,7 @@ def test_redis_keys_are_counted_in_whichever_database_holds_them(host):
     ],
 )
 def test_restore_test_refuses_and_cleans_up(host, fault, message, application_started):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
 
     result = host.run("restore-test", str(archive), "--identity", str(host.identity), **fault)
 
@@ -1179,7 +1183,7 @@ def test_restore_test_refuses_and_cleans_up(host, fault, message, application_st
 
 
 def test_restore_test_unpacks_nothing_it_has_no_room_for(host):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
 
     result = host.run(
         "restore-test", str(archive), "--identity", str(host.identity),
@@ -1190,11 +1194,11 @@ def test_restore_test_unpacks_nothing_it_has_no_room_for(host):
     assert "unpacking the archive (1 MB, and 9999999 MB beside) needs 10000000 MB free" in result.stderr
     # Measured from the stream; nothing was written, and nothing was created.
     assert not host.called("docker network create") and not host.called("docker run")
-    assert host.left_in_backups() == {archive.name, archive.name + ".sha256"}
+    assert host.left_in_backups() == {archive.name}
 
 
 def test_restore_test_refuses_a_room_setting_that_is_not_a_number(host):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
 
     result = host.run(
         "restore-test", str(archive), "--identity", str(host.identity),
@@ -1216,7 +1220,7 @@ def test_restore_test_refuses_a_room_setting_that_is_not_a_number(host):
     ],
 )
 def test_restore_test_does_not_say_removed_of_what_it_could_not_confirm(host, fault, message):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
 
     result = host.run("restore-test", str(archive), "--identity", str(host.identity), **fault)
 
@@ -1227,7 +1231,7 @@ def test_restore_test_does_not_say_removed_of_what_it_could_not_confirm(host, fa
 
 
 def test_restore_test_does_not_start_when_docker_cannot_list_what_is_there(host):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
 
     result = host.run("restore-test", str(archive), "--identity", str(host.identity), DOCKER_PS_FAILS="yes")
 
@@ -1259,7 +1263,7 @@ def test_removal_of_the_restore_tests_project_cannot_be_pointed_at_the_deploymen
 
 
 def test_restore_test_fails_when_the_restored_application_reads_back_differently(host):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
     restored = json.loads(json.dumps(WITNESS))
     restored["jobs"].pop()
     restored["samples"]["complete"]["config_sha256"] = "not what was stored"
@@ -1275,7 +1279,7 @@ def test_restore_test_fails_when_the_restored_application_reads_back_differently
 
 
 def test_restore_test_removes_what_an_earlier_one_left_and_never_the_deployment(host):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
     for name in ("isolated-app", "isolated-volumes"):
         (host.state / name).touch()
     (host.state / "network").write_text("open")
@@ -1292,7 +1296,7 @@ def test_restore_test_removes_what_an_earlier_one_left_and_never_the_deployment(
 
 @pytest.mark.parametrize("problem", ["group can read", "a link", "missing"])
 def test_restore_test_refuses_an_identity_others_can_read(host, problem):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
     if problem == "group can read":
         host.identity.chmod(0o640)
     elif problem == "a link":
@@ -1338,7 +1342,7 @@ def _honest(tar: tarfile.TarFile, **changes: object) -> None:
         **changes,
     }
     _member(tar, "metadata.json", json.dumps(metadata).encode())
-    _member(tar, "witness.json", json.dumps(WITNESS).encode())
+    _member(tar, "witness.json", (json.dumps(WITNESS, indent=1, sort_keys=True) + "\n").encode())
     _member(tar, "redis/dump.rdb", b"REDIS-DUMP")
     _member(tar, "set/manifest.json", manifest)
 
@@ -1351,29 +1355,37 @@ def _with_a_link(tar: tarfile.TarFile) -> None:
     tar.addfile(link)
 
 
+_UNTRUSTED_ARCHIVES = [
+    (_with_a_link, "neither a file nor a directory"),
+    (lambda tar: _honest(tar, release="../../etc"), "not one this script writes"),
+    (lambda tar: _honest(tar, release="scrapeyard-release-gone"), "which is not retained"),
+    (lambda tar: _honest(tar, manifest_sha256="0" * 64), "not the one the archive was made with"),
+    (lambda tar: _honest(tar, format="something-else"), "not one this script writes"),
+    # The jobs named are passed on and printed, and the archive names them.
+    (lambda tar: _honest(tar, accepted_after_witness=["j9; reboot"]), "not one this script writes"),
+    (lambda tar: _honest(tar, accepted_after_witness="j9"), "not one this script writes"),
+    (lambda tar: _honest(tar, redis_keys="08"), "not one this script writes"),
+    # The count is a whole number no smaller than the names it counts.
+    (lambda tar: _honest(tar, accepted_after_witness_count=1.5), "not one this script writes"),
+    (lambda tar: _honest(tar, accepted_after_witness_count=True), "not one this script writes"),
+    (lambda tar: _honest(tar, accepted_after_witness_count=-1), "not one this script writes"),
+    (
+        lambda tar: _honest(tar, accepted_after_witness=["j9"], accepted_after_witness_count=0),
+        "not one this script writes",
+    ),
+    (lambda tar: _honest(tar, accepted_after_witness_count=10**12 + 1), "not one this script writes"),
+    (lambda tar: _member(tar, "witness.json", b"{}"), "the archive has no metadata.json"),
+]
+
+
 @pytest.mark.parametrize(
-    ("build", "message"),
+    ("build", "message", "action"),
     [
-        (_with_a_link, "neither a file nor a directory"),
-        (lambda tar: _honest(tar, release="../../etc"), "not one this script writes"),
-        (lambda tar: _honest(tar, release="scrapeyard-release-gone"), "which is not retained"),
-        (lambda tar: _honest(tar, manifest_sha256="0" * 64), "not the one the archive was made with"),
-        (lambda tar: _honest(tar, format="something-else"), "not one this script writes"),
-        # The jobs named are passed on and printed, and the archive names them.
-        (lambda tar: _honest(tar, accepted_after_witness=["j9; reboot"]), "not one this script writes"),
-        (lambda tar: _honest(tar, accepted_after_witness="j9"), "not one this script writes"),
-        (lambda tar: _honest(tar, redis_keys="08"), "not one this script writes"),
-        # The count is a whole number no smaller than the names it counts.
-        (lambda tar: _honest(tar, accepted_after_witness_count=1.5), "not one this script writes"),
-        (lambda tar: _honest(tar, accepted_after_witness_count=True), "not one this script writes"),
-        (lambda tar: _honest(tar, accepted_after_witness_count=-1), "not one this script writes"),
-        (lambda tar: _honest(tar, accepted_after_witness=["j9"], accepted_after_witness_count=0),
-         "not one this script writes"),
-        (lambda tar: _honest(tar, accepted_after_witness_count=10**12 + 1), "not one this script writes"),
-        (lambda tar: _member(tar, "witness.json", b"{}"), "the archive has no metadata.json"),
+        *((build, message, "restore-test") for build, message in _UNTRUSTED_ARCHIVES),
+        (_with_a_link, "neither a file nor a directory", "restore"),
+        (_UNTRUSTED_ARCHIVES[4][0], "not one this script writes", "restore"),
     ],
 )
-@pytest.mark.parametrize("action", ["restore-test", "restore"])
 def test_an_archive_is_not_trusted_for_having_been_decrypted(host, build, message, action):
     archive = _archive(host, build)
     if action == "restore":
@@ -1437,7 +1449,7 @@ def test_a_restore_takes_an_archive_that_could_not_name_every_late_job(host):
 
 
 def test_restore_fills_the_volumes_of_a_host_that_has_none(host):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
     for name in ("unit-active", "app-running"):
         (host.state / name).unlink()
 
@@ -1465,7 +1477,7 @@ def test_restore_fills_the_volumes_of_a_host_that_has_none(host):
 
 @pytest.mark.parametrize("found", ["the unit running", "the unit starting", "containers", "volumes"])
 def test_restore_replaces_nothing(host, found):
-    archive = _backed_up(host)
+    archive = _archive(host, _honest)
     env = {}
     if found == "the unit starting":
         # A start that is under way has not created its containers yet.
@@ -1794,12 +1806,12 @@ def _seconds(span: str) -> int:
 
 def test_a_start_that_hangs_is_given_up_within_its_limit_and_the_unit_restarted(host):
     started = time.monotonic()
-    result = host.run("run", START_HANGS="yes", SCRAPEYARD_BACKUP_START_TIMEOUT_SECONDS="2")
+    result = host.run("run", START_HANGS="yes", SCRAPEYARD_BACKUP_START_TIMEOUT_SECONDS="1")
 
     # Bounded by the limit, not by the unit's own 600 s or the stand-in's 60 s.
     assert time.monotonic() - started < 30
     assert result.returncode == 2
-    assert "did not start within 2s; restarting it" in result.stderr
+    assert "did not start within 1s; restarting it" in result.stderr
     calls = host.called("systemctl")
     assert calls.index("systemctl start scrapeyard.service") < calls.index(
         "systemctl restart --no-block scrapeyard.service"

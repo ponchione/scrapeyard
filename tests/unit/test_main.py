@@ -156,25 +156,95 @@ def _health_pool(
     )
 
 
-@pytest.mark.asyncio
-async def test_health_cache_project_summary_classifies_statuses():
-    class _SummaryStore:
-        async def summary_by_project(self):
-            return [
-                ("healthy-project", "complete", 2),
-                ("degraded-project", "running", 1),
-                ("degraded-project", "partial", 1),
-                ("failing-project", "failed", 1),
-            ]
-
-    cache = main_module.HealthCache(_SummaryStore, cache_ttl_seconds=60)
-
-    summary = await cache.project_summary()
-
-    assert summary["healthy-project"]["status"] == "healthy"
-    assert summary["degraded-project"]["status"] == "degraded"
-    assert summary["failing-project"]["status"] == "failing"
-    assert summary["degraded-project"]["job_count"] == 2
+def _patch_startup_services(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    job_store: Any = None,
+    settings: SimpleNamespace | None = None,
+    pool: Any = None,
+    scheduler: Any = None,
+    webhook_dispatcher: Any = None,
+    reconcile_terminal: Any = None,
+    reconcile_queued: Any = None,
+    start_cleanup: Any = None,
+    start_queued_loop: Any = None,
+    start_running_loop: Any = None,
+) -> SimpleNamespace:
+    job_store = object() if job_store is None else job_store
+    pool = (
+        SimpleNamespace(
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            stop_taking_runs=MagicMock(),
+            redis=object(),
+        )
+        if pool is None
+        else pool
+    )
+    scheduler = (
+        SimpleNamespace(start=AsyncMock(), shutdown=MagicMock())
+        if scheduler is None
+        else scheduler
+    )
+    webhook_dispatcher = (
+        SimpleNamespace(startup=AsyncMock())
+        if webhook_dispatcher is None
+        else webhook_dispatcher
+    )
+    services = main_module.RuntimeServices(
+        result_store="result-store",
+        webhook_outbox_store="webhook-outbox-store",
+        webhook_dispatcher=webhook_dispatcher,
+        worker_pool=pool,
+        scheduler=scheduler,
+    )
+    if settings is None:
+        settings = SimpleNamespace(
+            workers_queued_claim_timeout_seconds=300,
+            workers_queued_reconciliation_interval_seconds=60,
+            workers_queued_reconciliation_batch_size=100,
+            workers_running_heartbeat_timeout_seconds=600,
+            workers_running_reconciliation_interval_seconds=60,
+            workers_running_reconciliation_batch_size=100,
+            storage_cleanup_interval_seconds=21600,
+            workers_shutdown_grace_seconds=30,
+        )
+    hooks = SimpleNamespace(
+        services=services,
+        job_store=job_store,
+        pool=pool,
+        scheduler=scheduler,
+        webhook_dispatcher=webhook_dispatcher,
+        init_rate_limiter=MagicMock(),
+        reconcile_terminal=reconcile_terminal or AsyncMock(),
+        reconcile_queued=reconcile_queued
+        or AsyncMock(return_value=QueuedReconciliationSummary()),
+        start_cleanup=start_cleanup or MagicMock(),
+        start_queued_loop=start_queued_loop or MagicMock(return_value=MagicMock()),
+        start_running_loop=start_running_loop or MagicMock(return_value=MagicMock()),
+    )
+    monkeypatch.setattr(main_module, "build_runtime_services", lambda: services)
+    monkeypatch.setattr(main_module, "get_job_store", lambda: job_store)
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "init_rate_limiter", hooks.init_rate_limiter)
+    monkeypatch.setattr(
+        main_module,
+        "reconcile_terminal_webhook_intents",
+        hooks.reconcile_terminal,
+    )
+    monkeypatch.setattr(main_module, "reconcile_stale_queued_jobs", hooks.reconcile_queued)
+    monkeypatch.setattr(main_module, "start_cleanup_loop", hooks.start_cleanup)
+    monkeypatch.setattr(
+        main_module,
+        "start_queued_reconciliation_loop",
+        hooks.start_queued_loop,
+    )
+    monkeypatch.setattr(
+        main_module,
+        "start_running_reconciliation_loop",
+        hooks.start_running_loop,
+    )
+    return hooks
 
 
 @pytest.mark.asyncio
@@ -197,18 +267,6 @@ async def test_health_cache_uses_cached_summary_until_ttl_expires():
 
 
 @pytest.mark.asyncio
-async def test_health_cache_surfaces_store_unavailability():
-    cache = main_module.HealthCache(
-        lambda: (_ for _ in ()).throw(ValueError("not ready")),
-        cache_ttl_seconds=60,
-    )
-
-    with pytest.raises(ValueError, match="not ready"):
-        await cache.project_summary()
-    assert cache.cached_project_summary == {}
-
-
-@pytest.mark.asyncio
 async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp_path, request):
     app = FastAPI()
     settings = _lifespan_settings(tmp_path, log_dir="/tmp/logs", log_level="DEBUG")
@@ -225,11 +283,6 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
             ]
         )
     )
-    pool = SimpleNamespace(
-        start=AsyncMock(), stop=AsyncMock(), stop_taking_runs=MagicMock(), redis=object()
-    )
-    scheduler = SimpleNamespace(start=AsyncMock(), shutdown=MagicMock())
-    webhook_dispatcher = SimpleNamespace(startup=AsyncMock())
 
     class _CleanupTask:
         def __init__(self) -> None:
@@ -247,52 +300,20 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
     queued_reconciliation_task = _CleanupTask()
     running_reconciliation_task = _CleanupTask()
 
-    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    hooks = _patch_startup_services(
+        monkeypatch,
+        job_store=job_store,
+        settings=settings,
+        start_cleanup=lambda _rs, _os, *, interval_hours, job_store, error_store, monitor: (
+            cleanup_task
+        ),
+        start_queued_loop=lambda **_kwargs: queued_reconciliation_task,
+        start_running_loop=lambda **_kwargs: running_reconciliation_task,
+    )
     monkeypatch.setattr(main_module, "utc_now", lambda: now)
-    monkeypatch.setattr(main_module, "get_job_store", lambda: job_store)
     monkeypatch.setattr(main_module, "setup_logging", MagicMock())
     monkeypatch.setattr(main_module, "init_db", AsyncMock())
     monkeypatch.setattr(main_module, "migrate_persisted_secrets", AsyncMock())
-    monkeypatch.setattr(
-        main_module,
-        "build_runtime_services",
-        lambda: main_module.RuntimeServices(
-            result_store="result-store",
-            webhook_outbox_store="webhook-outbox-store",
-            webhook_dispatcher=webhook_dispatcher,
-            worker_pool=pool,
-            scheduler=scheduler,
-        ),
-    )
-    monkeypatch.setattr(main_module, "init_rate_limiter", MagicMock())
-    terminal_reconciliation = AsyncMock()
-    monkeypatch.setattr(
-        main_module,
-        "reconcile_terminal_webhook_intents",
-        terminal_reconciliation,
-    )
-    monkeypatch.setattr(
-        main_module,
-        "reconcile_stale_queued_jobs",
-        AsyncMock(return_value=QueuedReconciliationSummary()),
-    )
-    monkeypatch.setattr(
-        main_module,
-        "start_cleanup_loop",
-        lambda _result_store, _outbox_store, *, interval_hours, job_store, error_store, monitor: (
-            cleanup_task
-        ),
-    )
-    monkeypatch.setattr(
-        main_module,
-        "start_queued_reconciliation_loop",
-        lambda **_kwargs: queued_reconciliation_task,
-    )
-    monkeypatch.setattr(
-        main_module,
-        "start_running_reconciliation_loop",
-        lambda **_kwargs: running_reconciliation_task,
-    )
     monkeypatch.setattr(main_module, "close_webhook_dispatcher", AsyncMock())
     monkeypatch.setattr(main_module, "close_db", AsyncMock())
     heap = MagicMock()
@@ -312,23 +333,23 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
         assert not hasattr(app.state, "job_store")
         assert not hasattr(app.state, "error_store")
         assert not hasattr(app.state, "result_store")
-        assert app.state.webhook_dispatcher is webhook_dispatcher
+        assert app.state.webhook_dispatcher is hooks.webhook_dispatcher
         assert app.state.webhook_outbox_store == "webhook-outbox-store"
-        assert app.state.worker_pool is pool
-        assert app.state.scheduler is scheduler
+        assert app.state.worker_pool is hooks.pool
+        assert app.state.scheduler is hooks.scheduler
         assert app.state.cleanup_task is cleanup_task
         assert app.state.queued_reconciliation_task is queued_reconciliation_task
         assert app.state.running_reconciliation_task is running_reconciliation_task
         assert (tmp_path / "results").is_dir()
         assert (tmp_path / "adaptive").is_dir()
         assert not (tmp_path / "browser-debug").exists()
-        pool.stop_taking_runs.assert_not_called()
+        hooks.pool.stop_taking_runs.assert_not_called()
         # The server waits for its requests before the application's shutdown;
         # the worker stops taking runs at the signal itself.
         signal.raise_signal(signal.SIGTERM)
-        pool.stop_taking_runs.assert_called_once_with()
+        hooks.pool.stop_taking_runs.assert_called_once_with()
         assert server_stops == [signal.SIGTERM]
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
 
     assert signal.getsignal(signal.SIGTERM) == server_handle_exit
     main_module.setup_logging.assert_called_once_with("/tmp/logs", "DEBUG")
@@ -339,29 +360,29 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
         now,
         limit=100,
     )
-    webhook_dispatcher.startup.assert_awaited_once()
-    terminal_reconciliation.assert_awaited_once_with(
+    hooks.webhook_dispatcher.startup.assert_awaited_once()
+    hooks.reconcile_terminal.assert_awaited_once_with(
         job_store=job_store,
         result_store="result-store",
     )
-    pool.start.assert_awaited_once()
-    main_module.init_rate_limiter.assert_called_once_with(redis=pool.redis)
-    main_module.reconcile_stale_queued_jobs.assert_awaited_once_with(
+    hooks.pool.start.assert_awaited_once()
+    hooks.init_rate_limiter.assert_called_once_with(redis=hooks.pool.redis)
+    hooks.reconcile_queued.assert_awaited_once_with(
         job_store=job_store,
-        worker_pool=pool,
+        worker_pool=hooks.pool,
         queued_claim_timeout_seconds=300,
         batch_size=100,
     )
-    scheduler.start.assert_awaited_once()
+    hooks.scheduler.start.assert_awaited_once()
     cleanup_task.cancel.assert_called_once()
     queued_reconciliation_task.cancel.assert_called_once()
     running_reconciliation_task.cancel.assert_called_once()
-    scheduler.shutdown.assert_called_once()
-    pool.stop.assert_awaited_once()
-    worker_timeout = pool.stop.await_args.kwargs["timeout"]
+    hooks.scheduler.shutdown.assert_called_once()
+    hooks.pool.stop.assert_awaited_once()
+    worker_timeout = hooks.pool.stop.await_args.kwargs["timeout"]
     webhook_timeout = main_module.close_webhook_dispatcher.await_args.kwargs["timeout"]
     # The grace counts from the signal, so the wait before shutdown came off it.
-    assert 0 <= webhook_timeout <= worker_timeout <= 7 - 0.05
+    assert 0 <= webhook_timeout <= worker_timeout <= 7 - 0.02
     main_module.close_db.assert_awaited_once()
     heap.thaw.assert_called_once_with()
     assert app.state.instance_lock is None
@@ -581,7 +602,7 @@ async def test_shutdown_closes_the_stores_and_waits_for_lingering_thread_work(mo
     monkeypatch.setattr(main_module, "close_db", close_database)
     release = threading.Event()
     await _lingering_thread_work(phase, release)
-    asyncio.get_running_loop().call_later(0.1, release.set)
+    asyncio.get_running_loop().call_later(0.02, release.set)
 
     try:
         await main_module._shutdown_runtime_services(app, shutdown_grace_seconds=10)
@@ -604,7 +625,7 @@ async def test_shutdown_closes_the_stores_when_thread_work_outlives_the_grace(mo
 
     try:
         with pytest.raises(RuntimeError, match=f"{phase}; thread work outlived the grace"):
-            await main_module._shutdown_runtime_services(app, shutdown_grace_seconds=0.2)
+            await main_module._shutdown_runtime_services(app, shutdown_grace_seconds=0.03)
 
         close_webhook.assert_awaited_once()
         close_database.assert_awaited_once_with()
@@ -633,7 +654,7 @@ async def test_shutdown_still_retains_shared_services_for_an_unresolved_worker_w
 
     try:
         with pytest.raises(RuntimeError, match="worker, run_threads; shared services retained"):
-            await main_module._shutdown_runtime_services(app, shutdown_grace_seconds=0.2)
+            await main_module._shutdown_runtime_services(app, shutdown_grace_seconds=0.03)
 
         close_webhook.assert_not_awaited()
         close_database.assert_not_awaited()
@@ -676,10 +697,9 @@ async def test_shutdown_webhook_backlog_drains_before_database_close(monkeypatch
     )
     outbox = SimpleNamespace(
         summarize=AsyncMock(return_value=summary),
-        list_exhausted_pending=AsyncMock(return_value=[]),
-        list_due_pending=AsyncMock(return_value=[]),
-        next_pending_due_at=AsyncMock(return_value=None),
-        oldest_pending_created_at=AsyncMock(return_value=None),
+        list_exhausted_pending_headers=AsyncMock(return_value=[]),
+        list_due_pending_headers=AsyncMock(return_value=[]),
+        next_pending_wakeup=AsyncMock(return_value=(None, None)),
     )
     dispatcher = HttpWebhookDispatcher(
         outbox_store=outbox,
@@ -806,69 +826,43 @@ async def test_lifespan_rejects_second_instance_before_database_start(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_lifespan_retains_instance_guard_for_unresolved_worker(
+@pytest.mark.parametrize("unresolved_kind", ["worker", "background_task"])
+async def test_lifespan_retains_instance_guard_for_unresolved_work(
     monkeypatch,
     tmp_path,
+    unresolved_kind,
 ):
     app = FastAPI()
     settings = _lifespan_settings(
         tmp_path,
-        queue_name="retained-worker",
+        queue_name=f"retained-{unresolved_kind}",
         workers_shutdown_grace_seconds=0,
     )
-    worker = SimpleNamespace(shutdown_pending=True)
+    startup = None
+    if unresolved_kind == "worker":
+        worker = SimpleNamespace(shutdown_pending=True)
 
-    async def startup(target_app: FastAPI) -> None:
-        target_app.state.worker_pool = worker
+        async def startup(target_app: FastAPI) -> None:
+            target_app.state.worker_pool = worker
+
+        shutdown = AsyncMock(side_effect=RuntimeError("worker still live"))
+        expected_error = "worker still live"
+    else:
+
+        async def shutdown(target_app: FastAPI, **_kwargs) -> None:
+            target_app.state.shutdown_pending = True
+            raise RuntimeError("background task still live")
+
+        expected_error = "background task still live"
 
     _patch_lifespan_basics(
         monkeypatch,
         settings,
         startup=startup,
-        shutdown=AsyncMock(side_effect=RuntimeError("worker still live")),
+        shutdown=shutdown,
     )
 
-    with pytest.raises(RuntimeError, match="worker still live"):
-        async with main_module.lifespan(app):
-            pass
-
-    retained_lock = app.state.instance_lock
-    assert retained_lock is not None
-    contender = main_module.SingleInstanceLock(
-        main_module.instance_lock_path(settings.db_dir),
-        main_module.instance_identity(
-            db_dir=settings.db_dir,
-            queue_name=settings.queue_name,
-            redis_dsn=settings.redis_dsn,
-        ),
-    )
-    try:
-        with pytest.raises(SingleInstanceError):
-            contender.acquire()
-    finally:
-        retained_lock.release()
-        app.state.instance_lock = None
-
-
-@pytest.mark.asyncio
-async def test_lifespan_retains_instance_guard_for_any_unresolved_owned_task(
-    monkeypatch,
-    tmp_path,
-):
-    app = FastAPI()
-    settings = _lifespan_settings(
-        tmp_path,
-        queue_name="retained-background-task",
-        workers_shutdown_grace_seconds=0,
-    )
-
-    async def shutdown(target_app: FastAPI, **_kwargs) -> None:
-        target_app.state.shutdown_pending = True
-        raise RuntimeError("background task still live")
-
-    _patch_lifespan_basics(monkeypatch, settings, shutdown=shutdown)
-
-    with pytest.raises(RuntimeError, match="background task still live"):
+    with pytest.raises(RuntimeError, match=expected_error):
         async with main_module.lifespan(app):
             pass
 
@@ -923,29 +917,14 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
         events.append("scheduler_started")
 
     pool = SimpleNamespace(start=_start_pool, stop_taking_runs=MagicMock(), redis=object())
-    scheduler = SimpleNamespace(start=_start_scheduler)
-    services = main_module.RuntimeServices(
-        result_store="result-store",
-        webhook_outbox_store="webhook-outbox-store",
+    hooks = _patch_startup_services(
+        monkeypatch,
+        job_store=job_store,
+        pool=pool,
+        scheduler=SimpleNamespace(start=_start_scheduler),
         webhook_dispatcher=SimpleNamespace(startup=_replay_webhooks),
-        worker_pool=pool,
-        scheduler=scheduler,
-    )
-    monkeypatch.setattr(main_module, "build_runtime_services", lambda: services)
-    monkeypatch.setattr(main_module, "get_job_store", lambda: job_store)
-    monkeypatch.setattr(
-        main_module,
-        "get_settings",
-        lambda: SimpleNamespace(
-            workers_queued_claim_timeout_seconds=300,
-            workers_queued_reconciliation_interval_seconds=60,
-            workers_queued_reconciliation_batch_size=100,
-            workers_running_heartbeat_timeout_seconds=600,
-            workers_running_reconciliation_interval_seconds=60,
-            workers_running_reconciliation_batch_size=100,
-            storage_cleanup_interval_seconds=21600,
-            workers_shutdown_grace_seconds=30,
-        ),
+        reconcile_terminal=_reconcile_terminal,
+        reconcile_queued=_reconcile,
     )
     ended: list[tuple[str, float]] = []
     monkeypatch.setattr(
@@ -953,26 +932,6 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
         "end_process",
         lambda reason, *, deadline_seconds: ended.append((reason, deadline_seconds)),
     )
-    monkeypatch.setattr(main_module, "init_rate_limiter", MagicMock())
-    monkeypatch.setattr(
-        main_module,
-        "reconcile_terminal_webhook_intents",
-        _reconcile_terminal,
-    )
-    monkeypatch.setattr(main_module, "reconcile_stale_queued_jobs", _reconcile)
-    reconciliation_loop = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr(
-        main_module,
-        "start_queued_reconciliation_loop",
-        reconciliation_loop,
-    )
-    running_reconciliation_loop = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr(
-        main_module,
-        "start_running_reconciliation_loop",
-        running_reconciliation_loop,
-    )
-    monkeypatch.setattr(main_module, "start_cleanup_loop", MagicMock())
 
     await main_module._startup_runtime_services(app)
 
@@ -983,7 +942,7 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
         "queued_reconciled",
         "scheduler_started",
     ]
-    reconciliation_loop.assert_called_once_with(
+    hooks.start_queued_loop.assert_called_once_with(
         job_store=job_store,
         worker_pool=pool,
         queued_claim_timeout_seconds=300,
@@ -991,13 +950,13 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
         batch_size=100,
         monitor=ANY,
     )
-    running_reconciliation_loop.assert_called_once_with(
+    hooks.start_running_loop.assert_called_once_with(
         job_store=job_store,
         result_store="result-store",
         heartbeat_timeout_seconds=600,
         interval_seconds=60,
         batch_size=100,
-        webhook_notifier=services.webhook_dispatcher,
+        webhook_notifier=hooks.webhook_dispatcher,
         monitor=ANY,
     )
     # A worker that ends outside a shutdown ends the process, which is given
@@ -1010,49 +969,19 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
 @pytest.mark.asyncio
 async def test_redis_inspection_failure_prevents_scheduler_start(monkeypatch):
     app = FastAPI()
-    pool = SimpleNamespace(start=AsyncMock(), stop_taking_runs=MagicMock(), redis=object())
-    scheduler = SimpleNamespace(start=AsyncMock())
-    services = main_module.RuntimeServices(
-        result_store="result-store",
-        webhook_outbox_store="webhook-outbox-store",
-        webhook_dispatcher=SimpleNamespace(startup=AsyncMock()),
-        worker_pool=pool,
-        scheduler=scheduler,
-    )
-    monkeypatch.setattr(main_module, "build_runtime_services", lambda: services)
-    monkeypatch.setattr(main_module, "get_job_store", lambda: object())
-    monkeypatch.setattr(
-        main_module,
-        "get_settings",
-        lambda: SimpleNamespace(
-            workers_queued_claim_timeout_seconds=300,
-            workers_queued_reconciliation_interval_seconds=60,
-            workers_queued_reconciliation_batch_size=100,
-            workers_running_heartbeat_timeout_seconds=600,
-            workers_running_reconciliation_interval_seconds=60,
-            workers_running_reconciliation_batch_size=100,
+    hooks = _patch_startup_services(
+        monkeypatch,
+        reconcile_queued=AsyncMock(
+            side_effect=QueuedReconciliationError("inspection unavailable")
         ),
     )
-    monkeypatch.setattr(main_module, "init_rate_limiter", MagicMock())
-    monkeypatch.setattr(
-        main_module,
-        "reconcile_terminal_webhook_intents",
-        AsyncMock(),
-    )
-    monkeypatch.setattr(
-        main_module,
-        "reconcile_stale_queued_jobs",
-        AsyncMock(side_effect=QueuedReconciliationError("inspection unavailable")),
-    )
-    cleanup = MagicMock()
-    monkeypatch.setattr(main_module, "start_cleanup_loop", cleanup)
 
     with pytest.raises(QueuedReconciliationError, match="inspection unavailable"):
         await main_module._startup_runtime_services(app)
 
-    pool.start.assert_awaited_once()
-    scheduler.start.assert_not_awaited()
-    cleanup.assert_not_called()
+    hooks.pool.start.assert_awaited_once()
+    hooks.scheduler.start.assert_not_awaited()
+    hooks.start_cleanup.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1166,7 +1095,7 @@ async def test_readiness_runs_independent_stalled_probes_under_one_timeout(monke
     def slow_sync_probe(*_args, **_kwargs):
         nonlocal started_sync_probes
         started_sync_probes += 1
-        time.sleep(0.2)
+        time.sleep(0.06)
         return ProbeResult(True)
 
     settings = SimpleNamespace(
@@ -1203,22 +1132,6 @@ async def test_readiness_runs_independent_stalled_probes_under_one_timeout(monke
         "result storage probe timed out after 0.03s"
     )
     assert dependencies["disk"]["detail"] == "disk probe timed out after 0.03s"
-
-
-@pytest.mark.asyncio
-async def test_readiness_forwards_authenticated_project_scope(monkeypatch):
-    request = MagicMock()
-    caller = SimpleNamespace(projects=frozenset({"alpha"}))
-    response = MagicMock()
-    authorize = MagicMock(return_value=caller)
-    health = AsyncMock(return_value=response)
-    monkeypatch.setattr(main_module, "authorize_request", authorize)
-    monkeypatch.setattr(main_module, "health", health)
-
-    assert await main_module.readiness(request) is response
-
-    authorize.assert_called_once_with(request, main_module.AuthScope.health_detail)
-    health.assert_awaited_once_with(allowed_projects=caller.projects)
 
 
 def test_app_middleware_stack_versions_all_size_rate_and_auth_responses():

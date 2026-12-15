@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from scrapeyard.engine.scraper import TargetResult, TargetStatus
 from scrapeyard.models.job import (
     ActionTaken,
     BudgetErrorDetails,
@@ -14,6 +15,7 @@ from scrapeyard.models.job import (
     ErrorRecord,
     ErrorType,
 )
+from scrapeyard.queue.error_records import build_target_result_error_records
 from scrapeyard.storage.database import get_db, init_db
 from scrapeyard.storage.error_store import SQLiteErrorStore
 
@@ -141,79 +143,100 @@ async def test_log_errors_batches_multiple_records(store):
     assert {result.error_message for result in results} == {"first", "second"}
 
 
-async def test_filter_by_project(store):
-    await store.log_error(_make_error(project="acme", job_id="j-1"))
-    await store.log_error(_make_error(project="other", job_id="j-2"))
-
-    results = await store.query_errors(ErrorFilters(project="acme"))
-    assert len(results) == 1
-    assert results[0].project == "acme"
-
-
-async def test_filter_by_job_id(store):
-    await store.log_error(_make_error(job_id="j-1"))
-    await store.log_error(_make_error(job_id="j-2"))
-
-    results = await store.query_errors(ErrorFilters(job_id="j-2"))
-    assert len(results) == 1
-    assert results[0].job_id == "j-2"
-
-
-async def test_filter_by_since(store):
-    await store.log_error(_make_error(timestamp=datetime(2026, 1, 1)))
-    await store.log_error(_make_error(timestamp=datetime(2026, 6, 1)))
-
-    results = await store.query_errors(ErrorFilters(since=datetime(2026, 3, 1)))
-    assert len(results) == 1
-    assert results[0].timestamp == datetime(2026, 6, 1)
-
-
-async def test_filter_by_error_type(store):
-    await store.log_error(_make_error(error_type=ErrorType.http_error))
-    await store.log_error(_make_error(error_type=ErrorType.timeout))
-
-    results = await store.query_errors(ErrorFilters(error_type=ErrorType.timeout))
-    assert len(results) == 1
-    assert results[0].error_type == ErrorType.timeout
-
-
-async def test_combined_filters(store):
-    await store.log_error(_make_error(project="acme", job_id="j-1", error_type=ErrorType.http_error))
-    await store.log_error(_make_error(project="acme", job_id="j-1", error_type=ErrorType.timeout))
-    await store.log_error(_make_error(project="acme", job_id="j-2", error_type=ErrorType.http_error))
-    await store.log_error(_make_error(project="other", job_id="j-3", error_type=ErrorType.http_error))
-
-    results = await store.query_errors(ErrorFilters(project="acme", job_id="j-1", error_type=ErrorType.http_error))
-    assert len(results) == 1
-    assert results[0].job_id == "j-1"
-    assert results[0].error_type == ErrorType.http_error
-
-
-async def test_query_empty(store):
-    results = await store.query_errors(ErrorFilters(project="nonexistent"))
-    assert results == []
-
-
-async def test_query_errors_orders_newest_first(store):
-    await store.log_error(_make_error(job_id="j-1", timestamp=datetime(2026, 3, 1, 8, 0, 0)))
-    await store.log_error(_make_error(job_id="j-2", timestamp=datetime(2026, 3, 1, 10, 0, 0)))
-    await store.log_error(_make_error(job_id="j-3", timestamp=datetime(2026, 3, 1, 9, 0, 0)))
-
-    results = await store.query_errors(ErrorFilters())
-
-    assert [result.job_id for result in results] == ["j-2", "j-3", "j-1"]
-
-
-async def test_query_errors_respects_limit_and_offset(store):
-    for i in range(5):
-        await store.log_error(
+async def test_query_errors_filters_and_empty_results(store):
+    await store.log_errors(
+        [
             _make_error(
-                job_id=f"j-{i}",
-                timestamp=datetime(2026, 3, 1, 8 + i, 0, 0),
-                error_message=f"err-{i}",
-            )
-        )
+                project="acme",
+                job_id="j-1",
+                error_type=ErrorType.http_error,
+                timestamp=datetime(2026, 1, 1),
+            ),
+            _make_error(
+                project="acme",
+                job_id="j-1",
+                error_type=ErrorType.timeout,
+                timestamp=datetime(2026, 6, 1),
+            ),
+            _make_error(
+                project="acme",
+                job_id="j-2",
+                error_type=ErrorType.http_error,
+                timestamp=datetime(2026, 6, 2),
+            ),
+            _make_error(
+                project="other",
+                job_id="j-3",
+                error_type=ErrorType.http_error,
+                timestamp=datetime(2026, 6, 3),
+            ),
+        ]
+    )
 
-    results = await store.query_errors(ErrorFilters(), limit=2, offset=1)
+    by_project = await store.query_errors(ErrorFilters(project="acme"))
+    assert {r.job_id for r in by_project} == {"j-1", "j-2"}
 
-    assert [result.job_id for result in results] == ["j-3", "j-2"]
+    by_job = await store.query_errors(ErrorFilters(job_id="j-2"))
+    assert [r.job_id for r in by_job] == ["j-2"]
+
+    by_since = await store.query_errors(ErrorFilters(since=datetime(2026, 3, 1)))
+    assert len(by_since) == 3
+    assert all(r.timestamp >= datetime(2026, 3, 1) for r in by_since)
+
+    by_type = await store.query_errors(ErrorFilters(error_type=ErrorType.timeout))
+    assert len(by_type) == 1 and by_type[0].error_type == ErrorType.timeout
+
+    combined = await store.query_errors(
+        ErrorFilters(project="acme", job_id="j-1", error_type=ErrorType.http_error)
+    )
+    assert len(combined) == 1
+    assert combined[0].job_id == "j-1" and combined[0].error_type == ErrorType.http_error
+
+    assert await store.query_errors(ErrorFilters(project="nonexistent")) == []
+
+
+async def test_query_errors_orders_newest_first_and_paginates(store):
+    await store.log_errors(
+        [
+            _make_error(job_id="j-0", timestamp=datetime(2026, 3, 1, 8, 0, 0)),
+            _make_error(job_id="j-2", timestamp=datetime(2026, 3, 1, 10, 0, 0)),
+            _make_error(job_id="j-1", timestamp=datetime(2026, 3, 1, 9, 0, 0)),
+            _make_error(job_id="j-4", timestamp=datetime(2026, 3, 1, 12, 0, 0)),
+            _make_error(job_id="j-3", timestamp=datetime(2026, 3, 1, 11, 0, 0)),
+        ]
+    )
+
+    all_rows = await store.query_errors(ErrorFilters())
+    assert [r.job_id for r in all_rows] == ["j-4", "j-3", "j-2", "j-1", "j-0"]
+
+    bounded = await store.query_errors(ErrorFilters(), limit=2, offset=1)
+    assert [r.job_id for r in bounded] == ["j-3", "j-2"]
+
+    offset_only = await store.query_errors(ErrorFilters(), limit=None, offset=2)
+    assert [r.job_id for r in offset_only] == ["j-2", "j-1", "j-0"]
+
+
+@pytest.mark.parametrize(
+    ("combine_errors", "expected"),
+    [
+        (True, ["timeout; proxy refused"]),
+        (False, ["timeout", "proxy refused"]),
+    ],
+)
+def test_build_target_result_error_records(combine_errors: bool, expected: list[str]) -> None:
+    records = build_target_result_error_records(
+        job_id="job-1",
+        run_id="run-1",
+        project="test",
+        target_url="https://example.com",
+        attempt=2,
+        fetcher_used="basic",
+        action=ActionTaken.fail,
+        result=TargetResult(
+            url="https://example.com",
+            status=TargetStatus.failed,
+            errors=["timeout", "proxy refused"],
+        ),
+        combine_errors=combine_errors,
+    )
+    assert [record.error_message for record in records] == expected

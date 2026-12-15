@@ -36,7 +36,7 @@ async def client(test_app, guard) -> AsyncIterator[AsyncClient]:
     credentials = parse_api_credentials(
         json.dumps(
             {
-                "admin": {"secret": SECRETS["admin"], "scopes": ["transport-admin", "submit"]},
+                "admin": {"secret": SECRETS["admin"], "scopes": ["transport-admin"]},
                 "project-admin": {
                     "secret": SECRETS["project-admin"],
                     "scopes": ["transport-admin"],
@@ -105,23 +105,3 @@ async def test_invalid_host_is_rejected(client):
     response = await client.get("/domains/bad%20host/guard", headers=_headers("admin"))
     assert response.status_code == 400
     assert "Invalid host" in response.json()["error"]
-
-
-@pytest.mark.asyncio
-async def test_page_cache_submission_requires_a_configured_directory(client):
-    settings = get_settings()
-    original = settings.page_cache_dir
-    settings.page_cache_dir = ""
-    try:
-        response = await client.post(
-            "/scrape",
-            content=(
-                "project: alpha\nname: cache\nexecution:\n  page_cache: record\n"
-                "target:\n  url: https://shop.example.test/\n  selectors:\n    title: h1\n"
-            ),
-            headers={**_headers("admin"), "content-type": "application/x-yaml"},
-        )
-    finally:
-        settings.page_cache_dir = original
-    assert response.status_code == 422
-    assert "SCRAPEYARD_PAGE_CACHE_DIR" in response.text

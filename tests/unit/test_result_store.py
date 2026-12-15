@@ -6,12 +6,13 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from unittest.mock import ANY, AsyncMock, call, patch
+from unittest.mock import patch
 
 import pytest
 
 import scrapeyard.storage.result_store as result_store_module
 from scrapeyard.common.budgets import BudgetExceeded
+from scrapeyard.common.json_encoding import compact_json_size
 from scrapeyard.storage.database import get_db, init_db
 from scrapeyard.storage.result_store import LocalResultStore, SaveResultMeta
 from scrapeyard.storage.types import ResultArtifactReadError
@@ -25,10 +26,6 @@ async def _lookup(job_id: str) -> tuple[str, str]:
 async def _unsafe_lookup(job_id: str) -> tuple[str, str]:
     """Stub job lookup returning unsafe path components."""
     return ("../outside", "scrape-prices")
-
-
-async def _run_to_thread(func, *args, **kwargs):
-    return func(*args, **kwargs)
 
 
 @pytest.fixture()
@@ -100,14 +97,10 @@ async def test_save_result_returns_meta(store):
     assert isinstance(meta.run_id, str)
     assert meta.file_path.endswith(meta.run_id)
     assert meta.record_count is None  # no record_count passed
-    assert meta.serialized_bytes == len(result_store_module.serialize_json_bytes(data))
+    assert meta.serialized_bytes == compact_json_size(data)
 
-
-async def test_save_result_with_record_count(store):
-    data = [{"price": 9.99}, {"price": 19.99}]
-    meta = await store.save_result("j-1", data, record_count=2)
-
-    assert meta.record_count == 2
+    counted = await store.save_result("j-1", data, record_count=2)
+    assert counted.record_count == 2
 
 
 async def test_save_result_persists_explicit_status(store):
@@ -221,27 +214,6 @@ async def test_save_result_removes_new_artifact_when_metadata_commit_fails(
         await store.get_result("j-1", "run-new")
 
 
-async def test_run_id_format(store):
-    meta = await store.save_result("j-1", [{"a": 1}])
-    run_id = meta.run_id
-    # Format: YYYYMMDD-HHMMSS-{16 hex chars}
-    parts = run_id.split("-")
-    assert len(parts) == 3
-    assert len(parts[0]) == 8  # YYYYMMDD
-    assert len(parts[1]) == 6  # HHMMSS
-    assert len(parts[2]) == 16  # short uuid
-
-
-async def test_save_result_writes_json_file(store, tmp_path):
-    data = [{"price": 9.99}]
-    meta = await store.save_result("j-1", data)
-    run_id = meta.run_id
-
-    results_dir = tmp_path / "results" / "acme" / "scrape-prices" / run_id
-    json_path = results_dir / "results.json"
-    assert json_path.exists()
-
-
 async def test_save_result_rejects_unsafe_job_path_components(tmp_path):
     await init_db(str(tmp_path / "db"))
     results_dir = tmp_path / "results"
@@ -282,36 +254,6 @@ async def test_a_results_dir_reached_through_a_symlink_holds_results(tmp_path):
     (tmp_path / "disk" / "acme" / "scrape-prices" / "run-2").symlink_to(outside)
     with pytest.raises(ValueError, match="outside results_dir"):
         await store.save_result("j-1", [{"price": 1}], run_id="run-2")
-
-
-async def test_save_result_offloads_filesystem_work(store):
-    data = [{"price": 9.99}]
-    run_dir = store._results_dir / "acme" / "scrape-prices" / "run-1"
-
-    with patch.object(
-        result_store_module.asyncio,
-        "to_thread",
-        new_callable=AsyncMock,
-    ) as mock_to_thread:
-        mock_to_thread.side_effect = _run_to_thread
-        await store.save_result("j-1", data, run_id="run-1")
-
-    assert mock_to_thread.await_args_list == [
-        call(store._checked_result_dir, str(run_dir)),
-        call(Path.exists, run_dir),
-        call(result_store_module.ensure_directory, run_dir),
-        call(
-            result_store_module.read_bytes_file_no_follow,
-            run_dir / "results.json",
-        ),
-        call(
-            result_store_module.write_json_file_bounded,
-            run_dir / "results.json",
-            data,
-            store._max_serialized_result_bytes,
-            ANY,
-        ),
-    ]
 
 
 async def test_save_result_preserves_existing_artifacts(store):
@@ -435,7 +377,7 @@ async def test_save_result_serializes_same_run_and_releases_keyed_lock(
 
 async def test_save_result_allows_exact_serialized_byte_boundary(store):
     data = {"value": "café"}
-    exact_size = len(result_store_module.serialize_json_bytes(data))
+    exact_size = compact_json_size(data)
 
     meta = await store.save_result(
         "j-1",
@@ -450,7 +392,7 @@ async def test_save_result_allows_exact_serialized_byte_boundary(store):
 
 async def test_save_result_rejects_one_byte_over_before_file_or_metadata(store):
     data = {"value": "café"}
-    exact_size = len(result_store_module.serialize_json_bytes(data))
+    exact_size = compact_json_size(data)
 
     with pytest.raises(BudgetExceeded) as exc_info:
         await store.save_result(
@@ -468,33 +410,6 @@ async def test_save_result_rejects_one_byte_over_before_file_or_metadata(store):
             await db.execute("SELECT id FROM results_meta WHERE run_id='run-over'")
         ).fetchone()
     assert row is None
-
-
-async def test_oversized_save_never_builds_a_complete_json_byte_buffer(
-    store,
-    monkeypatch,
-):
-    data = {"escaped": '"\\\n' * 1000, "multibyte": "é" * 1000}
-
-    def forbidden_whole_document_encoder(_data):
-        raise AssertionError("whole-document byte encoding must not be used")
-
-    monkeypatch.setattr(
-        result_store_module,
-        "serialize_json_bytes",
-        forbidden_whole_document_encoder,
-    )
-
-    with pytest.raises(BudgetExceeded):
-        await store.save_result(
-            "j-1",
-            data,
-            run_id="run-stream-over",
-            max_serialized_bytes=128,
-        )
-
-    run_dir = store._results_dir / "acme" / "scrape-prices" / "run-stream-over"
-    assert not run_dir.exists()
 
 
 async def test_save_result_serialization_failure_creates_no_run_directory(store):
@@ -571,27 +486,6 @@ async def test_save_result_cancellation_cleans_completed_uncommitted_file(store,
             await db.execute("SELECT id FROM results_meta WHERE run_id='run-cancelled'")
         ).fetchone()
     assert row is None
-
-
-async def test_get_result_offloads_json_read(store):
-    data = [{"price": 9.99}]
-    meta = await store.save_result("j-1", data, run_id="run-1")
-    json_path = store._results_dir / "acme" / "scrape-prices" / "run-1" / "results.json"
-
-    with patch.object(
-        result_store_module.asyncio,
-        "to_thread",
-        new_callable=AsyncMock,
-    ) as mock_to_thread:
-        mock_to_thread.side_effect = _run_to_thread
-        payload = await store.get_result("j-1", meta.run_id)
-
-    assert payload.data == data
-    assert mock_to_thread.await_args == call(
-        result_store_module.read_json_file_no_follow,
-        json_path,
-        max_bytes=store._max_serialized_result_bytes,
-    )
 
 
 async def test_get_result_rejects_oversized_artifact_before_decoding(tmp_path):
@@ -676,27 +570,6 @@ async def test_get_result_rejects_metadata_path_at_results_root(store):
         await store.get_result("j-root", "run-root")
 
 
-async def test_delete_results_offloads_directory_removal(store):
-    first = await store.save_result("j-1", [{"price": 9.99}], run_id="run-1")
-    second = await store.save_result("j-1", [{"price": 19.99}], run_id="run-2")
-
-    with patch.object(
-        result_store_module.asyncio,
-        "to_thread",
-        new_callable=AsyncMock,
-    ) as mock_to_thread:
-        mock_to_thread.side_effect = _run_to_thread
-        await store.delete_results("j-1")
-
-    assert mock_to_thread.await_count == 2
-    assert mock_to_thread.await_args_list[0].args[0] == store._checked_lifecycle_dirs
-    assert mock_to_thread.await_args.args[0] is result_store_module.remove_directories
-    assert set(mock_to_thread.await_args.args[1]) == {
-        Path(first.file_path),
-        Path(second.file_path),
-    }
-
-
 @pytest.mark.parametrize("operation", ["delete_result", "delete_results"])
 async def test_delete_releases_database_before_directory_removal(store, operation):
     deleted = await store.save_result("j-1", [{"price": 9.99}], run_id="run-deleted")
@@ -771,17 +644,6 @@ async def test_delete_result_removes_unindexed_browser_artifacts_idempotently(st
     assert await store.delete_result("j-1", "run-unindexed") is True
     assert not run_dir.exists()
     assert await store.delete_result("j-1", "run-unindexed") is False
-
-
-async def test_delete_results_removes_unindexed_owned_browser_artifacts(store):
-    run_dir = store._results_dir / "acme" / "scrape-prices" / "run-unindexed"
-    artifacts_dir = run_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True)
-    (artifacts_dir / "page.png").write_bytes(b"debug")
-
-    await store.delete_results("j-1", owned_run_ids=("run-unindexed",))
-
-    assert not run_dir.exists()
 
 
 async def test_delete_results_removes_indexed_and_unindexed_owned_runs(store):

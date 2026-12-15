@@ -8,7 +8,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -36,7 +36,6 @@ from scrapeyard.config.schema import (
 from scrapeyard.engine import browser_session, pagination, scraper
 from scrapeyard.engine.browser_pool import BrowserPool, activate_browser_pool
 from scrapeyard.engine.browser_session import BrowserSession
-from scrapeyard.engine.rate_limiter import LocalDomainRateLimiter
 from scrapeyard.engine.scrape_models import FetchOutcome, TargetResult
 from scrapeyard.models.job import Job, JobStatus
 from scrapeyard.queue.cancellation import (
@@ -44,10 +43,8 @@ from scrapeyard.queue.cancellation import (
     QueueDeliveryState,
     RunCancellationResult,
 )
-from scrapeyard.queue.worker import scrape_task
-from scrapeyard.runtime import metrics as metrics_module
 from scrapeyard.runtime.health import ProbeResult
-from scrapeyard.runtime.metrics import ACTIVE_WORK, LAST_SUCCESS, OUTPUT_RECORDS, active_target
+from scrapeyard.runtime.metrics import LAST_SUCCESS, OUTPUT_RECORDS
 from scrapeyard.storage import job_rows, job_store as job_store_module, secret_envelope
 from scrapeyard.storage.database import init_db
 from scrapeyard.storage.job_store import SQLiteJobStore
@@ -66,7 +63,7 @@ from scrapeyard.webhook.dispatcher import (
     WebhookDispatchStatus,
 )
 from tests.factories import fetch_webhook_delivery, seed_webhook_delivery
-from tests.unit.worker_helpers import make_job, make_settings_mock, make_target
+from tests.unit.worker_helpers import make_config_mock, make_target, run_scrape_task
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
 
@@ -432,20 +429,28 @@ async def test_migrate_persisted_secrets_skips_aesgcm_decrypt_for_active_key_row
     assert decrypt_calls == 0
 
 
+def _install_reveal_counter(monkeypatch: pytest.MonkeyPatch, *modules: object) -> list[int]:
+    count = [0]
+    real_reveal = secret_envelope.reveal_text
+
+    def counting_reveal(value: str, *, purpose: str) -> str:
+        count[0] += 1
+        return real_reveal(value, purpose=purpose)
+
+    for module in modules:
+        monkeypatch.setattr(module, "reveal_text", counting_reveal)
+    return count
+
+
 async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch):
     await init_db(str(tmp_path / "db"))
     job_store = SQLiteJobStore()
-    result_store = LocalResultStore(
-        str(tmp_path / "results"),
-        lambda jid: job_store.get_job_metadata(jid).then() if False else _lookup_meta(job_store, jid),
-    )
 
-    async def _lookup_meta(store: SQLiteJobStore, jid: str) -> tuple[str, str]:
-        if hasattr(store, "get_job_metadata"):
-            meta = await store.get_job_metadata(jid)
-            return meta.project, meta.name
-        loaded = await store.get_job(jid)
-        return loaded.project, loaded.name
+    async def _lookup_meta(jid: str) -> tuple[str, str]:
+        meta = await job_store.get_job_metadata(jid)
+        return meta.project, meta.name
+
+    result_store = LocalResultStore(str(tmp_path / "results"), _lookup_meta)
 
     cfg = _scheduled_yaml("route-decrypt-test")
     job = Job(
@@ -483,17 +488,9 @@ async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch)
     monkeypatch.setattr(scheduler, "_pool", worker_pool)
     monkeypatch.setattr(scheduler, "_result_store", result_store)
 
-    reveal_calls = 0
-    real_reveal = secret_envelope.reveal_text
-
-    def counting_reveal(value: str, *, purpose: str) -> str:
-        nonlocal reveal_calls
-        reveal_calls += 1
-        return real_reveal(value, purpose=purpose)
-
-    monkeypatch.setattr(secret_envelope, "reveal_text", counting_reveal)
-    monkeypatch.setattr(job_rows, "reveal_text", counting_reveal)
-    monkeypatch.setattr(job_store_module, "reveal_text", counting_reveal)
+    reveal_calls = _install_reveal_counter(
+        monkeypatch, secret_envelope, job_rows, job_store_module
+    )
 
     main_module.app.dependency_overrides[get_job_store] = lambda: job_store
     main_module.app.dependency_overrides[get_result_store] = lambda: result_store
@@ -502,76 +499,20 @@ async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch)
     try:
         transport = ASGITransport(app=main_module.app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            reveal_calls = 0
-            res = await client.get("/results/job-routes-1")
-            assert res.status_code == 200
-            assert reveal_calls == 0
-
-            reveal_calls = 0
-            res = await client.post("/jobs/job-routes-1/pause")
-            assert res.status_code == 200
-            assert reveal_calls == 0
-
-            reveal_calls = 0
-            res = await client.post("/jobs/job-routes-1/resume")
-            assert res.status_code == 200
-            assert reveal_calls == 0
-
-            reveal_calls = 0
-            res = await client.post("/jobs/job-routes-1/trigger")
-            assert res.status_code == 202
-            assert reveal_calls == 1
-
-            reveal_calls = 0
-            res = await client.post("/jobs/job-routes-1/cancel")
-            assert res.status_code == 204
-            assert reveal_calls == 0
-
-            reveal_calls = 0
-            res = await client.delete("/jobs/job-routes-1?delete_results=true")
-            assert res.status_code == 204
-            assert reveal_calls == 0
+            for method, path, status, expected_reveals in (
+                ("GET", "/results/job-routes-1", 200, 0),
+                ("POST", "/jobs/job-routes-1/pause", 200, 0),
+                ("POST", "/jobs/job-routes-1/resume", 200, 0),
+                ("POST", "/jobs/job-routes-1/trigger", 202, 1),
+                ("POST", "/jobs/job-routes-1/cancel", 204, 0),
+                ("DELETE", "/jobs/job-routes-1?delete_results=true", 204, 0),
+            ):
+                reveal_calls[0] = 0
+                res = await client.request(method, path)
+                assert res.status_code == status
+                assert reveal_calls[0] == expected_reveals
     finally:
         main_module.app.dependency_overrides.clear()
-
-
-async def test_get_job_run_state_does_not_redecrypt_cached_runs_on_subsequent_polls(
-    tmp_path, monkeypatch
-):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteJobStore()
-    cfg = _scheduled_yaml("poll-cached")
-    await store.save_job(
-        Job(
-            job_id="job-poll",
-            project="acme",
-            name="poll-cached",
-            status=JobStatus.queued,
-            config_yaml=cfg,
-            current_run_id="run-poll-1",
-            updated_at=NOW,
-        )
-    )
-
-    reveal_calls = 0
-    real_reveal = secret_envelope.reveal_text
-
-    def counting_reveal(value: str, *, purpose: str) -> str:
-        nonlocal reveal_calls
-        reveal_calls += 1
-        return real_reveal(value, purpose=purpose)
-
-    monkeypatch.setattr(job_store_module, "reveal_text", counting_reveal)
-
-    first = await store.get_job_run_state("job-poll", "run-poll-1")
-    assert first is not None and first["name"] == "poll-cached"
-    assert reveal_calls == 1
-
-    second = await store.get_job_run_state("job-poll", "run-poll-1")
-    third = await store.get_job_run_state("job-poll", "run-poll-1")
-    assert second == first
-    assert third == first
-    assert reveal_calls == 1
 
 
 async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, monkeypatch):
@@ -589,15 +530,7 @@ async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, mo
         )
     )
 
-    reveal_calls = 0
-    real_reveal = secret_envelope.reveal_text
-
-    def counting_reveal(value: str, *, purpose: str) -> str:
-        nonlocal reveal_calls
-        reveal_calls += 1
-        return real_reveal(value, purpose=purpose)
-
-    monkeypatch.setattr(job_rows, "reveal_text", counting_reveal)
+    reveal_calls = _install_reveal_counter(monkeypatch, job_rows)
 
     outcome = await store.update_scheduled_job(
         "job-upd",
@@ -610,7 +543,7 @@ async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, mo
         updated_at=NOW,
     )
 
-    assert reveal_calls == 1
+    assert reveal_calls[0] == 1
     assert outcome.current is not None
     assert outcome.current.name == "after"
     assert outcome.current.schedule_cron == "30 10 * * *"
@@ -632,15 +565,7 @@ async def test_wait_for_persisted_job_does_not_decrypt_config(tmp_path, monkeypa
         )
     )
 
-    reveal_calls = 0
-    real_reveal = secret_envelope.reveal_text
-
-    def counting_reveal(value: str, *, purpose: str) -> str:
-        nonlocal reveal_calls
-        reveal_calls += 1
-        return real_reveal(value, purpose=purpose)
-
-    monkeypatch.setattr(job_rows, "reveal_text", counting_reveal)
+    reveal_calls = _install_reveal_counter(monkeypatch, job_rows)
 
     done = await wait_for_persisted_job(
         "job-wait",
@@ -650,7 +575,7 @@ async def test_wait_for_persisted_job_does_not_decrypt_config(tmp_path, monkeypa
     )
 
     assert done is True
-    assert reveal_calls == 0
+    assert reveal_calls[0] == 0
 
 
 async def test_webhook_mark_last_success_only_advances_on_delivered(tmp_path):
@@ -680,7 +605,6 @@ async def test_webhook_mark_last_success_only_advances_on_delivered(tmp_path):
     dispatcher.send_once = AsyncMock(
         return_value=WebhookDispatchResult(
             WebhookDispatchStatus.retryable_failed,
-            1,
             "502",
             WebhookDispatchReason.retryable_http_response,
         )
@@ -693,7 +617,6 @@ async def test_webhook_mark_last_success_only_advances_on_delivered(tmp_path):
     dispatcher.send_once = AsyncMock(
         return_value=WebhookDispatchResult(
             WebhookDispatchStatus.permanent_failed,
-            1,
             "400",
             WebhookDispatchReason.permanent_http_response,
         )
@@ -704,7 +627,7 @@ async def test_webhook_mark_last_success_only_advances_on_delivered(tmp_path):
     assert LAST_SUCCESS.labels("webhook")._value.get() == 0.0
 
     dispatcher.send_once = AsyncMock(
-        return_value=WebhookDispatchResult(WebhookDispatchStatus.delivered, 1)
+        return_value=WebhookDispatchResult(WebhookDispatchStatus.delivered)
     )
     delivery = await fetch_webhook_delivery("d-ok")
     assert delivery is not None
@@ -728,78 +651,67 @@ async def test_webhook_acquire_client_closes_evicted_client_when_factory_fails()
         client_factory=flaky_factory,
         client_cache_max_size=1,
     )
-    client = await dispatcher._acquire_client("host-a.example")
+    client = await dispatcher._client_pool.acquire("host-a.example")
     assert client is first_client
-    await dispatcher._release_client("host-a.example", client)
+    await dispatcher._client_pool.release("host-a.example", client)
 
     with pytest.raises(RuntimeError, match="factory boom"):
-        await dispatcher._acquire_client("host-b.example")
+        await dispatcher._client_pool.acquire("host-b.example")
 
     first_client.aclose.assert_awaited_once()
     await dispatcher.shutdown()
 
 
-async def test_output_records_not_incremented_for_discarded_all_or_nothing_run(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
+@pytest.mark.parametrize(
+    ("fail_strategy", "targets", "results", "saved_record_count", "expected_delta"),
+    [
+        (
+            FailStrategy.all_or_nothing,
+            ["http://a.com", "http://b.com"],
+            [
+                TargetResult(url="http://a.com", status="success", data=[{"title": "A"}, {"title": "B"}]),
+                TargetResult(url="http://b.com", status="failed", errors=["timeout"]),
+            ],
+            0,
+            0,
+        ),
+        (
+            FailStrategy.partial,
+            ["http://a.com"],
+            [
+                TargetResult(url="http://a.com", status="success", data=[{"title": "A"}, {"title": "B"}]),
+            ],
+            2,
+            2,
+        ),
+    ],
+)
+async def test_output_records_tracks_only_durably_persisted_records(
+    fail_strategy: FailStrategy,
+    targets: list[str],
+    results: list[TargetResult],
+    saved_record_count: int,
+    expected_delta: int,
+):
+    result_store = AsyncMock()
     result_store.save_result.return_value = SaveResultMeta(
-        run_id="run-aon",
-        file_path="/tmp/results/run-aon",
-        record_count=0,
+        run_id="run-1",
+        file_path="/tmp/results/run-1",
+        record_count=saved_record_count,
         serialized_bytes=128,
     )
     before = OUTPUT_RECORDS._value.get()
 
-    with (
-        patch("scrapeyard.queue.worker.load_config") as mock_load,
-        patch("scrapeyard.queue.worker.scrape_target") as mock_scrape,
-        patch("scrapeyard.queue.worker.get_settings", return_value=make_settings_mock()),
-    ):
-        cfg = mock_load.return_value
-        cfg.project = "test"
-        cfg.name = "test-job"
-        cfg.resolved_targets.return_value = [
-            make_target("http://a.com"),
-            make_target("http://b.com"),
-        ]
-        cfg.execution.concurrency = 1
-        cfg.execution.deadline_at = None
-        cfg.execution.delay_between = 0
-        cfg.execution.post_target_delay = 0
-        cfg.execution.domain_rate_limit = 0
-        cfg.execution.fail_strategy = FailStrategy.all_or_nothing
-        cfg.adaptive = False
-        cfg.schedule = None
-        cfg.retry = MagicMock()
-        cfg.validation = MagicMock(required_fields=[], min_results=0, on_empty="warn")
-        cfg.output.group_by = "target"
-        cfg.proxy = None
-        cfg.webhook = None
-        mock_scrape.side_effect = [
-            TargetResult(url="http://a.com", status="success", data=[{"title": "A"}, {"title": "B"}]),
-            TargetResult(url="http://b.com", status="failed", errors=["timeout"]),
-        ]
+    await run_scrape_task(
+        make_config_mock(
+            targets=[make_target(url) for url in targets],
+            fail_strategy=fail_strategy,
+        ),
+        results,
+        result_store=result_store,
+    )
 
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert OUTPUT_RECORDS._value.get() == before
-
-
-def test_active_target_uses_gauge_inc_dec_without_shadow_counter():
-    assert not hasattr(metrics_module, "_active_targets")
-    ACTIVE_WORK.labels("targets").set(3)
-    with active_target():
-        assert ACTIVE_WORK.labels("targets")._value.get() == 4.0
-    assert ACTIVE_WORK.labels("targets")._value.get() == 3.0
-    ACTIVE_WORK.labels("targets").set(0)
+    assert OUTPUT_RECORDS._value.get() == before + expected_delta
 
 
 async def test_pagination_records_pre_redirect_next_url_and_offloads_fingerprint(monkeypatch):
@@ -985,70 +897,16 @@ async def test_webhook_acquire_client_closes_evicted_client_when_uniqueness_fail
         client_factory=lambda: next(returns),
         client_cache_max_size=2,
     )
-    c1 = await dispatcher._acquire_client("host-a.example")
-    c2 = await dispatcher._acquire_client("host-b.example")
-    await dispatcher._release_client("host-a.example", c1)
+    c1 = await dispatcher._client_pool.acquire("host-a.example")
+    c2 = await dispatcher._client_pool.acquire("host-b.example")
+    await dispatcher._client_pool.release("host-a.example", c1)
 
     with pytest.raises(RuntimeError, match="distinct client"):
-        await dispatcher._acquire_client("host-c.example")
+        await dispatcher._client_pool.acquire("host-c.example")
 
     first_client.aclose.assert_awaited_once()
-    await dispatcher._release_client("host-b.example", c2)
+    await dispatcher._client_pool.release("host-b.example", c2)
     await dispatcher.shutdown()
-
-
-async def test_output_records_increments_on_durable_persistence(mock_stores):
-    job_store, result_store, error_store, circuit_breaker = mock_stores
-    job_store.get_job = AsyncMock(return_value=make_job())
-    result_store.save_result.return_value = SaveResultMeta(
-        run_id="run-ok",
-        file_path="/tmp/results/run-ok",
-        record_count=2,
-        serialized_bytes=128,
-    )
-    before = OUTPUT_RECORDS._value.get()
-
-    with (
-        patch("scrapeyard.queue.worker.load_config") as mock_load,
-        patch(
-            "scrapeyard.queue.worker.scrape_target",
-            return_value=TargetResult(
-                url="http://a.com",
-                status="success",
-                data=[{"title": "A"}, {"title": "B"}],
-            ),
-        ),
-        patch("scrapeyard.queue.worker.get_settings", return_value=make_settings_mock()),
-    ):
-        cfg = mock_load.return_value
-        cfg.project = "test"
-        cfg.name = "test-job"
-        cfg.resolved_targets.return_value = [make_target("http://a.com")]
-        cfg.execution.concurrency = 1
-        cfg.execution.deadline_at = None
-        cfg.execution.delay_between = 0
-        cfg.execution.post_target_delay = 0
-        cfg.execution.domain_rate_limit = 0
-        cfg.execution.fail_strategy = FailStrategy.partial
-        cfg.adaptive = False
-        cfg.schedule = None
-        cfg.retry = MagicMock()
-        cfg.validation = MagicMock(required_fields=[], min_results=0, on_empty="warn")
-        cfg.output.group_by = "target"
-        cfg.proxy = None
-        cfg.webhook = None
-
-        await scrape_task(
-            "job-1",
-            "yaml",
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            circuit_breaker=circuit_breaker,
-            rate_limiter=LocalDomainRateLimiter(),
-        )
-
-    assert OUTPUT_RECORDS._value.get() == before + 2
 
 
 async def test_readiness_probe_executor_shuts_down_and_recreates():

@@ -222,7 +222,7 @@ execution:
 
     with patch("scrapeyard.queue.worker.scrape_target", block_target), patch(
         "scrapeyard.queue.worker.get_settings",
-        return_value=_settings(tmp_path, run_max_duration_seconds=0.2),
+        return_value=_settings(tmp_path, run_max_duration_seconds=0.05),
     ), patch.object(RunBudget, "from_settings", frozen_budget):
         await scrape_task(
             "job-budget",
@@ -251,7 +251,7 @@ execution:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remaining", [-60, 0.25, 86_400])
+@pytest.mark.parametrize("remaining", [-60, 0.05, 86_400])
 async def test_submitted_deadline_counts_queue_wait_and_cannot_restart_clock(tmp_path, remaining):
     now = datetime.now(timezone.utc)
     job_store, result_store, error_store = _stores("run-expiring")
@@ -268,12 +268,12 @@ execution:
 """
 
     async def block_target(*_args, budget, **_kwargs):
-        assert budget.max_duration_seconds <= min(0.5, max(0, remaining))
+        assert budget.max_duration_seconds <= min(0.1, max(0, remaining))
         target_started.set()
         await asyncio.Event().wait()
 
     with patch("scrapeyard.queue.worker.scrape_target", block_target), patch(
-        "scrapeyard.queue.worker.get_settings", return_value=_settings(tmp_path, run_max_duration_seconds=0.5),
+        "scrapeyard.queue.worker.get_settings", return_value=_settings(tmp_path, run_max_duration_seconds=0.1),
     ), patch("scrapeyard.queue.worker.utc_now", return_value=now):
         await scrape_task(
             "job-budget", config, run_id="run-expiring", job_store=job_store,

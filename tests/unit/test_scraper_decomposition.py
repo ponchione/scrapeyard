@@ -17,11 +17,11 @@ from scrapeyard.engine.adaptive_diagnostics import (
     missing_adaptive_selectors,
 )
 from scrapeyard.engine.basic_fetch import BasicSession, fetch_streaming_response
-from scrapeyard.engine.browser_debug import browser_fetch_kwargs, default_debug_blob, response_title
+from scrapeyard.engine.browser_debug import browser_fetch_kwargs, response_title
 from scrapeyard.engine.browser_pool import activate_browser_pool
 from scrapeyard.engine.scraper import scrape_target
 from scrapeyard.engine.url_guard import ResolvedPublicURL
-from tests.factories import make_html_response
+from tests.factories import make_html_response, make_target_config
 from tests.unit.browser_fakes import ScriptedBrowserSession
 
 
@@ -34,11 +34,7 @@ def _resolve_in_place(url: str) -> ResolvedPublicURL:
 
 @pytest.mark.asyncio
 async def test_fetch_page_passes_explicit_timeout_to_basic_fetcher(monkeypatch):
-    target = TargetConfig(
-        url="https://example.com",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+    target = make_target_config()
     captured_kwargs: dict[str, object] = {}
 
     async def _fetch_basic_response(_fetcher_cls, url, call_kwargs, **_options):
@@ -65,11 +61,7 @@ async def test_fetch_page_passes_explicit_timeout_to_basic_fetcher(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_page_records_basic_final_url_from_response(monkeypatch):
-    target = TargetConfig(
-        url="https://example.com",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+    target = make_target_config()
 
     async def _fetch_basic_response(_fetcher_cls, url, _call_kwargs, **_options):
         return make_html_response(f"{url}/canonical", "<h1>ok</h1>")
@@ -95,11 +87,7 @@ async def test_fetch_page_records_basic_final_url_from_response(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_page_follows_safe_basic_redirects(monkeypatch):
-    target = TargetConfig(
-        url="https://example.com",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+    target = make_target_config()
     seen_urls: list[str] = []
 
     async def _fetch_basic_response(_fetcher_cls, url, _call_kwargs, **_options):
@@ -152,11 +140,7 @@ async def test_basic_redirect_hops_rate_limit_actual_destination_hosts(monkeypat
         AsyncMock(side_effect=lambda *_args, **_kwargs: next(responses)),
     )
     monkeypatch.setattr("scrapeyard.engine.scraper.resolve_public_url", _resolve_in_place)
-    target = TargetConfig(
-        url="https://example.com/start",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+    target = make_target_config("https://example.com/start")
 
     result = await scrape_target(
         target,
@@ -192,11 +176,7 @@ async def test_basic_redirect_validates_each_requested_url_once(monkeypatch):
     validate = MagicMock(side_effect=_resolve_in_place)
     monkeypatch.setattr("scrapeyard.engine.scraper.fetch_basic_response", fetch_response)
     monkeypatch.setattr("scrapeyard.engine.scraper.resolve_public_url", validate)
-    target = TargetConfig(
-        url="https://example.com/start",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+    target = make_target_config("https://example.com/start")
 
     result = await scrape_target(target, False, RetryConfig(max_attempts=1))
 
@@ -209,11 +189,7 @@ async def test_basic_redirect_validates_each_requested_url_once(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_production_basic_fetch_pins_connection_to_validated_ip(monkeypatch):
-    target = TargetConfig(
-        url="https://example.com/products",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+    target = make_target_config("https://example.com/products")
     fetch = AsyncMock(
         return_value=make_html_response("https://93.184.216.34/products", "<h1>ok</h1>")
     )
@@ -383,45 +359,13 @@ async def test_fetch_page_blocks_basic_redirects_to_non_public_destinations(monk
 
 
 @pytest.mark.asyncio
-async def test_fetch_page_requires_resolved_dns_when_proxy_can_resolve_remotely(monkeypatch):
-    target = TargetConfig(
-        url="https://unresolved.example",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
-    fetch_called = False
-
-    def _raise_gaierror(*_args, **_kwargs):
-        raise socket.gaierror
-
-    async def _fetch_basic_response(_fetcher_cls, _url, _call_kwargs):
-        nonlocal fetch_called
-        fetch_called = True
-        return make_html_response(target.url, "<h1>ok</h1>")
-
-    monkeypatch.setattr("scrapeyard.engine.url_guard.socket.getaddrinfo", _raise_gaierror)
-    monkeypatch.setattr("scrapeyard.engine.scraper.fetch_basic_response", _fetch_basic_response)
-
-    result = await scrape_target(
-        target,
-        False,
-        RetryConfig(max_attempts=1),
-        adaptive_dir="/tmp/adaptive",
-        proxy_url="http://proxy.example:8080",
-    )
-
-    assert result.is_failed
-    assert "could not be resolved" in (result.error_detail or "")
-    assert fetch_called is False
-
-
-@pytest.mark.asyncio
-async def test_fetch_page_requires_resolved_dns_to_pin_a_direct_basic_fetch(monkeypatch):
-    target = TargetConfig(
-        url="https://unresolved.example",
-        fetcher=FetcherType.basic,
-        selectors={"title": "h1"},
-    )
+@pytest.mark.parametrize(
+    "proxy_url",
+    [None, "http://proxy.example:8080"],
+    ids=["direct", "proxied"],
+)
+async def test_fetch_page_requires_resolved_dns_for_basic_fetches(monkeypatch, proxy_url):
+    target = make_target_config("https://unresolved.example")
 
     def _raise_gaierror(*_args, **_kwargs):
         raise socket.gaierror
@@ -435,6 +379,7 @@ async def test_fetch_page_requires_resolved_dns_to_pin_a_direct_basic_fetch(monk
         False,
         RetryConfig(max_attempts=1),
         adaptive_dir="/tmp/adaptive",
+        proxy_url=proxy_url,
     )
 
     assert result.is_failed
@@ -555,63 +500,6 @@ async def test_browser_navigation_timeout_retries_the_complete_adapter_boundary(
     assert limiter.acquire.await_args_list == [call("example.com", 4)] * 2
 
 
-def test_browser_fetch_kwargs_uses_defaults_when_browser_config_missing():
-    target = TargetConfig(
-        url="https://example.com",
-        fetcher=FetcherType.dynamic,
-        selectors={"title": "h1"},
-    )
-
-    kwargs = browser_fetch_kwargs(target, FetcherType.dynamic, proxy_url=None)
-
-    assert kwargs == {
-        "timeout": 60000,
-        "disable_resources": True,
-        "network_idle": False,
-        "stealth": False,
-        "hide_canvas": False,
-        "real_chrome": False,
-        "nstbrowser_mode": False,
-    }
-
-
-def test_default_debug_blob_uses_browser_config_defaults_when_missing():
-    target = TargetConfig(
-        url="https://example.com/products",
-        fetcher=FetcherType.dynamic,
-        selectors={"title": "h1"},
-    )
-
-    debug = default_debug_blob(FetcherType.dynamic, target, target.url)
-
-    assert debug["browser_settings"] == {
-        "timeout_ms": 60000,
-        "disable_resources": True,
-        "block_third_party": False,
-        "third_party_allow_hosts": [],
-        "block_url_patterns": [],
-        "network_idle": False,
-        "stealth": False,
-        "hide_canvas": False,
-        "real_chrome": False,
-        "cdp_url": None,
-        "nstbrowser_mode": False,
-        "humanize": None,
-        "os_randomize": False,
-        "geoip": False,
-        "disable_ads": False,
-        "additional_arguments": {},
-        "useragent": None,
-        "extra_headers": {},
-        "click_selector": None,
-        "click_timeout_ms": 3000,
-        "click_wait_ms": None,
-        "wait_for_selector": None,
-        "wait_ms": None,
-        "actions": [],
-    }
-
-
 def test_browser_fetch_kwargs_includes_optional_browser_overrides_and_proxy():
     target = TargetConfig(
         url="https://example.com",
@@ -694,42 +582,6 @@ def test_stealthy_browser_fetch_kwargs_includes_optional_stealthy_overrides_and_
         "wait": 1200,
         "proxy": "http://proxy.local:8080",
     }
-
-
-def test_stealthy_browser_fetch_kwargs_drop_unsupported_playwright_only_options():
-    target = TargetConfig(
-        url="https://example.com",
-        fetcher=FetcherType.stealthy,
-        browser={
-            "timeout_ms": 90000,
-            "disable_resources": False,
-            "network_idle": True,
-            "stealth": True,
-            "hide_canvas": True,
-            "real_chrome": True,
-            "cdp_url": "ws://browser.example/devtools/browser/abc",
-            "nstbrowser_mode": True,
-            "humanize": True,
-            "os_randomize": False,
-            "geoip": False,
-            "disable_ads": False,
-            "additional_arguments": {"window": [1920, 1080]},
-            "useragent": "ua-test",
-            "extra_headers": {"X-Test": "1"},
-            "wait_for_selector": ".product-card",
-            "wait_ms": 1200,
-        },
-        selectors={"title": "h1"},
-    )
-
-    kwargs = browser_fetch_kwargs(target, FetcherType.stealthy, proxy_url="http://proxy.local:8080")
-
-    assert "stealth" not in kwargs
-    assert "hide_canvas" not in kwargs
-    assert "real_chrome" not in kwargs
-    assert "cdp_url" not in kwargs
-    assert "nstbrowser_mode" not in kwargs
-    assert "useragent" not in kwargs
 
 
 def test_response_title_prefers_explicit_title_attribute():

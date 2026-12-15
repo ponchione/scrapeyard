@@ -262,27 +262,42 @@ def _assert_old_policy_active(state_dir: Path) -> None:
         assert established < rejected
 
 
-# Twelve installer runs, each spawning dozens of shim processes: about 22
-# seconds on an idle machine, and past the default 60 when the test suite
-# runs one worker per CPU beside it.
+@pytest.fixture(scope="module")
+def _baseline_install(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    root = tmp_path_factory.mktemp("egress-policy-baseline")
+    installer = _installer(root)
+    bin_dir = _shim_bin(root)
+    baseline = root / "baseline"
+    baseline.mkdir()
+    assert _run(installer, _environment(bin_dir, baseline)).returncode == 0
+    _assert_old_policy_active(baseline)
+    for name in ("mutation-count", "mutations.log"):
+        (baseline / name).unlink(missing_ok=True)
+    return bin_dir, baseline
+
+
+@pytest.fixture(scope="module")
+def _reinstall_baseline(
+    tmp_path_factory: pytest.TempPathFactory,
+    _baseline_install: tuple[Path, Path],
+) -> tuple[Path, Path, list[str]]:
+    bin_dir, baseline = _baseline_install
+    root = tmp_path_factory.mktemp("egress-policy-reinstall")
+    installer = _installer(root)
+    completed = root / "completed"
+    shutil.copytree(baseline, completed)
+    assert _run(installer, _environment(bin_dir, completed)).returncode == 0
+    log_rows = (completed / "mutations.log").read_text().splitlines()
+    return bin_dir, baseline, log_rows
+
+
 @pytest.mark.timeout(180)
 def test_policy_replacement_restores_prior_deny_path_at_every_mutation_stage(
-    tmp_path: Path,
+    tmp_path: Path, _reinstall_baseline: tuple[Path, Path, list[str]]
 ) -> None:
-    installer = _installer(tmp_path)
-    bin_dir = _shim_bin(tmp_path)
-    baseline = tmp_path / "baseline"
-    baseline.mkdir()
-    baseline_env = _environment(bin_dir, baseline)
-    assert _run(installer, baseline_env).returncode == 0
-    _assert_old_policy_active(baseline)
-
-    successful = tmp_path / "successful"
-    shutil.copytree(baseline, successful)
-    for name in ("mutation-count", "mutations.log"):
-        (successful / name).unlink(missing_ok=True)
-    assert _run(installer, _environment(bin_dir, successful)).returncode == 0
-    log_rows = (successful / "mutations.log").read_text().splitlines()
+    bin_dir, baseline, log_rows = _reinstall_baseline
 
     def mutation_index(tool: str, fragment: str, *, last: bool = False) -> int:
         matches = [
@@ -305,19 +320,25 @@ def test_policy_replacement_restores_prior_deny_path_at_every_mutation_stage(
         mutation_index("ip6tables", "-D DOCKER-USER"),
     }
 
-    def fail_at(failure_point: int) -> tuple[Path, subprocess.CompletedProcess[str]]:
-        state_dir = tmp_path / f"failure-{failure_point}"
+    def prepare_case(failure_point: int) -> tuple[Path, Path, dict[str, str]]:
+        case_dir = tmp_path / f"failure-{failure_point}"
+        case_dir.mkdir()
+        case_installer = _installer(case_dir)
+        state_dir = case_dir / "state"
         shutil.copytree(baseline, state_dir)
-        for name in ("mutation-count", "mutations.log"):
-            (state_dir / name).unlink(missing_ok=True)
         env = _environment(bin_dir, state_dir)
         env["FAIL_AT"] = str(failure_point)
-        return state_dir, _run(installer, env)
+        return state_dir, case_installer, env
 
-    # Each failure point uses its own state directory, and every installer run
-    # spawns dozens of shim processes, so run them concurrently.
+    prepared_cases = [prepare_case(fp) for fp in sorted(failure_points)]
+
+    def fail_at(case: tuple[Path, Path, dict[str, str]]) -> tuple[Path, subprocess.CompletedProcess[str]]:
+        state_dir, case_installer, env = case
+        return state_dir, _run(case_installer, env)
+
+    # Each failure point gets its own lock and state directory so all ten run concurrently.
     with ThreadPoolExecutor() as pool:
-        outcomes = list(pool.map(fail_at, sorted(failure_points)))
+        outcomes = list(pool.map(fail_at, prepared_cases))
 
     for state_dir, result in outcomes:
         assert result.returncode != 0
@@ -330,22 +351,22 @@ def test_policy_replacement_restores_prior_deny_path_at_every_mutation_stage(
     [("iptables", "SIGTERM", 143), ("ip6tables", "SIGINT", 130), ("iptables", "SIGHUP", 129)],
 )
 def test_a_stop_just_after_the_switch_insert_restores_one_jump_and_fails(
-    tmp_path: Path, tool: str, signal_name: str, status: int
+    tmp_path: Path,
+    _reinstall_baseline: tuple[Path, Path, list[str]],
+    tool: str,
+    signal_name: str,
+    status: int,
 ) -> None:
-    installer, state_dir, env = _fresh_install(tmp_path)
-    assert _run(installer, env).returncode == 0
-    (state_dir / "mutations.log").unlink()
-    (state_dir / "mutation-count").unlink()
-    baseline = tmp_path / "baseline"
-    shutil.copytree(state_dir, baseline)
-    assert _run(installer, env).returncode == 0
+    bin_dir, baseline, log_rows = _reinstall_baseline
+    installer = _installer(tmp_path)
+    state_dir = tmp_path / "state"
+    shutil.copytree(baseline, state_dir)
+    env = _environment(bin_dir, state_dir)
     insert = next(
         int(row.split("\t", 1)[0])
-        for row in (state_dir / "mutations.log").read_text().splitlines()
+        for row in log_rows
         if f"\t{tool}\t-I DOCKER-USER" in row
     )
-    shutil.rmtree(state_dir)
-    shutil.copytree(baseline, state_dir)
 
     result = _run(
         installer,
@@ -565,12 +586,11 @@ def _host_rules(state_dir: Path, tool: str = "iptables") -> tuple[list[list[str]
     return state["input"], chains
 
 
-def test_install_refuses_the_application_s_connections_to_the_host_itself(tmp_path: Path) -> None:
-    installer, state_dir, env = _fresh_install(tmp_path)
+def test_install_refuses_the_application_s_connections_to_the_host_itself(
+    tmp_path: Path, _baseline_install: tuple[Path, Path]
+) -> None:
+    installer, env, state_dir = _from_baseline(tmp_path, _baseline_install)
 
-    result = _run(installer, env)
-
-    assert result.returncode == 0, result.stderr
     for tool, source in (("iptables", "172.30.0.250"), ("ip6tables", "2001:db8::250")):
         jumps, chains = _host_rules(state_dir, tool)
         # Input to the host from the deployment bridge passes the host chain.
@@ -623,24 +643,14 @@ def test_host_rules_follow_a_recreated_deployment_bridge(tmp_path: Path) -> None
     "failing", ["-N SY-HOST-test-B", "-A SY-HOST-test-B", "-I INPUT", "-D INPUT"]
 )
 def test_a_failure_in_the_host_rules_leaves_the_forwarded_policy_as_it_was(
-    tmp_path: Path, failing: str
+    tmp_path: Path, _reinstall_baseline: tuple[Path, Path, list[str]], failing: str
 ) -> None:
+    bin_dir, baseline, log_rows = _reinstall_baseline
     installer = _installer(tmp_path)
-    bin_dir = _shim_bin(tmp_path)
-    baseline = tmp_path / "baseline"
-    baseline.mkdir()
-    assert _run(installer, _environment(bin_dir, baseline)).returncode == 0
-    for name in ("mutation-count", "mutations.log"):
-        (baseline / name).unlink(missing_ok=True)
     before = json.loads((baseline / "iptables.json").read_text())
-
-    # Find where a reinstall makes this change, then fail a second reinstall there.
-    completed = tmp_path / "completed"
-    shutil.copytree(baseline, completed)
-    assert _run(installer, _environment(bin_dir, completed)).returncode == 0
     failure_point = next(
         int(row.split("\t", 1)[0])
-        for row in (completed / "mutations.log").read_text().splitlines()
+        for row in log_rows
         if "\tiptables\t" in row and failing in row
     )
     state_dir = tmp_path / "failed"
@@ -670,9 +680,10 @@ def test_a_failure_in_the_host_rules_leaves_the_forwarded_policy_as_it_was(
     assert list(chains) == [jumps[0][1]]
 
 
-def test_remove_takes_the_host_rules_away_with_the_forwarded_policy(tmp_path: Path) -> None:
-    installer, state_dir, env = _fresh_install(tmp_path)
-    assert _run(installer, env).returncode == 0
+def test_remove_takes_the_host_rules_away_with_the_forwarded_policy(
+    tmp_path: Path, _baseline_install: tuple[Path, Path]
+) -> None:
+    installer, env, state_dir = _from_baseline(tmp_path, _baseline_install)
 
     result = subprocess.run(
         [os.fspath(installer), "remove"], env=env, capture_output=True, text=True, check=False
@@ -685,13 +696,14 @@ def test_remove_takes_the_host_rules_away_with_the_forwarded_policy(tmp_path: Pa
         assert set(state["chains"]) == {"DOCKER-USER"}
 
 
-def _installed(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
+def _from_baseline(
+    tmp_path: Path, baseline_fixture: tuple[Path, Path]
+) -> tuple[Path, dict[str, str], Path]:
+    bin_dir, baseline = baseline_fixture
     installer = _installer(tmp_path)
     state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    env = _environment(_shim_bin(tmp_path), state_dir)
-    assert _run(installer, env).returncode == 0
-    return installer, env, state_dir
+    shutil.copytree(baseline, state_dir)
+    return installer, _environment(bin_dir, state_dir), state_dir
 
 
 def _edit(state_dir: Path, tool: str, change) -> None:
@@ -701,8 +713,10 @@ def _edit(state_dir: Path, tool: str, change) -> None:
     path.write_text(json.dumps(state, sort_keys=True))
 
 
-def test_check_finds_an_installed_policy_in_place_and_changes_nothing(tmp_path: Path) -> None:
-    installer, env, state_dir = _installed(tmp_path)
+def test_check_finds_an_installed_policy_in_place_and_changes_nothing(
+    tmp_path: Path, _baseline_install: tuple[Path, Path]
+) -> None:
+    installer, env, state_dir = _from_baseline(tmp_path, _baseline_install)
     before = {path.name: path.read_bytes() for path in state_dir.iterdir()}
 
     result = _run(installer, env, "check")
@@ -739,9 +753,9 @@ def test_check_finds_an_installed_policy_in_place_and_changes_nothing(tmp_path: 
     ],
 )
 def test_check_names_what_is_missing_and_install_puts_it_back(
-    tmp_path: Path, tool: str, removal, named: str
+    tmp_path: Path, _baseline_install: tuple[Path, Path], tool: str, removal, named: str
 ) -> None:
-    installer, env, state_dir = _installed(tmp_path)
+    installer, env, state_dir = _from_baseline(tmp_path, _baseline_install)
     _edit(state_dir, tool, removal)
     damaged = {path.name: path.read_bytes() for path in state_dir.iterdir()}
 
@@ -755,8 +769,10 @@ def test_check_names_what_is_missing_and_install_puts_it_back(
     assert _run(installer, env, "check").returncode == (1 if "FORWARD" in named else 0)
 
 
-def test_check_reports_a_bridge_hook_that_was_switched_off(tmp_path: Path) -> None:
-    installer, env, _state_dir = _installed(tmp_path)
+def test_check_reports_a_bridge_hook_that_was_switched_off(
+    tmp_path: Path, _baseline_install: tuple[Path, Path]
+) -> None:
+    installer, env, _state_dir = _from_baseline(tmp_path, _baseline_install)
     _bridge_netfilter(tmp_path, iptables="0", ip6tables="1")
 
     result = _run(installer, env, "check")
@@ -767,8 +783,10 @@ def test_check_reports_a_bridge_hook_that_was_switched_off(tmp_path: Path) -> No
     assert (tmp_path / "bridge" / "bridge-nf-call-iptables").read_text().strip() == "0"
 
 
-def test_check_answers_one_for_jumps_an_install_would_refuse_too(tmp_path: Path) -> None:
-    installer, env, state_dir = _installed(tmp_path)
+def test_check_answers_one_for_jumps_an_install_would_refuse_too(
+    tmp_path: Path, _baseline_install: tuple[Path, Path]
+) -> None:
+    installer, env, state_dir = _from_baseline(tmp_path, _baseline_install)
     # A second policy chain is jumped to: nobody can say which one filters.
     _edit(
         state_dir,
@@ -788,7 +806,7 @@ def test_check_answers_one_for_jumps_an_install_would_refuse_too(tmp_path: Path)
 
 
 def test_an_action_the_installer_does_not_know_is_a_usage_error(tmp_path: Path) -> None:
-    installer, env, state_dir = _installed(tmp_path)
+    installer, _state_dir, env = _fresh_install(tmp_path)
 
     result = _run(installer, env, "verify")
 

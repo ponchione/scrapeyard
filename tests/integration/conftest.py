@@ -29,6 +29,7 @@ from scrapeyard.queue.cancellation import (
 )
 from scrapeyard.queue.worker import scrape_task
 from scrapeyard.storage.database import close_db, init_db
+from scrapeyard.storage.types import RunOwnershipError
 
 
 class _FakeQueuedJob:
@@ -93,16 +94,22 @@ async def test_app(monkeypatch):
 
     async def _fake_enqueue(
         job_id: str,
-        config_yaml: str,
         priority: str = "normal",
-        needs_browser: bool = False,
         *,
         run_id: str | None = None,
         trigger: str = "adhoc",
     ) -> _FakeQueuedJob:
-        del priority, needs_browser
-        task = asyncio.create_task(
-            scrape_task(
+        del priority
+
+        async def _run() -> None:
+            if run_id is not None:
+                try:
+                    config_yaml = await job_store.get_queued_run_config(job_id, run_id)
+                except RunOwnershipError:
+                    return
+            else:
+                config_yaml = (await job_store.get_job(job_id)).config_yaml
+            await scrape_task(
                 job_id,
                 config_yaml,
                 run_id=run_id,
@@ -115,7 +122,8 @@ async def test_app(monkeypatch):
                 browser_limiter=pool.browser_limiter,
                 webhook_dispatcher=webhook_dispatcher,
             )
-        )
+
+        task = asyncio.create_task(_run())
         background_tasks.add(task)
         if run_id is not None:
             tasks_by_run_id[run_id] = task

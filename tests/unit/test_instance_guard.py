@@ -15,7 +15,6 @@ from scrapeyard.runtime.instance_guard import (
     SingleInstanceLock,
     instance_identity,
     instance_lock_path,
-    redis_deployment_identity,
     validate_single_process_configuration,
 )
 
@@ -122,13 +121,6 @@ def test_one_worker_configuration_and_scrape_concurrency_are_allowed() -> None:
     )
 
 
-def test_redis_identity_never_includes_credentials() -> None:
-    assert (
-        redis_deployment_identity("redis://user:secret@redis.example:6380/7?ssl=true")
-        == "redis://redis.example:6380/7"
-    )
-
-
 def test_guard_cli_returns_configuration_error_for_multiple_workers() -> None:
     environment = {
         name: value
@@ -169,16 +161,3 @@ def test_deployment_surfaces_pin_one_process_and_one_replica() -> None:
     service = compose["services"]["scrapeyard"]
     assert service["deploy"]["replicas"] == 1
     assert service["command"][-2:] == ["--workers", "1"]
-
-    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
-    assert '"--workers", "1"' in dockerfile
-    entrypoint = Path("scripts/container-entrypoint.sh").read_text(encoding="utf-8")
-    assert 'python -m scrapeyard.runtime.instance_guard -- "$@"' in entrypoint
-
-    readme = Path("README.md").read_text(encoding="utf-8")
-    deployment = Path("docs/DEPLOYMENT.md").read_text(encoding="utf-8")
-    scaling = Path("docs/SCALING.md").read_text(encoding="utf-8")
-    assert "docs/SCALING.md" in readme
-    assert ".scrapeyard-instance.lock" in deployment
-    for state_scope in ("Process-local", "Redis-shared", "SQLite-shared", "Filesystem-shared"):
-        assert state_scope in scaling

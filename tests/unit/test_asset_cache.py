@@ -134,41 +134,28 @@ async def test_the_cache_is_bounded_per_entry_and_in_total() -> None:
     assert cache.lookup(SITE, script("c")) is not None
 
 
-async def test_urls_and_headers_count_toward_the_bound() -> None:
+@pytest.mark.parametrize(
+    ("url_suffix", "headers"),
+    [
+        pytest.param(f"?{'q' * 50_000}", {"x-pad": "p" * 100_000}, id="large-url-and-header"),
+        pytest.param("", {f"x{index}": "1" for index in range(1000)}, id="many-short-headers"),
+        pytest.param("", {"x-pad": "\U0001f600" * 50_000}, id="wide-character-header"),
+    ],
+)
+async def test_urls_and_headers_count_toward_memory_bound(
+    url_suffix: str,
+    headers: dict[str, str],
+) -> None:
     cache = AssetCache(max_bytes=1024 * 1024)
     scripts = [
-        _request(f"https://www.example.test/{index}.js?{'q' * 50_000}") for index in range(100)
+        _request(f"https://www.example.test/{index}.js{url_suffix}") for index in range(100)
     ]
-    for script in scripts:
-        await cache.store(SITE, _response(b"", headers={"x-pad": "p" * 100_000}, request=script))
-
-    # Empty bodies counted nothing, so all 100 (15 MB) were kept.
-    kept = [script for script in scripts if cache.lookup(SITE, script) is not None]
-    assert 0 < len(kept) < 10
-    assert cache.size <= 1024 * 1024
-
-
-async def test_many_short_headers_count_what_they_hold() -> None:
-    cache = AssetCache(max_bytes=1024 * 1024)
-    scripts = [_request(f"https://www.example.test/{index}.js") for index in range(100)]
-    headers = {f"x{index}": "1" for index in range(1000)}
     for script in scripts:
         await cache.store(SITE, _response(b"", headers=headers, request=script))
 
-    # Counted by their length alone, all 100 entries fit in 1 MiB.
     kept = [script for script in scripts if cache.lookup(SITE, script) is not None]
     assert 0 < len(kept) < 10
-
-
-async def test_a_header_of_wide_characters_counts_four_bytes_a_character() -> None:
-    cache = AssetCache(max_bytes=1024 * 1024)
-    scripts = [_request(f"https://www.example.test/{index}.js") for index in range(100)]
-    for script in scripts:
-        await cache.store(SITE, _response(b"", headers={"x-pad": "\U0001f600" * 50_000}, request=script))
-
-    # Counted by its length, each such entry was a quarter of its 200 KB.
-    kept = [script for script in scripts if cache.lookup(SITE, script) is not None]
-    assert 0 < len(kept) < 10
+    assert cache.size <= 1024 * 1024
 
 
 async def test_a_response_whose_body_is_gone_is_skipped() -> None:

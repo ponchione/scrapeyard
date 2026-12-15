@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from scrapeyard.config.schema import WebhookConfig, WebhookStatus
 from scrapeyard.models.job import JobStatus
 from scrapeyard.webhook.payload import (
@@ -47,33 +49,22 @@ def test_deterministic_delivery_id_distinguishes_runs_and_events():
 
 
 class TestShouldFire:
-    def test_complete_in_default_on_list(self):
-        config = WebhookConfig(url="https://example.com/hook")
-        assert should_fire(config, JobStatus.complete) is True
-
-    def test_partial_in_default_on_list(self):
-        config = WebhookConfig(url="https://example.com/hook")
-        assert should_fire(config, JobStatus.partial) is True
-
-    def test_failed_not_in_default_on_list(self):
-        config = WebhookConfig(url="https://example.com/hook")
-        assert should_fire(config, JobStatus.failed) is False
-
-    def test_custom_on_list(self):
-        config = WebhookConfig(
-            url="https://example.com/hook",
-            on=[WebhookStatus.failed],
-        )
-        assert should_fire(config, JobStatus.failed) is True
-        assert should_fire(config, JobStatus.complete) is False
-
-    def test_non_terminal_status_never_fires(self):
-        config = WebhookConfig(
-            url="https://example.com/hook",
-            on=[WebhookStatus.complete, WebhookStatus.partial, WebhookStatus.failed],
-        )
-        assert should_fire(config, JobStatus.queued) is False
-        assert should_fire(config, JobStatus.running) is False
+    @pytest.mark.parametrize(
+        ("on", "status", "expected"),
+        [
+            (None, JobStatus.complete, True),
+            (None, JobStatus.partial, True),
+            (None, JobStatus.failed, False),
+            ([WebhookStatus.failed], JobStatus.failed, True),
+            ([WebhookStatus.failed], JobStatus.complete, False),
+            ([WebhookStatus.complete, WebhookStatus.partial, WebhookStatus.failed], JobStatus.queued, False),
+            ([WebhookStatus.complete, WebhookStatus.partial, WebhookStatus.failed], JobStatus.running, False),
+        ],
+    )
+    def test_should_fire_filters_by_configured_terminal_statuses(self, on, status, expected):
+        kwargs = {} if on is None else {"on": on}
+        config = WebhookConfig(url="https://example.com/hook", **kwargs)
+        assert should_fire(config, status) is expected
 
 
 class TestBuildWebhookPayload:

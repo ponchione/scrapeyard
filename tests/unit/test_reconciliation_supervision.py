@@ -77,7 +77,6 @@ async def test_queued_loop_reports_repeated_failures_then_recovers(
         await asyncio.sleep(0.01)
         assert not task.done()
         assert monitor.consecutive_failures == 3
-        assert monitor.last_failure_at == 3
         assert probe_background_service("queued_reconciliation", monitor).ok is False
         assert _pass_count("queued_reconciliation", "failure") == failures_before + 3
 

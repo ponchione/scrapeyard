@@ -79,13 +79,17 @@ def test_controlled_egress_probe_serves_challenge_and_liveness_protocol():
 class _Liveness(socketserver.StreamRequestHandler):
     def handle(self):
         request = self.rfile.readline().decode().split()
-        for part in self.server.answer(request):
+        parts = self.server.answer(request)
+        for index, part in enumerate(parts):
+            if index:
+                time.sleep(0.01)
             self.wfile.write(part.encode())
             self.wfile.flush()
-            time.sleep(0.05)
 
 
-def _check_against(answer, *python_options: str) -> tuple[subprocess.CompletedProcess, list, float]:
+def _check_against(
+    answer, *python_options: str, release: threading.Event | None = None
+) -> tuple[subprocess.CompletedProcess, list, float]:
     """Runs the health check against a liveness server that answers as told."""
     challenge_port = _unused_port()
     requests: list[list[str]] = []
@@ -104,6 +108,8 @@ def _check_against(answer, *python_options: str) -> tuple[subprocess.CompletedPr
             )
         finally:
             taken = time.monotonic() - started
+            if release is not None:
+                release.set()
             server.shutdown()
             thread.join(timeout=2)
     return checked, requests, taken
@@ -166,15 +172,17 @@ def test_the_health_check_accepts_only_its_own_nonce_and_the_challenge_port(answ
 
 
 def test_the_health_check_gives_up_on_a_probe_that_does_not_answer():
-    # Docker's own deadline for the check is three seconds.
+    # Docker's own deadline for the check is three seconds; the probe enforces a 1s socket timeout.
+    release = threading.Event()
+
     def never(request, port):
-        time.sleep(3)
+        release.wait(timeout=2.0)
         return []
 
-    checked, _requests, taken = _check_against(never)
+    checked, _requests, taken = _check_against(never, release=release)
 
     assert checked.returncode != 0
-    assert taken < 2.5
+    assert taken < 2.0
 
 
 def test_the_probe_refuses_arguments_it_does_not_know():

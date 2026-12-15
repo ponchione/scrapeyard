@@ -2,74 +2,51 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 import pytest
 from scrapling.engines.toolbelt.navigation import construct_proxy_dict
 
-from scrapeyard.config.schema import ProxyConfig, TargetConfig
+from scrapeyard.config.schema import ProxyConfig
 from scrapeyard.engine.proxy import normalize_proxy_url, redact_proxy_url, resolve_proxy
 from tests.factories import make_target_config
 
-# --- Helpers ---
 
-def _target(**overrides: Any) -> TargetConfig:
-    return make_target_config(**overrides)
-
-
-def _proxy(url: str) -> ProxyConfig:
-    return ProxyConfig(url=url)
-
-
-# --- resolve_proxy ---
-
-
-class TestResolveProxy:
-    """Precedence: target > job > service. 'direct' means no proxy."""
-
-    def test_no_proxy_at_any_level(self):
-        assert resolve_proxy(_target(), None, "") is None
-
-    def test_service_default_only(self):
-        assert resolve_proxy(_target(), None, "http://svc:8080") == "http://svc:8080"
-
-    def test_job_overrides_service(self):
-        assert resolve_proxy(
-            _target(), _proxy("http://job:9090"), "http://svc:8080"
-        ) == "http://job:9090"
-
-    def test_target_overrides_job(self):
-        target = _target(proxy={"url": "http://target:7070"})
-        assert resolve_proxy(
-            target, _proxy("http://job:9090"), "http://svc:8080"
-        ) == "http://target:7070"
-
-    def test_target_overrides_service(self):
-        target = _target(proxy={"url": "http://target:7070"})
-        assert resolve_proxy(target, None, "http://svc:8080") == "http://target:7070"
-
-    def test_direct_at_target_bypasses_all(self):
-        target = _target(proxy={"url": "direct"})
-        assert resolve_proxy(
-            target, _proxy("http://job:9090"), "http://svc:8080"
-        ) is None
-
-    def test_direct_at_job_bypasses_service(self):
-        assert resolve_proxy(
-            _target(), _proxy("direct"), "http://svc:8080"
-        ) is None
-
-    def test_direct_at_service_level(self):
-        assert resolve_proxy(_target(), None, "direct") is None
-
-    def test_direct_at_service_level_ignores_whitespace(self):
-        assert resolve_proxy(_target(), None, " direct ") is None
-
-    def test_job_only_no_service(self):
-        assert resolve_proxy(
-            _target(), _proxy("http://job:9090"), ""
-        ) == "http://job:9090"
+@pytest.mark.parametrize(
+    ("target_proxy", "job_proxy", "service_proxy", "expected"),
+    [
+        (None, None, "", None),
+        (None, None, "http://svc:8080", "http://svc:8080"),
+        (None, "http://job:9090", "http://svc:8080", "http://job:9090"),
+        ("http://target:7070", "http://job:9090", "http://svc:8080", "http://target:7070"),
+        ("http://target:7070", None, "http://svc:8080", "http://target:7070"),
+        ("direct", "http://job:9090", "http://svc:8080", None),
+        (None, "direct", "http://svc:8080", None),
+        (None, None, "direct", None),
+        (None, None, " direct ", None),
+        (None, "http://job:9090", "", "http://job:9090"),
+    ],
+    ids=[
+        "none-at-any-level",
+        "service-only",
+        "job-overrides-service",
+        "target-overrides-job",
+        "target-overrides-service",
+        "direct-at-target",
+        "direct-at-job",
+        "direct-at-service",
+        "direct-at-service-whitespace",
+        "job-only",
+    ],
+)
+def test_resolve_proxy_precedence(
+    target_proxy: str | None,
+    job_proxy: str | None,
+    service_proxy: str,
+    expected: str | None,
+) -> None:
+    target = make_target_config(**({"proxy": {"url": target_proxy}} if target_proxy else {}))
+    job_cfg = ProxyConfig(url=job_proxy) if job_proxy else None
+    assert resolve_proxy(target, job_cfg, service_proxy) == expected
 
 
 def test_normalize_proxy_url_rejects_control_characters():
@@ -95,23 +72,16 @@ def test_every_admitted_proxy_scheme_constructs_basic_and_browser_transports(sch
     }
 
 
-# --- redact_proxy_url ---
-
-
-class TestRedactProxyUrl:
-    """Strip credentials and scheme, return host:port."""
-
-    def test_full_url_with_credentials(self):
-        assert redact_proxy_url("http://user:pass@gate.example.com:7777") == "gate.example.com:7777"
-
-    def test_url_without_credentials(self):
-        assert redact_proxy_url("http://gate.example.com:7777") == "gate.example.com:7777"
-
-    def test_url_without_port(self):
-        assert redact_proxy_url("http://gate.example.com") == "gate.example.com"
-
-    def test_socks5_url(self):
-        assert redact_proxy_url("socks5://user:pass@proxy.example.com:1080") == "proxy.example.com:1080"
-
-    def test_invalid_port_does_not_raise(self):
-        assert redact_proxy_url("http://user:pass@gate.example.com:bad") == "gate.example.com"
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("http://user:pass@gate.example.com:7777", "gate.example.com:7777"),
+        ("http://gate.example.com:7777", "gate.example.com:7777"),
+        ("http://gate.example.com", "gate.example.com"),
+        ("socks5://user:pass@proxy.example.com:1080", "proxy.example.com:1080"),
+        ("http://user:pass@gate.example.com:bad", "gate.example.com"),
+    ],
+    ids=["with-creds", "without-creds", "without-port", "socks5", "invalid-port"],
+)
+def test_redact_proxy_url(raw_url: str, expected: str) -> None:
+    assert redact_proxy_url(raw_url) == expected

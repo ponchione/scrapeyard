@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -121,43 +120,32 @@ class TestRetryHandler:
             await handler.execute(fn)
         assert fn.call_count == 2
 
-    async def test_exponential_backoff_delays(self):
-        handler = RetryHandler(self._config(max_attempts=3, backoff=BackoffStrategy.exponential))
-        fn = AsyncMock(side_effect=[RetryableError(503), RetryableError(503), "ok"])
-        with patch(
-            "scrapeyard.engine.resilience.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep:
-            result = await handler.execute(fn)
-        assert result == "ok"
-        # exponential: 2^0=1s, 2^1=2s
-        delays = [call.args[0] for call in mock_sleep.call_args_list]
-        assert delays == [1.0, 2.0]
-
-    async def test_linear_backoff_delays(self):
-        handler = RetryHandler(self._config(max_attempts=3, backoff=BackoffStrategy.linear))
-        fn = AsyncMock(side_effect=[RetryableError(503), RetryableError(503), "ok"])
-        with patch(
-            "scrapeyard.engine.resilience.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep:
-            result = await handler.execute(fn)
-        assert result == "ok"
-        # linear: 1s, 2s
-        delays = [call.args[0] for call in mock_sleep.call_args_list]
-        assert delays == [1.0, 2.0]
-
-    async def test_backoff_capped_at_max(self):
+    @pytest.mark.parametrize(
+        ("backoff", "max_attempts", "backoff_max", "expected_delays"),
+        [
+            (BackoffStrategy.exponential, 3, 30, [1.0, 2.0]),
+            (BackoffStrategy.linear, 3, 30, [1.0, 2.0]),
+            (BackoffStrategy.exponential, 3, 1, [1.0, 1.0]),
+        ],
+        ids=["exponential", "linear", "capped"],
+    )
+    async def test_backoff_delays(
+        self,
+        backoff: BackoffStrategy,
+        max_attempts: int,
+        backoff_max: int,
+        expected_delays: list[float],
+    ):
         handler = RetryHandler(
-            self._config(max_attempts=2, backoff=BackoffStrategy.exponential, backoff_max=1)
+            self._config(max_attempts=max_attempts, backoff=backoff, backoff_max=backoff_max)
         )
-        fn = AsyncMock(side_effect=[RetryableError(503), "ok"])
+        fn = AsyncMock(side_effect=[RetryableError(503), RetryableError(503), "ok"])
         with patch(
             "scrapeyard.engine.resilience.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             result = await handler.execute(fn)
         assert result == "ok"
-        # exponential 2^0=1.0, capped at backoff_max=1
-        delays = [call.args[0] for call in mock_sleep.call_args_list]
-        assert delays == [1.0]
+        assert [call.args[0] for call in mock_sleep.call_args_list] == expected_delays
 
     async def test_non_retryable_error_propagates(self):
         handler = RetryHandler(self._config())
@@ -220,12 +208,7 @@ class TestResultValidator:
         result = v.validate([{"title": ["", "hello"]}])
         assert result.passed is True
 
-    def test_required_price_allows_map_visibility_when_missing(self):
-        v = ResultValidator(ValidationConfig(required_fields=["price"]))
-        result = v.validate([{"title": "hello", "price": None, "pricing_visibility": "map"}])
-        assert result.passed is True
-
-    @pytest.mark.parametrize("visibility", ["cart_only", "call_for_price"])
+    @pytest.mark.parametrize("visibility", ["map", "cart_only", "call_for_price"])
     def test_required_price_allows_hidden_price_visibilities_when_missing(self, visibility: str):
         v = ResultValidator(ValidationConfig(required_fields=["price"]))
         result = v.validate([{"title": "hello", "price": None, "pricing_visibility": visibility}])
@@ -281,11 +264,11 @@ class TestCircuitBreaker:
         cb.check("example.com")  # should not raise — only 1 consecutive
 
     def test_cooldown_expires(self):
-        cb = CircuitBreaker(max_consecutive_failures=1, cooldown_seconds=0)
+        clock = [0.0]
+        cb = CircuitBreaker(max_consecutive_failures=1, cooldown_seconds=10, clock=lambda: clock[0])
         cb.record_failure("example.com")
-        # Cooldown is 0s, so it should expire immediately
-        time.sleep(0.01)
-        cb.check("example.com")  # should not raise
+        clock[0] = 10.0
+        cb.check("example.com")  # should not raise after cooldown
 
     def test_isolates_domains(self):
         cb = CircuitBreaker(max_consecutive_failures=1, cooldown_seconds=60)

@@ -144,7 +144,14 @@ async def test_quarantined_malformed_webhook_no_longer_blocks_deletion(store):
         )
         await db.commit()
 
-    assert await outbox.list_due_pending(now=NOW, limit=1) == []
+    assert (
+        await outbox.begin_attempt(
+            "delivery-1",
+            expected_attempts=0,
+            attempted_at=NOW,
+        )
+        is None
+    )
     outcome = await store.reserve_job_deletion(
         "job-1",
         delete_results=False,
@@ -196,6 +203,12 @@ async def test_final_deletion_removes_terminal_delivery_run_and_parent(
         await store.get_job("job-1")
     assert await fetch_webhook_delivery("delivery-1") is None
     assert await store.get_job_run("job-1", "run-1") is None
+    async with get_db("jobs.db") as db:
+        counts = []
+        for table in ("jobs", "job_runs", "webhook_deliveries"):
+            row = await (await db.execute(f"SELECT COUNT(*) FROM {table}")).fetchone()
+            counts.append(row[0])
+    assert counts == [0, 0, 0]
 
 
 async def test_missing_reservation_and_finalization_are_idempotent(store):
@@ -246,19 +259,3 @@ async def test_deleting_parent_is_not_terminal_reconciliation_candidate(store):
         new_trigger="adhoc",
         queued_at=NOW + timedelta(seconds=1),
     )
-
-
-async def test_final_deletion_removes_all_jobs_db_rows_in_one_transaction(store):
-    await _terminal_run(store)
-    await store.reserve_job_deletion(
-        "job-1",
-        delete_results=False,
-        requested_at=NOW,
-    )
-    await store.finalize_job_deletion("job-1", delete_results=False)
-    async with get_db("jobs.db") as db:
-        counts = []
-        for table in ("jobs", "job_runs", "webhook_deliveries"):
-            row = await (await db.execute(f"SELECT COUNT(*) FROM {table}")).fetchone()
-            counts.append(row[0])
-    assert counts == [0, 0, 0]

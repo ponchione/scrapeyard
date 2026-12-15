@@ -3,7 +3,12 @@ from __future__ import annotations
 from collections import OrderedDict
 from datetime import datetime, timezone
 
+import pytest
+from fastapi import HTTPException, Response
+
 from scrapeyard.api import serializers
+from scrapeyard.api.query_parsing import parse_error_filters
+from scrapeyard.api.response_utils import apply_paginated_list_response
 from scrapeyard.api.serializers import (
     redact_job_config,
     serialize_error_record,
@@ -15,6 +20,7 @@ from scrapeyard.engine.url_guard import redact_sensitive_config_text
 from scrapeyard.models.job import (
     ActionTaken,
     BudgetErrorDetails,
+    ErrorFilters,
     ErrorRecord,
     ErrorType,
     JobRun,
@@ -226,3 +232,71 @@ def test_serialize_error_record_includes_structured_budget_details():
         "configured_limit": 10,
         "observed_amount": 11,
     }
+
+
+@pytest.mark.parametrize(
+    ("rows", "limit", "offset", "expected_rows", "expected_has_more", "expected_next_offset"),
+    [
+        (["a", "b", "c"], 2, 5, ["a", "b"], "true", "7"),
+        (["a"], 2, 1, ["a"], "false", None),
+    ],
+)
+def test_apply_paginated_list_response_sets_headers(
+    rows: list[str],
+    limit: int,
+    offset: int,
+    expected_rows: list[str],
+    expected_has_more: str,
+    expected_next_offset: str | None,
+) -> None:
+    response = Response()
+
+    visible_rows = apply_paginated_list_response(response, rows=rows, limit=limit, offset=offset)
+
+    assert visible_rows == expected_rows
+    assert response.headers["X-Scrapeyard-Limit"] == str(limit)
+    assert response.headers["X-Scrapeyard-Offset"] == str(offset)
+    assert response.headers["X-Scrapeyard-Item-Count"] == str(len(expected_rows))
+    assert response.headers["X-Scrapeyard-Has-More"] == expected_has_more
+    assert response.headers.get("X-Scrapeyard-Next-Offset") == expected_next_offset
+
+
+def test_parse_error_filters_builds_and_normalizes_timestamps() -> None:
+    parsed = parse_error_filters(
+        project="acme",
+        job_id="job-1",
+        since="2026-03-01T12:00:00",
+        error_type="timeout",
+    )
+    assert isinstance(parsed, ErrorFilters)
+    assert parsed.project == "acme"
+    assert parsed.job_id == "job-1"
+    assert parsed.since is not None
+    assert parsed.error_type == ErrorType.timeout
+
+    for raw, expected_iso in (
+        ("2026-03-01T07:00:00-05:00", "2026-03-01T12:00:00+00:00"),
+        ("2026-07-14T12:00:00Z", "2026-07-14T12:00:00+00:00"),
+    ):
+        normalized = parse_error_filters(project=None, job_id=None, since=raw, error_type=None)
+        assert normalized.since is not None
+        assert normalized.since.isoformat() == expected_iso
+
+
+@pytest.mark.parametrize(
+    ("since", "error_type"),
+    [
+        ("nope", None),
+        # Offsets whose UTC conversion falls outside datetime's supported range.
+        ("0001-01-01T00:00:00+01:00", None),
+        ("9999-12-31T23:59:59-01:00", None),
+        (None, "bogus"),
+    ],
+)
+def test_parse_error_filters_rejects_invalid_inputs(
+    since: str | None, error_type: str | None
+) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        parse_error_filters(project=None, job_id=None, since=since, error_type=error_type)
+
+    assert exc_info.value.status_code == 400

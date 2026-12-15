@@ -1,12 +1,17 @@
-"""Test result retention auto-cleanup."""
+"""Tests for result/history/webhook retention cleanup and background cleanup loop."""
+
+from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from scrapeyard.common.settings import ServiceSettings
 from scrapeyard.models.job import JobStatus
+from scrapeyard.runtime.background import BackgroundLoopMonitor
+from scrapeyard.runtime.health import probe_background_service
 from scrapeyard.runtime.metrics import CLEANUP_ARTIFACT_FINDINGS
 from scrapeyard.storage.cleanup import (
     CleanupConfig,
@@ -14,6 +19,7 @@ from scrapeyard.storage.cleanup import (
     CleanupIncompleteError,
     HistoryRetentionPolicy,
     run_cleanup,
+    start_cleanup_loop,
 )
 from scrapeyard.storage.types import (
     DeletionFinalizationAction,
@@ -30,10 +36,7 @@ from scrapeyard.storage.webhook_outbox import WebhookRetentionSummary
 
 
 def _config(**overrides) -> CleanupConfig:
-    defaults = {
-        "retention_days": 30,
-        "max_results_per_job": 100,
-    }
+    defaults = {"retention_days": 30, "max_results_per_job": 100}
     defaults.update(overrides)
     return CleanupConfig(**defaults)
 
@@ -51,11 +54,16 @@ def _history_policy() -> HistoryRetentionPolicy:
     )
 
 
+def _result_store_mock() -> AsyncMock:
+    store = AsyncMock()
+    store.delete_expired.return_value = 0
+    store.prune_excess_per_job.return_value = 0
+    store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
+    return store
+
+
 def _history_cleanup_mocks():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
+    result_store = _result_store_mock()
     job_store = AsyncMock()
     job_store.delete_expired_idempotency_records.return_value = 0
     job_store.list_adhoc_jobs_for_retention.return_value = []
@@ -66,41 +74,9 @@ def _history_cleanup_mocks():
 
 
 @pytest.mark.asyncio
-async def test_run_cleanup_delegates_age_based_deletion():
-    result_store = AsyncMock()
-    result_store.delete_expired = AsyncMock(return_value=1)
-    result_store.prune_excess_per_job = AsyncMock(return_value=0)
-    result_store.reconcile_artifacts = AsyncMock(
-        return_value=ResultReconciliationReport(dry_run=True)
-    )
-
-    await run_cleanup(result_store, _config(retention_days=30, max_results_per_job=100))
-
-    result_store.delete_expired.assert_awaited_once_with(30, limit=500)
-    result_store.prune_excess_per_job.assert_awaited_once_with(100, limit=500)
-
-
-@pytest.mark.asyncio
-async def test_run_cleanup_delegates_per_job_pruning():
-    result_store = AsyncMock()
-    result_store.delete_expired = AsyncMock(return_value=0)
-    result_store.prune_excess_per_job = AsyncMock(return_value=2)
-    result_store.reconcile_artifacts = AsyncMock(
-        return_value=ResultReconciliationReport(dry_run=True)
-    )
-
-    await run_cleanup(result_store, _config(retention_days=14, max_results_per_job=3))
-
-    result_store.delete_expired.assert_awaited_once_with(14, limit=500)
-    result_store.prune_excess_per_job.assert_awaited_once_with(3, limit=500)
-
-
-@pytest.mark.asyncio
 async def test_run_cleanup_drains_repeated_full_result_batches():
-    result_store = AsyncMock()
+    result_store = _result_store_mock()
     result_store.delete_expired.side_effect = [500, 500, 7]
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
 
     outcome = await run_cleanup(result_store, _config())
 
@@ -110,25 +86,18 @@ async def test_run_cleanup_drains_repeated_full_result_batches():
 
 @pytest.mark.asyncio
 async def test_run_cleanup_reports_saturation_at_per_phase_cycle_budget():
-    result_store = AsyncMock()
+    result_store = _result_store_mock()
     result_store.delete_expired.return_value = 500
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
 
-    outcome = await run_cleanup(
-        result_store,
-        _config(cycle_max_items_per_phase=1000),
-    )
+    outcome = await run_cleanup(result_store, _config(cycle_max_items_per_phase=1000))
 
     assert outcome == CleanupCycleOutcome(saturated=True, processed_items=1000)
     assert result_store.delete_expired.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_run_cleanup_drains_artifact_backlog_larger_than_one_batch():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
+async def test_run_cleanup_drains_artifact_backlog_and_scans_independently():
+    result_store = _result_store_mock()
     result_store.reconcile_artifacts.side_effect = [
         ResultReconciliationReport(
             dry_run=True,
@@ -143,22 +112,12 @@ async def test_run_cleanup_drains_artifact_backlog_larger_than_one_batch():
             filesystem_entries_inspected=1,
         ),
     ]
-
-    outcome = await run_cleanup(
-        result_store,
-        _config(result_cleanup_batch_size=2),
-    )
-
+    outcome = await run_cleanup(result_store, _config(result_cleanup_batch_size=2))
     assert outcome == CleanupCycleOutcome(saturated=False, processed_items=6)
     assert result_store.reconcile_artifacts.await_count == 2
 
-
-@pytest.mark.asyncio
-async def test_run_cleanup_drains_artifact_scans_independently():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.side_effect = [
+    split_store = _result_store_mock()
+    split_store.reconcile_artifacts.side_effect = [
         ResultReconciliationReport(
             dry_run=True,
             metadata_rows_inspected=1,
@@ -166,31 +125,17 @@ async def test_run_cleanup_drains_artifact_scans_independently():
             metadata_scan_exhausted=True,
             filesystem_scan_exhausted=False,
         ),
-        ResultReconciliationReport(
-            dry_run=True,
-            filesystem_entries_inspected=1,
-        ),
+        ResultReconciliationReport(dry_run=True, filesystem_entries_inspected=1),
     ]
-
-    outcome = await run_cleanup(
-        result_store,
-        _config(result_cleanup_batch_size=2),
-    )
-
-    assert outcome == CleanupCycleOutcome(saturated=False, processed_items=4)
-    assert result_store.reconcile_artifacts.await_args_list[1].kwargs[
-        "metadata_scan_limit"
-    ] == 0
-    assert result_store.reconcile_artifacts.await_args_list[1].kwargs[
-        "filesystem_scan_limit"
-    ] == 2
+    split_outcome = await run_cleanup(split_store, _config(result_cleanup_batch_size=2))
+    assert split_outcome == CleanupCycleOutcome(saturated=False, processed_items=4)
+    assert split_store.reconcile_artifacts.await_args_list[1].kwargs["metadata_scan_limit"] == 0
+    assert split_store.reconcile_artifacts.await_args_list[1].kwargs["filesystem_scan_limit"] == 2
 
 
 @pytest.mark.asyncio
 async def test_run_cleanup_artifact_item_ceiling_marks_cycle_saturated():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
+    result_store = _result_store_mock()
     result_store.reconcile_artifacts.return_value = ResultReconciliationReport(
         dry_run=True,
         metadata_rows_inspected=2,
@@ -212,9 +157,7 @@ async def test_run_cleanup_artifact_item_ceiling_marks_cycle_saturated():
 @pytest.mark.parametrize("count", [0, 1, 2])
 async def test_run_cleanup_artifact_time_ceiling_marks_cycle_saturated(monkeypatch, count):
     elapsed = 0.0
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
+    result_store = _result_store_mock()
 
     async def reconcile_page(**_kwargs):
         nonlocal elapsed
@@ -246,9 +189,7 @@ async def test_run_cleanup_artifact_time_ceiling_marks_cycle_saturated(monkeypat
     [(0, 0.0), (1, 0.0), (-1, 0.0), (3, 0.0), (-1, 1.0), (3, 1.0)],
 )
 async def test_cleanup_budget_rejects_invalid_pages(monkeypatch, count, elapsed):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
+    result_store = _result_store_mock()
     clock = [0.0]
 
     async def reconcile_page(**_kwargs):
@@ -277,34 +218,10 @@ async def test_cleanup_budget_rejects_invalid_pages(monkeypatch, count, elapsed)
 
 
 @pytest.mark.asyncio
-async def test_run_cleanup_removes_bounded_expired_idempotency_records():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
+async def test_run_cleanup_removes_idempotency_and_scrubs_webhooks_with_bounds():
+    result_store = _result_store_mock()
     job_store = AsyncMock()
     job_store.delete_expired_idempotency_records.return_value = 2
-    now = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
-
-    await run_cleanup(
-        result_store,
-        _config(idempotency_cleanup_batch_size=25),
-        job_store=job_store,
-        now=now,
-    )
-
-    job_store.delete_expired_idempotency_records.assert_awaited_once_with(
-        now,
-        limit=25,
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_cleanup_scrubs_bounded_terminal_webhook_rows():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
     outbox = AsyncMock()
     outbox.scrub_terminal_deliveries.return_value = WebhookRetentionSummary(2, 3)
     now = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
@@ -312,14 +229,17 @@ async def test_run_cleanup_scrubs_bounded_terminal_webhook_rows():
     await run_cleanup(
         result_store,
         _config(
+            idempotency_cleanup_batch_size=25,
             webhook_delivered_retention_days=7,
             webhook_failed_retention_days=30,
             webhook_cleanup_batch_size=25,
         ),
         webhook_outbox_store=outbox,
+        job_store=job_store,
         now=now,
     )
 
+    job_store.delete_expired_idempotency_records.assert_awaited_once_with(now, limit=25)
     outbox.scrub_terminal_deliveries.assert_awaited_once_with(
         delivered_before=now - timedelta(days=7),
         failed_before=now - timedelta(days=30),
@@ -334,24 +254,15 @@ async def test_adhoc_history_cleanup_drains_error_batches_without_deleting_resul
     job_store.list_adhoc_jobs_for_retention.return_value = ["old-job"]
     job_store.reserve_job_deletion.side_effect = [
         DeletionReservationOutcome(
-            DeletionReservationAction.created,
-            "old-job",
-            "run",
-            JobStatus.complete,
-            False,
+            DeletionReservationAction.created, "old-job", "run", JobStatus.complete, False
         ),
         DeletionReservationOutcome(
-            DeletionReservationAction.resumed,
-            "old-job",
-            "run",
-            JobStatus.deleting,
-            False,
+            DeletionReservationAction.resumed, "old-job", "run", JobStatus.deleting, False
         ),
     ]
     error_store.delete_errors_for_job_batch.side_effect = [(25, True), (2, False)]
     job_store.finalize_job_deletion.return_value = DeletionFinalizationOutcome(
-        DeletionFinalizationAction.deleted,
-        "old-job",
+        DeletionFinalizationAction.deleted, "old-job"
     )
     now = datetime(2026, 7, 14, 12, 0, tzinfo=timezone.utc)
 
@@ -378,18 +289,10 @@ async def test_adhoc_history_finalization_failure_retries_persisted_reservation(
     job_store.list_adhoc_jobs_for_retention.return_value = ["old-job"]
     job_store.reserve_job_deletion.side_effect = [
         DeletionReservationOutcome(
-            DeletionReservationAction.created,
-            "old-job",
-            "run",
-            JobStatus.complete,
-            False,
+            DeletionReservationAction.created, "old-job", "run", JobStatus.complete, False
         ),
         DeletionReservationOutcome(
-            DeletionReservationAction.resumed,
-            "old-job",
-            "run",
-            JobStatus.deleting,
-            False,
+            DeletionReservationAction.resumed, "old-job", "run", JobStatus.deleting, False
         ),
     ]
     error_store.delete_errors_for_job_batch.return_value = (0, False)
@@ -414,10 +317,7 @@ async def test_scheduled_history_error_failure_prevents_prune_until_retry():
         RuntimeError("errors database unavailable"),
         (0, False),
     ]
-    job_store.prune_scheduled_run_for_retention.return_value = HistoryPruneResult(
-        True,
-        1,
-    )
+    job_store.prune_scheduled_run_for_retention.return_value = HistoryPruneResult(True, 1)
     cfg = _config(history_policy=_history_policy())
 
     with pytest.raises(CleanupIncompleteError, match="scheduled_errors"):
@@ -429,38 +329,27 @@ async def test_scheduled_history_error_failure_prevents_prune_until_retry():
 
 
 @pytest.mark.asyncio
-async def test_webhook_cleanup_failure_is_contained(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
-    outbox = AsyncMock()
-    outbox.scrub_terminal_deliveries.side_effect = RuntimeError("secret text")
-
-    with pytest.raises(CleanupIncompleteError, match="webhook_retention"):
-        await run_cleanup(
-            result_store,
-            _config(
-                webhook_delivered_retention_days=7,
-                webhook_failed_retention_days=30,
-            ),
-            webhook_outbox_store=outbox,
-        )
-
-    assert "error_type=RuntimeError" in caplog.text
-    assert "secret text" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_failure_is_contained_before_webhook_cleanup(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.side_effect = RuntimeError("secret text")
+@pytest.mark.parametrize(
+    ("failing_target", "failing_method", "expected_phase", "expect_webhook_called"),
+    [
+        ("result_store", "delete_expired", "expired_result_retention", True),
+        ("result_store", "prune_excess_per_job", "per_job_result_retention", True),
+        ("result_store", "reconcile_artifacts", "artifact_reconciliation", True),
+        ("outbox", "scrub_terminal_deliveries", "webhook_retention", True),
+    ],
+)
+async def test_phase_failure_is_contained_without_leaking_error_text(
+    caplog, failing_target, failing_method, expected_phase, expect_webhook_called
+):
+    result_store = _result_store_mock()
+    job_store = AsyncMock()
+    job_store.delete_expired_idempotency_records.return_value = 0
     outbox = AsyncMock()
     outbox.scrub_terminal_deliveries.return_value = WebhookRetentionSummary(0, 0)
+    target = result_store if failing_target == "result_store" else outbox
+    getattr(target, failing_method).side_effect = RuntimeError("secret text")
 
-    with pytest.raises(CleanupIncompleteError, match="artifact_reconciliation"):
+    with pytest.raises(CleanupIncompleteError, match=expected_phase):
         await run_cleanup(
             result_store,
             _config(
@@ -469,18 +358,22 @@ async def test_reconciliation_failure_is_contained_before_webhook_cleanup(caplog
                 reconciliation_dry_run=False,
             ),
             webhook_outbox_store=outbox,
+            job_store=job_store,
         )
 
     assert "error_type=RuntimeError" in caplog.text
     assert "secret text" not in caplog.text
-    outbox.scrub_terminal_deliveries.assert_awaited_once()
+    if expect_webhook_called:
+        outbox.scrub_terminal_deliveries.assert_awaited_once()
+    if failing_method == "delete_expired":
+        result_store.prune_excess_per_job.assert_awaited_once_with(100, limit=500)
+        result_store.reconcile_artifacts.assert_awaited_once()
+        job_store.delete_expired_idempotency_records.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_reconciliation_operation_failures_mark_cleanup_incomplete(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
+    result_store = _result_store_mock()
     result_store.reconcile_artifacts.return_value = ResultReconciliationReport(
         dry_run=False,
         operation_failures=(
@@ -510,137 +403,221 @@ async def test_reconciliation_operation_failures_mark_cleanup_incomplete(caplog)
 
 
 @pytest.mark.asyncio
-async def test_artifact_findings_increment_bounded_metrics_and_warn(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(
+async def test_artifact_findings_metrics_increment_only_on_failures(caplog):
+    def _snapshot() -> dict[str, float]:
+        return {
+            kind.value: CLEANUP_ARTIFACT_FINDINGS.labels(kind.value)._value.get()
+            for kind in ResultArtifactFailureKind
+        }
+
+    clean_store = _result_store_mock()
+    clean_store.reconcile_artifacts.return_value = ResultReconciliationReport(
+        dry_run=True, valid_artifacts=3
+    )
+    before = _snapshot()
+    await run_cleanup(clean_store, _config())
+    assert _snapshot() == before
+    assert "retained-result integrity failures" not in caplog.text
+
+    dirty_store = _result_store_mock()
+    dirty_store.reconcile_artifacts.return_value = ResultReconciliationReport(
         dry_run=True,
         missing_result_files=1,
         corrupt_result_files=1,
         unreadable_result_files=1,
         unsafe_metadata_paths=1,
         artifact_failures=tuple(
-            ResultArtifactFailure(
-                job_id="job",
-                run_id=f"run-{kind.value}",
-                kind=kind,
-            )
+            ResultArtifactFailure(job_id="job", run_id=f"run-{kind.value}", kind=kind)
             for kind in ResultArtifactFailureKind
         ),
     )
-    before = {
-        kind.value: CLEANUP_ARTIFACT_FINDINGS.labels(kind.value)._value.get()
-        for kind in ResultArtifactFailureKind
-    }
-
-    await run_cleanup(result_store, _config())
-
-    after = {
-        kind.value: CLEANUP_ARTIFACT_FINDINGS.labels(kind.value)._value.get()
-        for kind in ResultArtifactFailureKind
-    }
-    assert after == {kind: value + 1 for kind, value in before.items()}
+    await run_cleanup(dirty_store, _config())
+    assert _snapshot() == {kind: value + 1 for kind, value in before.items()}
     assert "retained-result integrity failures" in caplog.text
     assert "job" not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_clean_artifact_scan_does_not_increment_finding_metrics(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(
-        dry_run=True,
-        valid_artifacts=3,
-    )
-    before = {
-        kind.value: CLEANUP_ARTIFACT_FINDINGS.labels(kind.value)._value.get()
-        for kind in ResultArtifactFailureKind
-    }
-
-    await run_cleanup(result_store, _config())
-
-    assert {
-        kind.value: CLEANUP_ARTIFACT_FINDINGS.labels(kind.value)._value.get()
-        for kind in ResultArtifactFailureKind
-    } == before
-    assert "retained-result integrity failures" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_expired_result_failure_does_not_skip_later_cleanup_phases(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.side_effect = RuntimeError("secret text")
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
-    job_store = AsyncMock()
-    job_store.delete_expired_idempotency_records.return_value = 0
-    outbox = AsyncMock()
-    outbox.scrub_terminal_deliveries.return_value = WebhookRetentionSummary(0, 0)
-
-    with pytest.raises(CleanupIncompleteError, match="expired_result_retention"):
-        await run_cleanup(
-            result_store,
-            _config(
-                webhook_delivered_retention_days=7,
-                webhook_failed_retention_days=30,
-            ),
-            webhook_outbox_store=outbox,
-            job_store=job_store,
-        )
-
-    result_store.prune_excess_per_job.assert_awaited_once_with(100, limit=500)
-    result_store.reconcile_artifacts.assert_awaited_once()
-    job_store.delete_expired_idempotency_records.assert_awaited_once()
-    outbox.scrub_terminal_deliveries.assert_awaited_once()
-    assert "error_type=RuntimeError" in caplog.text
-    assert "secret text" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_per_job_result_failure_does_not_skip_later_cleanup_phases(caplog):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.side_effect = RuntimeError("secret text")
-    result_store.reconcile_artifacts.return_value = ResultReconciliationReport(dry_run=True)
-    outbox = AsyncMock()
-    outbox.scrub_terminal_deliveries.return_value = WebhookRetentionSummary(0, 0)
-
-    with pytest.raises(CleanupIncompleteError, match="per_job_result_retention"):
-        await run_cleanup(
-            result_store,
-            _config(
-                webhook_delivered_retention_days=7,
-                webhook_failed_retention_days=30,
-            ),
-            webhook_outbox_store=outbox,
-        )
-
-    result_store.reconcile_artifacts.assert_awaited_once()
-    outbox.scrub_terminal_deliveries.assert_awaited_once()
-    assert "error_type=RuntimeError" in caplog.text
-    assert "secret text" not in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["delete_expired", "prune_excess_per_job"])
-async def test_result_retention_cancellation_propagates(phase):
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
+@pytest.mark.parametrize("phase", ["delete_expired", "prune_excess_per_job", "reconcile_artifacts"])
+async def test_cleanup_cancellation_propagates(phase):
+    result_store = _result_store_mock()
     getattr(result_store, phase).side_effect = asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
         await run_cleanup(result_store, _config())
 
 
-@pytest.mark.asyncio
-async def test_reconciliation_cancellation_propagates():
-    result_store = AsyncMock()
-    result_store.delete_expired.return_value = 0
-    result_store.prune_excess_per_job.return_value = 0
-    result_store.reconcile_artifacts.side_effect = asyncio.CancelledError
+# --- Background Cleanup Loop ---
 
+
+@pytest.mark.asyncio
+async def test_cleanup_loop_promptly_reschedules_saturated_cycle(monkeypatch):
+    delays: list[float] = []
+    settings = ServiceSettings(
+        storage_cleanup_cycle_max_items_per_phase=100,
+        storage_cleanup_catchup_delay_seconds=2.5,
+    )
+
+    async def fake_run_cleanup(**_kwargs):
+        return CleanupCycleOutcome(saturated=True, processed_items=100)
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("scrapeyard.storage.cleanup.get_settings", lambda: settings)
+    monkeypatch.setattr("scrapeyard.storage.cleanup.run_cleanup", fake_run_cleanup)
+    monkeypatch.setattr("scrapeyard.storage.cleanup.asyncio.sleep", fake_sleep)
+
+    task = start_cleanup_loop(MagicMock(), interval_hours=6)
     with pytest.raises(asyncio.CancelledError):
-        await run_cleanup(result_store, _config())
+        await task
+
+    assert delays == [2.5]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_loop_reloads_service_settings_and_wires_all_retention_policies(monkeypatch):
+    calls: list[dict] = []
+    settings_iter = iter(
+        [
+            ServiceSettings(
+                storage_retention_days=7,
+                storage_max_results_per_job=20,
+                storage_cleanup_batch_size=50,
+                storage_orphan_grace_seconds=3600,
+                storage_reconciliation_dry_run=True,
+                webhook_delivered_retention_days=2,
+                webhook_failed_retention_days=14,
+                webhook_dispatch_batch_size=25,
+                idempotency_cleanup_batch_size=30,
+                history_adhoc_job_retention_days=31,
+                history_scheduled_run_retention_days=32,
+                history_scheduled_run_retention_count=33,
+                history_error_retention_days=34,
+                history_webhook_tombstone_retention_days=35,
+                history_adhoc_job_cleanup_batch_size=36,
+                history_scheduled_run_cleanup_batch_size=37,
+                history_error_cleanup_batch_size=38,
+            ),
+            ServiceSettings(
+                storage_retention_days=14,
+                storage_max_results_per_job=40,
+                storage_cleanup_batch_size=75,
+                storage_orphan_grace_seconds=7200,
+                storage_reconciliation_dry_run=False,
+            ),
+        ]
+    )
+
+    async def fake_run_cleanup(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr("scrapeyard.storage.cleanup.get_settings", lambda: next(settings_iter))
+    monkeypatch.setattr("scrapeyard.storage.cleanup.run_cleanup", fake_run_cleanup)
+    outbox, job_store, error_store = MagicMock(), MagicMock(), MagicMock()
+
+    task = start_cleanup_loop(
+        MagicMock(),
+        outbox,
+        interval_hours=0,
+        job_store=job_store,
+        error_store=error_store,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    first, second = calls[0]["config"], calls[1]["config"]
+    assert [first.retention_days, second.retention_days] == [7, 14]
+    assert [first.max_results_per_job, second.max_results_per_job] == [20, 40]
+    assert [first.result_cleanup_batch_size, second.result_cleanup_batch_size] == [50, 75]
+    assert [first.orphan_grace_seconds, second.orphan_grace_seconds] == [3600, 7200]
+    assert [first.reconciliation_dry_run, second.reconciliation_dry_run] == [True, False]
+    assert calls[0]["webhook_outbox_store"] is outbox
+    assert calls[0]["job_store"] is job_store and calls[0]["error_store"] is error_store
+    assert (first.webhook_delivered_retention_days, first.webhook_failed_retention_days) == (2, 14)
+    assert first.webhook_cleanup_batch_size == 25
+    assert first.idempotency_cleanup_batch_size == 30
+    assert first.history_policy == HistoryRetentionPolicy(
+        adhoc_job_retention_days=31,
+        scheduled_run_retention_days=32,
+        scheduled_run_retention_count=33,
+        error_retention_days=34,
+        webhook_tombstone_retention_days=35,
+        adhoc_job_batch_size=36,
+        scheduled_run_batch_size=37,
+        error_batch_size=38,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cleanup_monitor_allows_one_failure_then_records_recovery(monkeypatch) -> None:
+    clock = [0.0]
+    monitor = BackgroundLoopMonitor("cleanup", interval_seconds=1, clock=lambda: clock[0])
+    recovered = asyncio.Event()
+    calls = 0
+
+    async def fake_run_cleanup(**_kwargs):
+        nonlocal calls
+        calls += 1
+        clock[0] += 1
+        if calls == 1:
+            raise RuntimeError("transient")
+        if calls == 2:
+            recovered.set()
+            return
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("scrapeyard.storage.cleanup.run_cleanup", fake_run_cleanup)
+    task = start_cleanup_loop(MagicMock(), interval_hours=0, monitor=monitor)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert recovered.is_set()
+    assert monitor.consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_cleanup_monitor_exposes_repeated_incomplete_passes(monkeypatch) -> None:
+    clock = [0.0]
+    monitor = BackgroundLoopMonitor("cleanup", interval_seconds=1, clock=lambda: clock[0])
+    failed_twice = asyncio.Event()
+    calls = 0
+
+    async def fake_run_cleanup(**_kwargs):
+        nonlocal calls
+        calls += 1
+        clock[0] += 1
+        if calls == 2:
+            failed_twice.set()
+        raise RuntimeError("cleanup phases failed")
+
+    monkeypatch.setattr("scrapeyard.storage.cleanup.run_cleanup", fake_run_cleanup)
+    task = start_cleanup_loop(MagicMock(), interval_hours=0, monitor=monitor)
+    try:
+        await asyncio.wait_for(failed_twice.wait(), timeout=1)
+        await asyncio.sleep(0)
+        probe = probe_background_service("cleanup", monitor)
+        assert probe.ok is False
+        assert "consecutive_failures=" in (probe.detail or "")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_monitor_reports_stopped_task(monkeypatch) -> None:
+    monitor = BackgroundLoopMonitor("cleanup", interval_seconds=1)
+
+    async def stop_after_pass(**_kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("scrapeyard.storage.cleanup.run_cleanup", stop_after_pass)
+    task = start_cleanup_loop(MagicMock(), interval_hours=0, monitor=monitor)
+    await asyncio.gather(task, return_exceptions=True)
+
+    probe = probe_background_service("cleanup", monitor)
+    assert probe.ok is False
+    assert probe.detail == "cleanup task stopped"

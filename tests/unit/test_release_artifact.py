@@ -293,8 +293,20 @@ def test_release_image_name_is_valid_whatever_the_temporary_directory_is_called(
     assert tag.startswith("scrapeyard-release-") and tag.endswith("-scrapeyard")
 
 
-def test_secure_release_deploy_is_offline_and_stops_before_policy_changes(tmp_path):
-    # Run the real shell flow with host mutations replaced by executable fakes.
+# A start that succeeded ends with the kernel being asked what confines it.
+_STARTED_AND_JUDGED = [
+    "docker compose up -d --wait --no-build --pull never",
+    "docker compose exec -T scrapeyard cat /proc/1/attr/current",
+]
+
+
+def _wrapper_with_fake_docker(
+    tmp_path,
+    docker_script,
+    *,
+    python_script: str = "#!/bin/bash\ntrue\n",
+    installer_script_for=None,
+):
     security = tmp_path / "security"
     security.mkdir()
     wrapper = security / "deploy-secure-compose.sh"
@@ -302,32 +314,19 @@ def test_secure_release_deploy_is_offline_and_stops_before_policy_changes(tmp_pa
     for old, new in (
         ("((EUID == 0)) || fail", "true || fail"),
         ("LOCK_DIR=/run/scrapeyard", f"LOCK_DIR={tmp_path / 'lock'}"),
+        ("flock --wait 600 9", "flock --nonblock 9"),
+        ("    sleep 1\n", "    sleep 0\n"),
     ):
         assert text.count(old) == 1
         text = text.replace(old, new)
     wrapper.write_text(text)
-    log = tmp_path / "calls"
     fake = tmp_path / "bin"
     fake.mkdir()
     docker = fake / "docker"
-    docker.write_text("""#!/bin/bash
-echo "docker $*" >> "$CALLS"
-case "$*" in
-  "info --format "*) [[ "${DOCKER_DOWN:-}" != yes ]] || { echo "[]"; exit 1; }
-    [[ "${NO_APPARMOR:-}" == yes ]] || echo "[name=apparmor,profile=default name=seccomp,profile=builtin]" ;;
-  "compose exec -T scrapeyard cat /proc/1/attr/current") echo "${APP_LABEL-scrapeyard-chromium (enforce)}" ;;
-  "compose config --images") echo sha256:aaaaaaaa ;;
-  "image inspect "*) [[ "${MISSING_IMAGE:-}" != yes ]] ;;
-  "compose ps -q egress-probe") echo probe ;;
-  "inspect "*) echo abcdef123456 ;;
-  "network inspect "*) echo br-release ;;
-esac
-""")
+    docker.write_text(docker_script)
     docker.chmod(0o755)
     python = fake / "python3"
-    python.write_text(
-        '#!/bin/bash\necho "verify-load" >> "$CALLS"\n[[ "${INVALID_RELEASE:-}" != yes ]]\n'
-    )
+    python.write_text(python_script)
     python.chmod(0o755)
     bundle = tmp_path / "bundle"
     source_security = bundle / "source" / "security"
@@ -335,17 +334,65 @@ esac
     for name in ("install-docker-egress-policy.sh", "install-chromium-apparmor-profile.sh"):
         installer = source_security / name
         installer.write_text(
-            f'#!/bin/bash\necho "{name}" >> "$CALLS"\n[[ "$PYTHONDONTWRITEBYTECODE" == 1 && "${{FAIL_POLICY:-}}" != yes ]]\n'
+            "#!/bin/bash\ntrue\n" if installer_script_for is None else installer_script_for(name)
         )
         installer.chmod(0o755)
     env = dict(
         os.environ,
         PATH=f"{fake}:{os.environ['PATH']}",
-        CALLS=str(log),
+        CALLS=str(tmp_path / "calls"),
         SCRAPEYARD_PROXY_URL="https://proxy.example",
         COMPOSE_PROJECT_NAME="existing",
     )
-    command = ["bash", str(wrapper), "--release", str(bundle)]
+    return ["bash", str(wrapper), "--release", str(bundle)], env
+
+
+# APP_STATE is what Docker reports for the application's container after a
+# stop ("unreadable" fails the read). The container exists from the start with
+# APP_EXISTS=yes, and otherwise once the application has been started.
+# REMOVAL=fails makes every `docker rm` fail, and APP_ONEOFF=True makes the
+# container one that `docker compose run` created. APP_POLICY is its restart
+# policy ("unreadable" fails the read).
+_STATE = '{{index .Config.Labels "com.docker.compose.oneoff"}} {{.State.Status}}'
+_FAKE_DOCKER = """#!/bin/bash
+echo "docker $*" >> "$CALLS"
+present() { [[ ! -e "$CALLS.removed" && ( "${APP_EXISTS:-}" == yes || -e "$CALLS.started" ) ]]; }
+case "$*" in
+  "info --format "*) [[ "${DOCKER_DOWN:-}" != yes ]] || { echo "[]"; exit 1; }
+    [[ "${NO_APPARMOR:-}" == yes ]] || echo "[name=apparmor,profile=default name=seccomp,profile=builtin]" ;;
+  "compose exec -T scrapeyard cat /proc/1/attr/current") echo "${APP_LABEL-scrapeyard-chromium (enforce)}" ;;
+  "compose config --images") echo sha256:aaaaaaaa ;;
+  "image inspect "*) [[ "${MISSING_IMAGE:-}" != yes ]] ;;
+  "compose ps -q egress-probe") echo probe ;;
+  "compose stop scrapeyard")
+    if [[ -e "$CALLS.started" && "${SIGNAL_DURING_CLEANUP:-}" == yes ]]; then kill -TERM "$PPID"; fi ;;
+  "compose ps --all --quiet scrapeyard") [[ "${DOCKER_PS:-}" != fails ]] || exit 1; ! present || echo app1 ;;
+  "ps --all --quiet --filter id=app1") ! present || echo app1 ;;
+  'inspect --format {{index .Config.Labels "com.docker.compose.oneoff"}} {{.State.Status}} app1')
+    [[ "${APP_STATE:-}" != unreadable ]] || exit 1; echo "${APP_ONEOFF:-False} ${APP_STATE:-exited}" ;;
+  "inspect --format {{.HostConfig.RestartPolicy.Name}} app1")
+    [[ "${APP_POLICY:-}" != unreadable ]] || exit 1; echo "${APP_POLICY:-unless-stopped}" ;;
+  "logs --tail 50 app1") echo "ValidationError: input_value='c2VjcmV0'" ;;
+  "rm --force app1") [[ "${REMOVAL:-works}" == works ]] || exit 1; touch "$CALLS.removed" ;;
+  "inspect "*) echo abcdef123456 ;;
+  "network inspect "*) echo br-release ;;
+  "compose up -d --wait --no-build --pull never") touch "$CALLS.started"; exit "${START_STATUS:-0}" ;;
+esac
+"""
+
+
+def test_secure_release_deploy_is_offline_and_stops_before_policy_changes(tmp_path):
+    # Run the real shell flow with host mutations replaced by executable fakes.
+    command, env = _wrapper_with_fake_docker(
+        tmp_path,
+        _FAKE_DOCKER,
+        python_script='#!/bin/bash\necho "verify-load" >> "$CALLS"\n[[ "${INVALID_RELEASE:-}" != yes ]]\n',
+        installer_script_for=lambda name: (
+            f'#!/bin/bash\necho "{name}" >> "$CALLS"\n'
+            '[[ "$PYTHONDONTWRITEBYTECODE" == 1 && "${FAIL_POLICY:-}" != yes ]]\n'
+        ),
+    )
+    log = Path(env["CALLS"])
     subprocess.run(command, cwd=tmp_path, env=env, check=True, capture_output=True)
     calls = log.read_text().splitlines()
     assert not any("build scrapeyard" in call for call in calls)
@@ -387,85 +434,6 @@ esac
         calls = log.read_text().splitlines()
         started = calls.index("docker compose up -d --wait --no-build --pull never")
         assert "docker compose stop scrapeyard" in calls[started:]
-
-
-# A start that succeeded ends with the kernel being asked what confines it.
-_STARTED_AND_JUDGED = [
-    "docker compose up -d --wait --no-build --pull never",
-    "docker compose exec -T scrapeyard cat /proc/1/attr/current",
-]
-
-
-def _wrapper_with_fake_docker(tmp_path, docker_script):
-    security = tmp_path / "security"
-    security.mkdir()
-    wrapper = security / "deploy-secure-compose.sh"
-    text = Path("security/deploy-secure-compose.sh").read_text()
-    for old, new in (
-        ("((EUID == 0)) || fail", "true || fail"),
-        ("LOCK_DIR=/run/scrapeyard", f"LOCK_DIR={tmp_path / 'lock'}"),
-        ("flock --wait 600 9", "flock --nonblock 9"),
-        ("    sleep 1\n", "    sleep 0\n"),
-    ):
-        assert text.count(old) == 1
-        text = text.replace(old, new)
-    wrapper.write_text(text)
-    fake = tmp_path / "bin"
-    fake.mkdir()
-    docker = fake / "docker"
-    docker.write_text(docker_script)
-    docker.chmod(0o755)
-    python = fake / "python3"
-    python.write_text("#!/bin/bash\ntrue\n")
-    python.chmod(0o755)
-    bundle = tmp_path / "bundle"
-    source_security = bundle / "source" / "security"
-    source_security.mkdir(parents=True)
-    for name in ("install-docker-egress-policy.sh", "install-chromium-apparmor-profile.sh"):
-        installer = source_security / name
-        installer.write_text("#!/bin/bash\ntrue\n")
-        installer.chmod(0o755)
-    env = dict(
-        os.environ,
-        PATH=f"{fake}:{os.environ['PATH']}",
-        CALLS=str(tmp_path / "calls"),
-        SCRAPEYARD_PROXY_URL="https://proxy.example",
-        COMPOSE_PROJECT_NAME="existing",
-    )
-    return ["bash", str(wrapper), "--release", str(bundle)], env
-
-
-# APP_STATE is what Docker reports for the application's container after a
-# stop ("unreadable" fails the read). The container exists from the start with
-# APP_EXISTS=yes, and otherwise once the application has been started.
-# REMOVAL=fails makes every `docker rm` fail, and APP_ONEOFF=True makes the
-# container one that `docker compose run` created. APP_POLICY is its restart
-# policy ("unreadable" fails the read).
-_STATE = '{{index .Config.Labels "com.docker.compose.oneoff"}} {{.State.Status}}'
-_FAKE_DOCKER = """#!/bin/bash
-echo "docker $*" >> "$CALLS"
-present() { [[ ! -e "$CALLS.removed" && ( "${APP_EXISTS:-}" == yes || -e "$CALLS.started" ) ]]; }
-case "$*" in
-  "info --format "*) [[ "${DOCKER_DOWN:-}" != yes ]] || { echo "[]"; exit 1; }
-    [[ "${NO_APPARMOR:-}" == yes ]] || echo "[name=apparmor,profile=default name=seccomp,profile=builtin]" ;;
-  "compose exec -T scrapeyard cat /proc/1/attr/current") echo "${APP_LABEL-scrapeyard-chromium (enforce)}" ;;
-  "compose config --images") echo sha256:aaaaaaaa ;;
-  "compose ps -q egress-probe") echo probe ;;
-  "compose stop scrapeyard")
-    if [[ -e "$CALLS.started" && "${SIGNAL_DURING_CLEANUP:-}" == yes ]]; then kill -TERM "$PPID"; fi ;;
-  "compose ps --all --quiet scrapeyard") [[ "${DOCKER_PS:-}" != fails ]] || exit 1; ! present || echo app1 ;;
-  "ps --all --quiet --filter id=app1") ! present || echo app1 ;;
-  'inspect --format {{index .Config.Labels "com.docker.compose.oneoff"}} {{.State.Status}} app1')
-    [[ "${APP_STATE:-}" != unreadable ]] || exit 1; echo "${APP_ONEOFF:-False} ${APP_STATE:-exited}" ;;
-  "inspect --format {{.HostConfig.RestartPolicy.Name}} app1")
-    [[ "${APP_POLICY:-}" != unreadable ]] || exit 1; echo "${APP_POLICY:-unless-stopped}" ;;
-  "logs --tail 50 app1") echo "ValidationError: input_value='c2VjcmV0'" ;;
-  "rm --force app1") [[ "${REMOVAL:-works}" == works ]] || exit 1; touch "$CALLS.removed" ;;
-  "inspect "*) echo abcdef123456 ;;
-  "network inspect "*) echo br-release ;;
-  "compose up -d --wait --no-build --pull never") touch "$CALLS.started"; exit "${START_STATUS:-0}" ;;
-esac
-"""
 _CLEARING = [
     "docker compose stop scrapeyard",
     "docker compose ps --all --quiet scrapeyard",

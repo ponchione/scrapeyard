@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -83,38 +82,6 @@ async def test_expired_submission_retains_exact_identity_and_fails_without_fetch
 
 
 @pytest.mark.asyncio
-async def test_scrape_lifecycle_eventually_returns_results(client, monkeypatch):
-    async def _fake_scrape_target(*_args, **_kwargs):
-        return TargetResult(
-            url="https://example.com",
-            status="success",
-            data=[{"title": "Hello"}],
-            pages_scraped=1,
-        )
-
-    monkeypatch.setattr("scrapeyard.queue.worker.scrape_target", _fake_scrape_target)
-
-    response = await client.post(
-        "/scrape",
-        content=_async_scrape_yaml(),
-        headers={"content-type": "application/x-yaml"},
-    )
-    assert response.status_code == 202
-
-    payload = response.json()
-    job_id = payload["job_id"]
-
-    results_response = await poll_until_ready(
-        lambda: client.get(f"/results/{job_id}"),
-        lambda response: response.status_code == 200,
-        failure_message=f"Timed out waiting for /results/{job_id} to return 200",
-    )
-    results_payload = results_response.json()
-    assert results_payload["job_id"] == job_id
-    assert "results" in results_payload
-
-
-@pytest.mark.asyncio
 async def test_active_result_survives_cleanup_between_persistence_and_finalization(
     client,
     monkeypatch,
@@ -173,12 +140,28 @@ async def test_active_result_survives_cleanup_between_persistence_and_finalizati
 
 @pytest.mark.asyncio
 async def test_long_running_scrape_persists_multiple_heartbeats(client, monkeypatch):
-    settings = get_settings()
-    original_interval = settings.workers_heartbeat_interval_seconds
-    original_timeout = settings.workers_running_heartbeat_timeout_seconds
+    from scrapeyard.queue.heartbeat import RunHeartbeat
+
+    job_store = get_job_store()
+    original_heartbeat = job_store.heartbeat_run
+    attempted_heartbeats: list[datetime] = []
+    observed_heartbeats: list[datetime] = []
+    two_heartbeats = asyncio.Event()
+
+    async def _recording_heartbeat(job_id: str, run_id: str, heartbeat_at: datetime) -> None:
+        attempted_heartbeats.append(heartbeat_at)
+        await original_heartbeat(job_id, run_id, heartbeat_at)
+        observed_heartbeats.append(heartbeat_at)
+        if len(observed_heartbeats) >= 2:
+            two_heartbeats.set()
+
+    def _fast_heartbeat(**kwargs):
+        kwargs["interval_seconds"] = 0.01
+        kwargs["timeout_seconds"] = 1.0
+        return RunHeartbeat(**kwargs)
 
     async def _slow_scrape_target(*_args, **_kwargs):
-        await asyncio.sleep(2.2)
+        await asyncio.wait_for(two_heartbeats.wait(), timeout=2.0)
         return TargetResult(
             url="https://example.com",
             status="success",
@@ -186,31 +169,32 @@ async def test_long_running_scrape_persists_multiple_heartbeats(client, monkeypa
             pages_scraped=1,
         )
 
+    monkeypatch.setattr(job_store, "heartbeat_run", _recording_heartbeat)
+    monkeypatch.setattr("scrapeyard.queue.worker.RunHeartbeat", _fast_heartbeat)
     monkeypatch.setattr("scrapeyard.queue.worker.scrape_target", _slow_scrape_target)
-    settings.workers_heartbeat_interval_seconds = 1
-    settings.workers_running_heartbeat_timeout_seconds = 3
-    try:
-        response = await client.post(
-            "/scrape",
-            content=_async_scrape_yaml(),
-            headers={"content-type": "application/x-yaml"},
-        )
-        assert response.status_code == 202
-        job_id = response.json()["job_id"]
 
-        await poll_until_ready(
-            lambda: client.get(f"/results/{job_id}"),
-            lambda result: result.status_code == 200,
-            timeout_seconds=5,
-            failure_message="Timed out waiting for long-running heartbeat scrape",
-        )
-        runs = await get_job_store().get_job_runs(job_id)
-    finally:
-        settings.workers_heartbeat_interval_seconds = original_interval
-        settings.workers_running_heartbeat_timeout_seconds = original_timeout
+    response = await client.post(
+        "/scrape",
+        content=_async_scrape_yaml(),
+        headers={"content-type": "application/x-yaml"},
+    )
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+
+    await poll_until_ready(
+        lambda: client.get(f"/results/{job_id}"),
+        lambda result: result.status_code == 200,
+        timeout_seconds=5,
+        failure_message="Timed out waiting for long-running heartbeat scrape",
+    )
+    runs = await job_store.get_job_runs(job_id)
 
     assert len(runs) == 1
-    assert (runs[0].heartbeat_at - runs[0].started_at).total_seconds() >= 1.5
+    assert len(observed_heartbeats) >= 2
+    assert runs[0].heartbeat_at is not None
+    assert runs[0].heartbeat_at > runs[0].started_at
+    assert runs[0].heartbeat_at >= observed_heartbeats[-1]
+    assert runs[0].heartbeat_at in attempted_heartbeats
 
 
 @pytest.mark.asyncio
@@ -415,30 +399,6 @@ async def test_duplicate_adhoc_scrape_does_not_collide(client, monkeypatch):
     suffix_pattern = re.compile(r"^async-scrape-[0-9a-f]{8}$")
     assert suffix_pattern.match(name1), f"Name {name1!r} doesn't match expected suffix pattern"
     assert suffix_pattern.match(name2), f"Name {name2!r} doesn't match expected suffix pattern"
-
-
-@pytest.mark.asyncio
-async def test_sync_scrape_waits_for_queued_completion(client, monkeypatch):
-    async def _fake_scrape_target(*_args, **_kwargs):
-        return TargetResult(
-            url="https://example.com",
-            status="success",
-            data=[{"title": "Hello"}],
-            pages_scraped=1,
-        )
-
-    monkeypatch.setattr("scrapeyard.queue.worker.scrape_target", _fake_scrape_target)
-
-    response = await client.post(
-        "/scrape",
-        content=_sync_scrape_yaml(),
-        headers={"content-type": "application/x-yaml"},
-    )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["status"] == "complete"
-    assert "Hello" in json.dumps(payload["results"])
 
 
 @pytest.mark.asyncio

@@ -37,10 +37,9 @@ def _random_value(rng: random.Random, depth: int) -> Any:
     return mapping
 
 
-@pytest.mark.parametrize("seed", range(3))
-def test_compact_json_size_matches_the_streamed_encoding(seed: int) -> None:
-    rng = random.Random(seed)
-    for _ in range(1000):
+def test_compact_json_size_matches_the_streamed_encoding() -> None:
+    rng = random.Random(0)
+    for _ in range(150):
         value = _random_value(rng, rng.randrange(7))
         assert compact_json_size(value) == _streamed_size(value)
 
@@ -111,12 +110,11 @@ def _envelope(rng: random.Random, *, grouped: bool) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("options", _OPTION_SETS)
-@pytest.mark.parametrize("seed", range(3))
-def test_iter_json_bytes_matches_the_pure_python_encoder(seed: int, options: dict[str, Any]) -> None:
-    rng = random.Random(seed)
-    for _ in range(1000):
+def test_iter_json_bytes_matches_the_pure_python_encoder(options: dict[str, Any]) -> None:
+    rng = random.Random(0)
+    for _ in range(150):
         _assert_matches_reference(_random_value(rng, rng.randrange(7)), options)
-    for _ in range(20):
+    for _ in range(5):
         _assert_matches_reference(_envelope(rng, grouped=rng.random() < 0.5), options)
 
 

@@ -5,18 +5,10 @@ from __future__ import annotations
 import pytest
 
 from scrapeyard.api.dependencies import get_worker_pool
+from scrapeyard.common.settings import get_settings
 from scrapeyard.common.yaml import MAX_YAML_NESTING
 
-
-@pytest.mark.asyncio
-async def test_scrape_invalid_yaml_returns_422(client):
-    """Malformed YAML should return 422, not 500."""
-    response = await client.post(
-        "/scrape",
-        content="not_a_valid_config: [",
-        headers={"content-type": "application/x-yaml"},
-    )
-    assert response.status_code == 422
+_YAML_HEADERS = {"content-type": "application/x-yaml"}
 
 
 def _pathological_nested_config() -> str:
@@ -34,11 +26,25 @@ def _pathological_nested_config() -> str:
     return "\n".join(lines)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("/scrape", "not_a_valid_config: ["),
+        ("/scrape", "name: test\ntarget:\n  url: http://x\n  selectors:\n    t: h1"),
+        ("/jobs", "{{invalid yaml"),
+    ],
+)
+async def test_invalid_yaml_or_schema_returns_422(client, path, content):
+    response = await client.post(path, content=content, headers=_YAML_HEADERS)
+    assert response.status_code == 422
+
+
 async def test_scrape_excessive_yaml_nesting_returns_sanitized_422(client):
     response = await client.post(
         "/scrape",
         content=_pathological_nested_config(),
-        headers={"content-type": "application/x-yaml"},
+        headers=_YAML_HEADERS,
     )
 
     assert response.status_code == 422
@@ -60,7 +66,7 @@ async def test_scrape_defensively_translates_parser_recursion_error(
     response = await client.post(
         "/scrape",
         content="project: test\n",
-        headers={"content-type": "application/x-yaml"},
+        headers=_YAML_HEADERS,
     )
 
     assert response.status_code == 422
@@ -75,7 +81,7 @@ async def test_scrape_rejects_surrogate_code_points_with_an_encodable_422(client
             "project: test\nname: surrogate\ntarget:\n  url: https://example.com\n"
             '  selectors:\n    "\\ud800": h1\n    price: {query: .p, bogus: 1}\n'
         ),
-        headers={"content-type": "application/x-yaml"},
+        headers=_YAML_HEADERS,
     )
 
     assert response.status_code == 422
@@ -83,17 +89,6 @@ async def test_scrape_rejects_surrogate_code_points_with_an_encodable_422(client
         "Invalid config: Config strings must not contain surrogate code points "
         "(U+D800 to U+DFFF): target.selectors.\\ud800"
     )
-
-
-@pytest.mark.asyncio
-async def test_scrape_missing_required_field_returns_422(client):
-    """Valid YAML but missing required 'project' field should return 422."""
-    response = await client.post(
-        "/scrape",
-        content="name: test\ntarget:\n  url: http://x\n  selectors:\n    t: h1",
-        headers={"content-type": "application/x-yaml"},
-    )
-    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -110,7 +105,7 @@ target:
   selectors:
     title: h1
 """,
-        headers={"content-type": "application/x-yaml"},
+        headers=_YAML_HEADERS,
     )
 
     error = response.json()["error"]
@@ -121,14 +116,23 @@ target:
 
 
 @pytest.mark.asyncio
-async def test_jobs_bad_yaml_returns_422(client):
-    """Malformed YAML to POST /jobs should return 422."""
-    response = await client.post(
-        "/jobs",
-        content="{{invalid yaml",
-        headers={"content-type": "application/x-yaml"},
-    )
+async def test_page_cache_submission_requires_a_configured_directory(client):
+    settings = get_settings()
+    original = settings.page_cache_dir
+    settings.page_cache_dir = ""
+    try:
+        response = await client.post(
+            "/scrape",
+            content=(
+                "project: alpha\nname: cache\nexecution:\n  page_cache: record\n"
+                "target:\n  url: https://shop.example.test/\n  selectors:\n    title: h1\n"
+            ),
+            headers=_YAML_HEADERS,
+        )
+    finally:
+        settings.page_cache_dir = original
     assert response.status_code == 422
+    assert "SCRAPEYARD_PAGE_CACHE_DIR" in response.text
 
 
 @pytest.mark.asyncio
@@ -145,7 +149,7 @@ target:
   selectors:
     title: h1
 """,
-        headers={"content-type": "application/x-yaml"},
+        headers=_YAML_HEADERS,
     )
 
     assert response.status_code == 422
@@ -165,28 +169,17 @@ async def test_jobs_rejects_non_yaml_content_type(client):
 
 
 @pytest.mark.asyncio
-async def test_errors_invalid_since_returns_400(client):
-    """Invalid ISO date in 'since' param should return 400."""
-    response = await client.get("/errors?since=not-a-date")
-    assert response.status_code == 400
-
-
-@pytest.mark.asyncio
-async def test_errors_invalid_error_type_returns_400(client):
-    """Invalid error_type enum value should return 400."""
-    response = await client.get("/errors?error_type=bogus")
-    assert response.status_code == 400
-
-
-@pytest.mark.asyncio
-async def test_jobs_limit_above_max_returns_400(client):
-    response = await client.get("/jobs?limit=501")
-    assert response.status_code == 400
-
-
-@pytest.mark.asyncio
-async def test_errors_limit_above_max_returns_400(client):
-    response = await client.get("/errors?limit=501")
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/errors?since=not-a-date",
+        "/errors?error_type=bogus",
+        "/jobs?limit=501",
+        "/errors?limit=501",
+    ],
+)
+async def test_invalid_query_params_return_400(client, path):
+    response = await client.get(path)
     assert response.status_code == 400
 
 
@@ -213,7 +206,7 @@ target:
   selectors:
     title: h1
 """,
-        headers={"content-type": "application/x-yaml"},
+        headers=_YAML_HEADERS,
     )
 
     assert response.status_code == 503

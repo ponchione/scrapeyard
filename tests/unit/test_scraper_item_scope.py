@@ -29,147 +29,52 @@ class _Node:
         return []
 
 
-@pytest.mark.asyncio
-async def test_scrape_target_flattens_item_scoped_records(tmp_path):
-    page = _Node(
+def _card(title: str, price: str, *, text: str) -> _Node:
+    return _Node(
+        text=text,
         css_map={
-            ".product-card": [
-                _Node(
-                    text="A $10 In Stock",
-                    css_map={
-                        ".title": [_Node(text="A")],
-                        ".price": [_Node(text="$10")],
-                        ".stock": [_Node(text="In Stock")],
-                    },
-                ),
-                _Node(
-                    text="B $20 In Stock",
-                    css_map={
-                        ".title": [_Node(text="B")],
-                        ".price": [_Node(text="$20")],
-                        ".stock": [_Node(text="In Stock")],
-                    },
-                ),
-            ]
-        }
-    )
-    page.status = 200
-
-    target = TargetConfig(
-        url="https://example.com/products",
-        fetcher=FetcherType.basic,
-        item_selector=".product-card",
-        selectors={"name": ".title", "price": ".price", "stock_signal": ".stock"},
-        stock_detection=StockDetectionConfig(
-            in_stock=StockPatternConfig(text_patterns=["in stock"])
-        ),
-    )
-
-    with patch("scrapeyard.engine.scraper.fetch_basic_response", AsyncMock(return_value=page)):
-        result = await scrape_target(
-            target,
-            adaptive=False,
-            retry=RetryConfig(max_attempts=1),
-            adaptive_dir=str(tmp_path),
-        )
-
-    assert result.status == "success"
-    assert result.data == [
-        {
-            "name": "A",
-            "price": "$10",
-            "stock_signal": "In Stock",
-            "pricing_visibility": "explicit",
-            "display_price_text": None,
-            "stock_status": "in_stock",
+            ".title": [_Node(text=title)],
+            ".price": [_Node(text=price)],
+            ".stock": [_Node(text="In Stock")],
         },
-        {
-            "name": "B",
-            "price": "$20",
-            "stock_signal": "In Stock",
-            "pricing_visibility": "explicit",
-            "display_price_text": None,
-            "stock_status": "in_stock",
-        },
-    ]
-    assert result.pages_scraped == 1
+    )
 
 
 @pytest.mark.asyncio
-async def test_scrape_target_preserves_legacy_stock_status_selector_as_stock_signal(tmp_path):
-    page = _Node(
-        css_map={
-            ".product-card": [
-                _Node(
-                    text="A $10 In Stock",
-                    css_map={
-                        ".title": [_Node(text="A")],
-                        ".price": [_Node(text="$10")],
-                        ".stock": [_Node(text="In Stock")],
-                    },
-                ),
-            ]
-        }
-    )
-    page.status = 200
-
-    target = TargetConfig(
-        url="https://example.com/products",
-        fetcher=FetcherType.basic,
-        item_selector=".product-card",
-        selectors={"name": ".title", "price": ".price", "stock_status": ".stock"},
-        stock_detection=StockDetectionConfig(
-            in_stock=StockPatternConfig(text_patterns=["in stock"])
+@pytest.mark.parametrize(
+    ("cards", "stock_field", "expected_names_prices"),
+    [
+        (
+            [
+                _card("A", "$10", text="A $10 In Stock"),
+                _card("B", "$20", text="B $20 In Stock"),
+            ],
+            "stock_signal",
+            [("A", "$10"), ("B", "$20")],
         ),
-    )
-
-    with patch("scrapeyard.engine.scraper.fetch_basic_response", AsyncMock(return_value=page)):
-        result = await scrape_target(
-            target,
-            adaptive=False,
-            retry=RetryConfig(max_attempts=1),
-            adaptive_dir=str(tmp_path),
-        )
-
-    assert result.status == "success"
-    assert result.data == [
-        {
-            "name": "A",
-            "price": "$10",
-            "stock_signal": "In Stock",
-            "pricing_visibility": "explicit",
-            "display_price_text": None,
-            "stock_status": "in_stock",
-        },
-    ]
-    assert result.pages_scraped == 1
-
-
-@pytest.mark.asyncio
-async def test_scrape_target_item_scoped_extracted_signal_drives_stock_status_when_item_text_is_blank(
-    tmp_path,
+        (
+            [_card("A", "$10", text="A $10 In Stock")],
+            "stock_status",
+            [("A", "$10")],
+        ),
+        (
+            [_card("A", "$10", text="")],
+            "stock_signal",
+            [("A", "$10")],
+        ),
+    ],
+    ids=["flattens-multiple-cards", "legacy-stock-status-selector", "blank-item-text"],
+)
+async def test_scrape_target_item_scoped_extraction(
+    tmp_path, cards, stock_field, expected_names_prices
 ):
-    page = _Node(
-        css_map={
-            ".product-card": [
-                _Node(
-                    text="",
-                    css_map={
-                        ".title": [_Node(text="A")],
-                        ".price": [_Node(text="$10")],
-                        ".stock": [_Node(text="In Stock")],
-                    },
-                ),
-            ]
-        }
-    )
+    page = _Node(css_map={".product-card": cards})
     page.status = 200
-
     target = TargetConfig(
         url="https://example.com/products",
         fetcher=FetcherType.basic,
         item_selector=".product-card",
-        selectors={"name": ".title", "price": ".price", "stock_signal": ".stock"},
+        selectors={"name": ".title", "price": ".price", stock_field: ".stock"},
         stock_detection=StockDetectionConfig(
             in_stock=StockPatternConfig(text_patterns=["in stock"])
         ),
@@ -184,14 +89,15 @@ async def test_scrape_target_item_scoped_extracted_signal_drives_stock_status_wh
         )
 
     assert result.status == "success"
+    assert result.pages_scraped == 1
     assert result.data == [
         {
-            "name": "A",
-            "price": "$10",
+            "name": name,
+            "price": price,
             "stock_signal": "In Stock",
             "pricing_visibility": "explicit",
             "display_price_text": None,
             "stock_status": "in_stock",
-        },
+        }
+        for name, price in expected_names_prices
     ]
-    assert result.pages_scraped == 1

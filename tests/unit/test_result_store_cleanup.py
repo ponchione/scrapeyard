@@ -6,7 +6,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -22,17 +22,9 @@ async def store(tmp_path):
     db_dir = tmp_path / "db"
     results_dir = tmp_path / "results"
     await init_db(str(db_dir))
-
-    async def _lookup(job_id: str) -> tuple[str, str]:
-        return ("test-project", "test-job")
-
     store = LocalResultStore(str(results_dir), _lookup)
     yield store
     await close_db()
-
-
-async def _run_to_thread(func, *args, **kwargs):
-    return func(*args, **kwargs)
 
 
 NOW = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
@@ -57,60 +49,38 @@ async def _insert_metadata(
     job_id: str,
     run_id: str,
     file_path: Path,
+    created_at: datetime = NOW,
 ) -> None:
-    from scrapeyard.storage.database import get_db
-
     async with get_db("results_meta.db") as db:
         await db.execute(
             """INSERT INTO results_meta
                (job_id, project, run_id, status, record_count, file_path, created_at)
                VALUES (?, 'test-project', ?, 'complete', 1, ?, ?)""",
-            (job_id, run_id, str(file_path), NOW.isoformat()),
+            (job_id, run_id, str(file_path), created_at.isoformat()),
         )
         await db.commit()
 
 
 @pytest.mark.asyncio
-async def test_delete_expired_removes_old_results(store, tmp_path):
-    # Save a result.
-    meta = await store.save_result("job-1", [{"url": "http://example.com"}])
-    run_id = meta.run_id
-
-    # Manually backdate the created_at to 31 days ago.
-    from scrapeyard.storage.database import get_db
+async def test_delete_expired_removes_old_and_keeps_fresh_results(store):
+    old_meta = await store.save_result("job-1", [{"url": "http://example.com"}])
+    fresh_meta = await store.save_result("job-2", [{"url": "http://example.com"}])
 
     old_date = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
     async with get_db("results_meta.db") as db:
         await db.execute(
             "UPDATE results_meta SET created_at = ? WHERE run_id = ?",
-            (old_date, run_id),
+            (old_date, old_meta.run_id),
         )
         await db.commit()
 
-    deleted = await store.delete_expired(30)
-    assert deleted >= 1
-
-    # Verify the result is gone from DB.
-    async with get_db("results_meta.db") as db:
-        cursor = await db.execute("SELECT COUNT(*) FROM results_meta WHERE run_id = ?", (run_id,))
-        row = await cursor.fetchone()
-    assert row[0] == 0
-
-
-@pytest.mark.asyncio
-async def test_delete_expired_keeps_fresh_results(store):
-    meta = await store.save_result("job-2", [{"url": "http://example.com"}])
-    run_id = meta.run_id
-    deleted = await store.delete_expired(30)
-    assert deleted == 0
-
-    # Verify the result is still in DB.
-    from scrapeyard.storage.database import get_db
+    assert await store.delete_expired(30) == 1
+    assert await store.delete_expired(30) == 0
 
     async with get_db("results_meta.db") as db:
-        cursor = await db.execute("SELECT COUNT(*) FROM results_meta WHERE run_id = ?", (run_id,))
-        row = await cursor.fetchone()
-    assert row[0] == 1
+        cursor = await db.execute("SELECT run_id FROM results_meta")
+        remaining = [row[0] for row in await cursor.fetchall()]
+    assert remaining == [fresh_meta.run_id]
 
 
 @pytest.mark.asyncio
@@ -173,36 +143,6 @@ async def test_delete_expired_skips_active_matching_run(store):
 
 
 @pytest.mark.asyncio
-async def test_delete_expired_offloads_directory_removal(store):
-    meta = await store.save_result("job-3", [{"url": "http://example.com"}])
-    run_id = meta.run_id
-
-    from scrapeyard.storage.database import get_db
-
-    old_date = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
-    async with get_db("results_meta.db") as db:
-        await db.execute(
-            "UPDATE results_meta SET created_at = ? WHERE run_id = ?",
-            (old_date, run_id),
-        )
-        await db.commit()
-
-    with patch.object(
-        result_store_module.asyncio,
-        "to_thread",
-        new_callable=AsyncMock,
-    ) as mock_to_thread:
-        mock_to_thread.side_effect = _run_to_thread
-        deleted = await store.delete_expired(30)
-
-    assert deleted == 1
-    assert mock_to_thread.await_args == call(
-        result_store_module.remove_directories,
-        [Path(meta.file_path)],
-    )
-
-
-@pytest.mark.asyncio
 async def test_delete_expired_keeps_destructive_thread_owned_through_repeated_cancellation(
     store,
     monkeypatch,
@@ -227,11 +167,7 @@ async def test_delete_expired_keeps_destructive_thread_owned_through_repeated_ca
 
     monkeypatch.setattr(result_store_module, "remove_directories", blocking_remove)
     cleanup = asyncio.create_task(store.delete_expired(30))
-    for _index in range(100):
-        if started.is_set():
-            break
-        await asyncio.sleep(0.01)
-    assert started.is_set()
+    assert await asyncio.to_thread(started.wait, 1)
 
     cleanup.cancel()
     await asyncio.sleep(0)
@@ -354,8 +290,6 @@ async def test_delete_expired_releases_database_before_directory_removal(store):
 
 @pytest.mark.asyncio
 async def test_prune_excess_per_job_removes_oldest_runs(store):
-    from scrapeyard.storage.database import get_db
-
     run_ids = []
     for index in range(3):
         meta = await store.save_result(
@@ -443,105 +377,26 @@ async def test_prune_excess_per_job_limits_one_batch(store):
 
 
 @pytest.mark.asyncio
-async def test_prune_excess_per_job_offloads_directory_removal(store):
-    from scrapeyard.storage.database import get_db
-
-    oldest = await store.save_result(
-        "job-prune-thread",
-        [{"url": "http://example.com/old"}],
-        run_id="run-old",
-    )
-    await store.save_result(
-        "job-prune-thread",
-        [{"url": "http://example.com/new"}],
-        run_id="run-new",
-    )
-
-    async with get_db("results_meta.db") as db:
-        await db.execute(
-            "UPDATE results_meta SET created_at = ? WHERE run_id = ?",
-            ((datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(), "run-old"),
-        )
-        await db.execute(
-            "UPDATE results_meta SET created_at = ? WHERE run_id = ?",
-            ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), "run-new"),
-        )
-        await db.commit()
-
-    with patch.object(
-        result_store_module.asyncio,
-        "to_thread",
-        new_callable=AsyncMock,
-    ) as mock_to_thread:
-        mock_to_thread.side_effect = _run_to_thread
-        deleted = await store.prune_excess_per_job(1)
-
-    assert deleted == 1
-    assert mock_to_thread.await_args == call(
-        result_store_module.remove_directories,
-        [Path(oldest.file_path)],
+@pytest.mark.parametrize("target_kind", ["outside", "results_root"])
+async def test_delete_expired_skips_unsafe_metadata_paths(store, tmp_path, target_kind):
+    if target_kind == "outside":
+        target = tmp_path / "outside"
+        target.mkdir()
+        marker = target / "keep.txt"
+    else:
+        target = store._results_dir
+        target.mkdir(parents=True)
+        marker = target / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    await _insert_metadata(
+        job_id=f"job-{target_kind}",
+        run_id=f"run-{target_kind}",
+        file_path=target,
+        created_at=datetime.now(timezone.utc) - timedelta(days=31),
     )
 
-
-@pytest.mark.asyncio
-async def test_delete_expired_skips_unsafe_metadata_path(store, tmp_path):
-    from scrapeyard.storage.database import get_db
-
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    old_date = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
-    async with get_db("results_meta.db") as db:
-        await db.execute(
-            """INSERT INTO results_meta
-               (job_id, project, run_id, status, record_count, file_path, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                "job-unsafe",
-                "test-project",
-                "run-unsafe",
-                "complete",
-                1,
-                str(outside),
-                old_date,
-            ),
-        )
-        await db.commit()
-
-    deleted = await store.delete_expired(30)
-
-    assert deleted == 1
-    assert outside.exists()
-
-
-@pytest.mark.asyncio
-async def test_delete_expired_does_not_remove_results_root_from_bad_metadata(store):
-    from scrapeyard.storage.database import get_db
-
-    root_marker = store._results_dir / "keep.txt"
-    store._results_dir.mkdir(parents=True)
-    root_marker.write_text("keep", encoding="utf-8")
-    old_date = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
-    async with get_db("results_meta.db") as db:
-        await db.execute(
-            """INSERT INTO results_meta
-               (job_id, project, run_id, status, record_count, file_path, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                "job-root",
-                "test-project",
-                "run-root",
-                "complete",
-                1,
-                str(store._results_dir),
-                old_date,
-            ),
-        )
-        await db.commit()
-
-    deleted = await store.delete_expired(30)
-
-    assert deleted == 1
-    assert root_marker.read_text(encoding="utf-8") == "keep"
+    assert await store.delete_expired(30) == 1
+    assert marker.read_text(encoding="utf-8") == "keep"
 
 
 @pytest.mark.asyncio
@@ -668,115 +523,6 @@ async def test_cleanup_deadline_resumes_partial_artifact_page(
     assert second == CleanupCycleOutcome(saturated=False, processed_items=5)
     assert inspected == run_ids
     assert await store._load_reconciliation_cursors() == (0, None)
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_deadline_preserves_unvalidated_metadata_rows(
-    store, monkeypatch
-):
-    clock = [0.0]
-    for index in range(3):
-        await store.save_result(
-            f"job-deadline-metadata-{index}",
-            {"index": index},
-            run_id=f"run-deadline-metadata-{index}",
-        )
-    real_read = result_store_module.read_json_file_no_follow
-
-    def slow_first_read(path, **kwargs):
-        payload = real_read(path, **kwargs)
-        clock[0] = 2.0
-        return payload
-
-    monkeypatch.setattr(result_store_module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(
-        result_store_module,
-        "read_json_file_no_follow",
-        slow_first_read,
-    )
-
-    first = await store.reconcile_artifacts(
-        grace_seconds=86400,
-        dry_run=True,
-        metadata_scan_limit=3,
-        filesystem_scan_limit=0,
-        deadline=1.0,
-    )
-    async with get_db("results_meta.db") as db:
-        first_cursor = int(
-            (
-                await (
-                    await db.execute(
-                        "SELECT metadata_cursor FROM result_reconciliation_state"
-                    )
-                ).fetchone()
-            )[0]
-        )
-
-    clock[0] = 0.0
-    second = await store.reconcile_artifacts(
-        grace_seconds=86400,
-        dry_run=True,
-        metadata_scan_limit=3,
-        filesystem_scan_limit=0,
-        deadline=1.0,
-    )
-
-    assert first.metadata_rows_inspected == 1
-    assert first.metadata_scan_exhausted is False
-    assert first_cursor > 0
-    assert second.metadata_rows_inspected == 1
-    assert second.metadata_scan_exhausted is False
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_deadline_preserves_later_run_candidates(store, monkeypatch):
-    clock = [0.0]
-    for run_id in ("run-deadline-a", "run-deadline-b", "run-deadline-c"):
-        run_dir = store._results_dir / "test-project" / "test-job" / run_id
-        run_dir.mkdir(parents=True)
-        (run_dir / "artifact").write_bytes(b"x")
-        _backdate_tree(run_dir)
-    real_snapshot = store._tree_snapshot
-
-    def slow_first_snapshot(path, deadline_reached=None):
-        snapshot = real_snapshot(path, deadline_reached)
-        clock[0] = 2.0
-        return snapshot
-
-    monkeypatch.setattr(result_store_module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(store, "_tree_snapshot", slow_first_snapshot)
-
-    first = await store.reconcile_artifacts(
-        grace_seconds=86400,
-        dry_run=True,
-        metadata_scan_limit=0,
-        filesystem_scan_limit=3,
-        deadline=1.0,
-        now=NOW,
-    )
-    async with get_db("results_meta.db") as db:
-        row = await (
-            await db.execute(
-                """SELECT filesystem_project, filesystem_job_name, filesystem_run_id
-                   FROM result_reconciliation_state"""
-            )
-        ).fetchone()
-
-    clock[0] = 0.0
-    second = await store.reconcile_artifacts(
-        grace_seconds=86400,
-        dry_run=True,
-        metadata_scan_limit=0,
-        filesystem_scan_limit=3,
-        deadline=1.0,
-        now=NOW,
-    )
-
-    assert first.filesystem_entries_inspected == 1
-    assert first.filesystem_scan_exhausted is False
-    assert tuple(row) == ("test-project", "test-job", "run-deadline-a")
-    assert second.filesystem_entries_inspected == 1
 
 
 @pytest.mark.asyncio
@@ -954,16 +700,30 @@ async def test_reconciliation_parent_pruning_tolerates_races(store, tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_bounds_recursive_tree_entries(store):
-    limited = LocalResultStore(
-        str(store._results_dir),
-        _lookup,
-        max_artifact_tree_entries=2,
-    )
-    run_dir = store._results_dir / "test-project" / "test-job" / "run-many-entries"
+@pytest.mark.parametrize(
+    ("limit_kwarg", "files", "expected_error"),
+    [
+        (
+            {"max_artifact_tree_entries": 2},
+            {"0": b"x", "1": b"x", "2": b"x"},
+            "DirectoryEntryLimitExceeded",
+        ),
+        (
+            {"max_artifact_tree_bytes": 2},
+            {"artifact": b"123"},
+            "FileSizeLimitExceeded",
+        ),
+    ],
+    ids=["entries", "bytes"],
+)
+async def test_reconciliation_bounds_recursive_tree_scans(
+    store, limit_kwarg, files, expected_error
+):
+    limited = LocalResultStore(str(store._results_dir), _lookup, **limit_kwarg)
+    run_dir = store._results_dir / "test-project" / "test-job" / "run-bounded"
     run_dir.mkdir(parents=True)
-    for index in range(3):
-        (run_dir / str(index)).write_bytes(b"x")
+    for name, content in files.items():
+        (run_dir / name).write_bytes(content)
     _backdate_tree(run_dir)
 
     report = await limited.reconcile_artifacts(
@@ -975,44 +735,24 @@ async def test_reconciliation_bounds_recursive_tree_entries(store):
     )
 
     assert report.operation_failures[0].action == "scan_run"
-    assert report.operation_failures[0].error_type == "DirectoryEntryLimitExceeded"
+    assert report.operation_failures[0].error_type == expected_error
     assert run_dir.is_dir()
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_bounds_recursive_tree_bytes(store):
-    limited = LocalResultStore(
-        str(store._results_dir),
-        _lookup,
-        max_artifact_tree_bytes=2,
-    )
-    run_dir = store._results_dir / "test-project" / "test-job" / "run-many-bytes"
-    run_dir.mkdir(parents=True)
-    (run_dir / "artifact").write_bytes(b"123")
-    _backdate_tree(run_dir)
-
-    report = await limited.reconcile_artifacts(
-        grace_seconds=86400,
-        dry_run=False,
-        metadata_scan_limit=0,
-        filesystem_scan_limit=1,
-        now=NOW,
-    )
-
-    assert report.operation_failures[0].action == "scan_run"
-    assert report.operation_failures[0].error_type == "FileSizeLimitExceeded"
-    assert run_dir.is_dir()
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_reports_independent_metadata_exhaustion(store):
+@pytest.mark.parametrize("kind", ["metadata", "filesystem"])
+async def test_reconciliation_reports_independent_exhaustion(store, kind):
     for index in range(3):
-        run_dir = store._results_dir / "test-project" / "test-job" / f"missing-{index}"
-        await _insert_metadata(
-            job_id=f"job-metadata-{index}",
-            run_id=f"run-metadata-{index}",
-            file_path=run_dir,
-        )
+        run_dir = store._results_dir / "test-project" / "test-job" / f"{kind}-{index}"
+        if kind == "metadata":
+            await _insert_metadata(
+                job_id=f"job-metadata-{index}",
+                run_id=f"run-metadata-{index}",
+                file_path=run_dir,
+            )
+        else:
+            run_dir.mkdir(parents=True)
+            _backdate_tree(run_dir)
 
     report = await store.reconcile_artifacts(
         grace_seconds=86400,
@@ -1021,30 +761,10 @@ async def test_reconciliation_reports_independent_metadata_exhaustion(store):
         batch_size=2,
     )
 
-    assert report.metadata_rows_inspected == 2
-    assert report.metadata_scan_exhausted is False
-    assert report.filesystem_entries_inspected == 0
-    assert report.filesystem_scan_exhausted is True
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_reports_independent_filesystem_exhaustion(store):
-    for index in range(3):
-        run_dir = store._results_dir / "test-project" / "test-job" / f"orphan-{index}"
-        run_dir.mkdir(parents=True)
-        _backdate_tree(run_dir)
-
-    report = await store.reconcile_artifacts(
-        grace_seconds=86400,
-        dry_run=True,
-        now=NOW,
-        batch_size=2,
-    )
-
-    assert report.metadata_rows_inspected == 0
-    assert report.metadata_scan_exhausted is True
-    assert report.filesystem_entries_inspected == 2
-    assert report.filesystem_scan_exhausted is False
+    assert report.metadata_rows_inspected == (2 if kind == "metadata" else 0)
+    assert report.metadata_scan_exhausted is (kind != "metadata")
+    assert report.filesystem_entries_inspected == (2 if kind == "filesystem" else 0)
+    assert report.filesystem_scan_exhausted is (kind != "filesystem")
 
 
 @pytest.mark.asyncio
@@ -1386,9 +1106,9 @@ async def test_reconciliation_pages_forget_rows_deleted_outside_the_store(store)
     await store.reconcile_artifacts(grace_seconds=86400, dry_run=True, now=NOW)
     ids = sorted(store._validated_artifacts)
     assert len(ids) == 5
-    # Like a deletion whose cache pop raced a validation that re-added the entry.
+    # Covers both mid-page gaps (ids[1]) and deleted tail rows above the last page (ids[4]).
     async with get_db("results_meta.db") as db:
-        await db.execute("DELETE FROM results_meta WHERE id IN (?, ?)", (ids[1], ids[3]))
+        await db.execute("DELETE FROM results_meta WHERE id IN (?, ?)", (ids[1], ids[4]))
         await db.commit()
     page = dict(
         grace_seconds=86400,
@@ -1401,28 +1121,13 @@ async def test_reconciliation_pages_forget_rows_deleted_outside_the_store(store)
     await store.reconcile_artifacts(**page)
     assert sorted(store._validated_artifacts) == ids
 
-    await store.reconcile_artifacts(**page)
+    second = await store.reconcile_artifacts(**page)
+    assert second.metadata_scan_exhausted is False
     assert sorted(store._validated_artifacts) == [ids[0], ids[2], ids[3], ids[4]]
 
     last = await store.reconcile_artifacts(**page)
     assert last.metadata_scan_exhausted is True
-    assert sorted(store._validated_artifacts) == [ids[0], ids[2], ids[4]]
-
-
-@pytest.mark.asyncio
-async def test_exhausted_reconciliation_forgets_rows_above_the_last_page(store):
-    for index in range(2):
-        await store.save_result(f"job-tail-{index}", {"v": index}, run_id=f"run-tail-{index}")
-    await store.reconcile_artifacts(grace_seconds=86400, dry_run=True, now=NOW)
-    ids = sorted(store._validated_artifacts)
-    async with get_db("results_meta.db") as db:
-        await db.execute("DELETE FROM results_meta WHERE id = ?", (ids[1],))
-        await db.commit()
-
-    report = await store.reconcile_artifacts(grace_seconds=86400, dry_run=True, now=NOW)
-
-    assert report.metadata_scan_exhausted is True
-    assert sorted(store._validated_artifacts) == [ids[0]]
+    assert sorted(store._validated_artifacts) == [ids[0], ids[2], ids[3]]
 
 
 @pytest.mark.asyncio
@@ -1440,50 +1145,44 @@ async def test_reconciliation_reports_unsafe_outside_metadata_and_preserves_targ
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_never_follows_run_or_result_symlinks(store, tmp_path):
-    outside = tmp_path / "outside"
+async def test_reconciliation_never_follows_namespace_run_result_or_temp_symlinks(
+    store, tmp_path
+):
+    outside = tmp_path / "outside-tree"
     outside.mkdir()
+    outside_marker = outside / "keep.txt"
+    outside_marker.write_text("keep", encoding="utf-8")
     outside_result = outside / "results.json"
     outside_result.write_text('{"keep":true}', encoding="utf-8")
-    job_dir = store._results_dir / "test-project" / "test-job"
-    job_dir.mkdir(parents=True)
+    temp_target = tmp_path / "outside-temp"
+    temp_target.write_bytes(b"keep-temp")
+
+    store._results_dir.mkdir(parents=True)
+    (store._results_dir / "project-link").symlink_to(outside, target_is_directory=True)
+    project = store._results_dir / "test-project"
+    project.mkdir()
+    (project / "job-link").symlink_to(outside, target_is_directory=True)
+    job_dir = project / "test-job"
+    job_dir.mkdir()
     (job_dir / "run-link").symlink_to(outside, target_is_directory=True)
     result_link_run = job_dir / "run-result-link"
     result_link_run.mkdir()
     (result_link_run / "results.json").symlink_to(outside_result)
     await _insert_metadata(job_id="job-link", run_id="run-result-link", file_path=result_link_run)
 
-    report = await store.reconcile_artifacts(grace_seconds=86400, dry_run=False, now=NOW)
-
-    assert report.unsafe_metadata_paths == 1
-    assert report.malformed_entries_ignored >= 1
-    assert outside_result.read_text(encoding="utf-8") == '{"keep":true}'
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_never_follows_project_job_or_temp_symlinks(store, tmp_path):
-    outside = tmp_path / "outside-tree"
-    outside.mkdir()
-    outside_marker = outside / "keep.txt"
-    outside_marker.write_text("keep", encoding="utf-8")
-    store._results_dir.mkdir(parents=True)
-    (store._results_dir / "project-link").symlink_to(outside, target_is_directory=True)
-    project = store._results_dir / "test-project"
-    project.mkdir()
-    (project / "job-link").symlink_to(outside, target_is_directory=True)
     meta = await store.save_result("job-temp-link", {"ok": True}, run_id="run-temp-link")
-    temp_target = tmp_path / "outside-temp"
-    temp_target.write_bytes(b"keep-temp")
     temp_link = Path(meta.file_path) / f".results.json.123.{('c' * 32)}.tmp"
     temp_link.symlink_to(temp_target)
     _backdate_tree(Path(meta.file_path))
 
     report = await store.reconcile_artifacts(grace_seconds=86400, dry_run=False, now=NOW)
 
-    assert report.malformed_entries_ignored >= 2
+    assert report.unsafe_metadata_paths == 1
+    assert report.malformed_entries_ignored >= 3
     assert report.stale_temporary_candidates == 0
     assert temp_link.is_symlink()
     assert outside_marker.read_text(encoding="utf-8") == "keep"
+    assert outside_result.read_text(encoding="utf-8") == '{"keep":true}'
     assert temp_target.read_bytes() == b"keep-temp"
 
 

@@ -22,7 +22,7 @@ import pytest
 
 import scrapeyard.storage as storage_pkg
 import scrapeyard.storage.filesystem as filesystem_module
-import scrapeyard.storage.job_crud as job_crud_module
+import scrapeyard.storage.job_lifecycle as job_crud_module
 import scrapeyard.storage.job_rows as job_rows_module
 import scrapeyard.storage.job_store as job_store_module
 import scrapeyard.storage.result_store as result_store_module
@@ -414,7 +414,7 @@ async def test_bug6_client_pool_eviction_cancel_and_evicted_hostname_logging(cap
     with pytest.raises(asyncio.CancelledError):
         await acquire_task
 
-    assert pool.entries["incoming.example.com"].in_flight == 0
+    assert pool._clients["incoming.example.com"].in_flight == 0
     allow_evicted_close.set()
     await asyncio.sleep(0.02)
 
@@ -633,7 +633,7 @@ async def test_acc3_persist_attempt_outcome_guards_metrics_and_logs_on_cas_loss(
         await persist_attempt_outcome(
             outbox,
             reserved,
-            WebhookDispatchResult(WebhookDispatchStatus.delivered, 1),
+            WebhookDispatchResult(WebhookDispatchStatus.delivered),
             policy=policy,
             now_fn=lambda: NOW,
         )
@@ -642,7 +642,6 @@ async def test_acc3_persist_attempt_outcome_guards_metrics_and_logs_on_cas_loss(
             reserved,
             WebhookDispatchResult(
                 WebhookDispatchStatus.permanent_failed,
-                1,
                 "HTTP 400",
                 WebhookDispatchReason.permanent_http_response,
             ),
@@ -654,7 +653,6 @@ async def test_acc3_persist_attempt_outcome_guards_metrics_and_logs_on_cas_loss(
             reserved,
             WebhookDispatchResult(
                 WebhookDispatchStatus.retryable_failed,
-                1,
                 "HTTP 503",
                 WebhookDispatchReason.retryable_http_response,
             ),
@@ -708,7 +706,7 @@ async def test_perf1_next_pending_wakeup_excludes_inflight_and_avoids_busy_loop(
     async def slow_send(_cfg, _payload):
         in_flight_started.set()
         await release_http.wait()
-        return WebhookDispatchResult(WebhookDispatchStatus.delivered, 1)
+        return WebhookDispatchResult(WebhookDispatchStatus.delivered)
 
     dispatcher = HttpWebhookDispatcher(
         outbox_store=store, dispatch_concurrency=1, dispatch_batch_size=2
