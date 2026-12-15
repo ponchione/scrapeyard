@@ -58,15 +58,13 @@ class ActionTaken(str, Enum):
     circuit_break = "circuit_break"
 
 
-class Job(BaseModel):
-    """Represents a scrape job (on-demand or scheduled)."""
+class _JobIdentity(BaseModel):
+    """Shared identity and schedule fields for job projections."""
 
     job_id: str = Field(..., description="Unique job identifier")
     project: str = Field(..., description="Project namespace")
     name: str = Field(..., description="Job name within the project")
-    status: JobStatus = Field(default=JobStatus.queued, description="Current job status")
-    config_yaml: str = Field(..., description="Raw YAML config for this job")
-    created_at: datetime = Field(default_factory=utc_now)
+    status: JobStatus = Field(..., description="Current job status")
     updated_at: Optional[datetime] = None
     schedule_cron: Optional[str] = Field(default=None, description="Cron expression if scheduled")
     schedule_timezone: str = Field(
@@ -74,6 +72,18 @@ class Job(BaseModel):
         description="IANA timezone used to interpret the cron expression",
     )
     schedule_enabled: bool = Field(default=True, description="Whether the schedule is enabled")
+    schedule_failure_code: Optional[str] = Field(
+        default=None,
+        description="Sanitized failure classification for the scheduled callback",
+    )
+
+
+class Job(_JobIdentity):
+    """Represents a scrape job (on-demand or scheduled)."""
+
+    status: JobStatus = Field(default=JobStatus.queued, description="Current job status")
+    config_yaml: str = Field(..., description="Raw YAML config for this job")
+    created_at: datetime = Field(default_factory=utc_now)
     current_run_id: Optional[str] = Field(
         default=None, description="Current queued or active run identifier"
     )
@@ -93,10 +103,6 @@ class Job(BaseModel):
         default=None,
         description="Most recent unresolved scheduled callback failure",
     )
-    schedule_failure_code: Optional[str] = Field(
-        default=None,
-        description="Sanitized failure classification for the scheduled callback",
-    )
     schedule_consecutive_failures: int = Field(
         default=0,
         ge=0,
@@ -104,36 +110,18 @@ class Job(BaseModel):
     )
 
 
-class JobSummary(BaseModel):
+class JobSummary(_JobIdentity):
     """The listed fields of a job, read without its stored config."""
 
-    job_id: str
-    project: str
-    name: str
-    status: JobStatus
     created_at: datetime
-    updated_at: Optional[datetime] = None
-    schedule_cron: Optional[str] = None
-    schedule_timezone: str = "UTC"
-    schedule_enabled: bool = True
     schedule_failure_at: Optional[datetime] = None
-    schedule_failure_code: Optional[str] = None
-    schedule_consecutive_failures: int = 0
+    schedule_consecutive_failures: int = Field(default=0, ge=0)
 
 
-class JobMetadata(BaseModel):
+class JobMetadata(_JobIdentity):
     """Lightweight job metadata read without decrypting its stored config."""
 
-    job_id: str
-    project: str
-    name: str
-    status: JobStatus
     current_run_id: Optional[str] = None
-    schedule_cron: Optional[str] = None
-    schedule_timezone: str = "UTC"
-    schedule_enabled: bool = True
-    schedule_failure_code: Optional[str] = None
-    updated_at: Optional[datetime] = None
     config_hash: str = ""
 
 

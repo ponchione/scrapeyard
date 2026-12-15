@@ -18,10 +18,11 @@ _PORT_RE = re.compile(r"[0-9]{1,5}")
 def _normalize(host: str) -> str | None:
     if host.endswith("."):
         host = host[:-1]
-    try:
-        return ipaddress.ip_address(host).compressed
-    except ValueError:
-        pass
+    if ":" in host or (host and host[-1].isascii() and host[-1].isdigit()):
+        try:
+            return ipaddress.ip_address(host).compressed
+        except ValueError:
+            pass
     if len(host) > 253 or _HOSTNAME_RE.fullmatch(host) is None:
         return None
     return host

@@ -10,11 +10,52 @@ from functools import lru_cache
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
+from scrapeyard.common.paths import safe_path_part
 from scrapeyard.common.request_hosts import parse_allowed_hosts
 from scrapeyard.engine.proxy import normalize_service_proxy_url
 
 _SECRET_REFERENCE_NAME_RE = re.compile(r"^SCRAPEYARD_SECRET_[A-Z0-9_]+$")
 _HEALTH_CHECK_HOST = "127.0.0.1"
+
+
+@lru_cache(maxsize=16)
+def _parse_allowed_hosts_cached(raw: str) -> frozenset[str]:
+    return parse_allowed_hosts(raw)
+
+
+def _parse_secret_reference_allowlist(raw: str) -> dict[str, frozenset[str]]:
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST must be a JSON object")
+
+    policy: dict[str, frozenset[str]] = {}
+    for project, names in parsed.items():
+        if not isinstance(project, str):
+            raise ValueError(
+                "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST project names must be strings"
+            )
+        if project != "*":
+            safe_path_part(project, label="secret-reference project")
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError(
+                "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST values must be lists of names"
+            )
+        if any(_SECRET_REFERENCE_NAME_RE.fullmatch(name) is None for name in names):
+            raise ValueError(
+                "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST contains an invalid secret name"
+            )
+        unique_names = frozenset(names)
+        if len(names) != len(unique_names):
+            raise ValueError(
+                "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST contains duplicate secret names"
+            )
+        policy[project] = unique_names
+    return policy
 
 
 class ServiceSettings(BaseSettings):
@@ -135,6 +176,10 @@ class ServiceSettings(BaseSettings):
     max_request_bytes: int = Field(default=262144, ge=0)
     health_disk_free_min_mb: int = Field(default=100, ge=0)
     health_include_projects: bool = False
+
+    _secret_reference_allowlist_cache: tuple[str, dict[str, frozenset[str]]] | None = PrivateAttr(
+        default=None
+    )
     health_probe_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     metrics_refresh_interval_seconds: float = Field(default=5.0, ge=0, le=60)
 
@@ -143,10 +188,6 @@ class ServiceSettings(BaseSettings):
     qualification_mode: bool = False
     qualification_crash_point: str = ""
     qualification_marker_dir: str = "/run/scrapeyard-qualification"
-
-    _secret_reference_allowlist_cache: tuple[str, dict[str, frozenset[str]]] | None = PrivateAttr(
-        default=None
-    )
 
     model_config = {
         "env_prefix": "SCRAPEYARD_",
@@ -185,9 +226,9 @@ class ServiceSettings(BaseSettings):
             )
         if self.webhook_dispatch_batch_size < self.webhook_dispatch_concurrency:
             raise ValueError("webhook_dispatch_batch_size must be >= webhook_dispatch_concurrency")
-        if self.qualification_crash_point and not self.qualification_mode:
-            raise ValueError("qualification_crash_point requires qualification_mode=true")
         if self.qualification_crash_point:
+            if not self.qualification_mode:
+                raise ValueError("qualification_crash_point requires qualification_mode=true")
             from scrapeyard.common.qualification import QUALIFICATION_CRASH_POINTS
 
             if self.qualification_crash_point not in QUALIFICATION_CRASH_POINTS:
@@ -247,7 +288,7 @@ class ServiceSettings(BaseSettings):
     def parsed_allowed_hosts(self) -> frozenset[str]:
         """Return the hosts a request may name; empty when any is accepted."""
 
-        return parse_allowed_hosts(self.allowed_hosts)
+        return _parse_allowed_hosts_cached(self.allowed_hosts)
 
     def parsed_api_keys(self) -> set[str]:
         return {k.strip() for k in self.api_keys.split(",") if k.strip()}
@@ -259,43 +300,7 @@ class ServiceSettings(BaseSettings):
         cached = self._secret_reference_allowlist_cache
         if cached is not None and cached[0] == raw:
             return cached[1]
-        if not raw.strip():
-            policy: dict[str, frozenset[str]] = {}
-            self._secret_reference_allowlist_cache = (raw, policy)
-            return policy
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError("SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST must be valid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST must be a JSON object")
-
-        policy = {}
-        for project, names in parsed.items():
-            if not isinstance(project, str):
-                raise ValueError(
-                    "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST project names must be strings"
-                )
-            if project != "*":
-                from scrapeyard.common.paths import safe_path_part
-
-                safe_path_part(project, label="secret-reference project")
-            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-                raise ValueError(
-                    "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST values must be lists of names"
-                )
-            invalid_names = [
-                name for name in names if _SECRET_REFERENCE_NAME_RE.fullmatch(name) is None
-            ]
-            if invalid_names:
-                raise ValueError(
-                    "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST contains an invalid secret name"
-                )
-            if len(names) != len(set(names)):
-                raise ValueError(
-                    "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST contains duplicate secret names"
-                )
-            policy[project] = frozenset(names)
+        policy = _parse_secret_reference_allowlist(raw)
         self._secret_reference_allowlist_cache = (raw, policy)
         return policy
 

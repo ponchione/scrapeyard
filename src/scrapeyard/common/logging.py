@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 
 
@@ -17,6 +18,7 @@ class _JsonFormatter(logging.Formatter):
 
     def __init__(self) -> None:
         super().__init__(datefmt="%Y-%m-%dT%H:%M:%S")
+        self._redact: Callable[[str], str] | None = None
 
     def format(self, record: logging.LogRecord) -> str:
         # Let the base class handle %(message)s interpolation and exception info.
@@ -29,9 +31,13 @@ class _JsonFormatter(logging.Formatter):
             message = f"{message}\n{record.stack_info}"
         # This formatter is the final defense for third-party exceptions emitted
         # while a run-scoped deployment-secret redaction context is active.
-        from scrapeyard.engine.url_guard import redact_userinfo_in_text
+        redact = self._redact
+        if redact is None:
+            from scrapeyard.engine.url_guard import redact_userinfo_in_text
 
-        message = redact_userinfo_in_text(message)
+            self._redact = redact = redact_userinfo_in_text
+
+        message = redact(message)
         return json.dumps(
             {
                 "time": self.formatTime(record, self.datefmt),

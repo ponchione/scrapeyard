@@ -74,7 +74,7 @@ def url_site(url: str) -> str | None:
     return host_site(hostname) if hostname else None
 
 
-@dataclass
+@dataclass(slots=True)
 class _Counts:
     requests: int = 0
     blocked: int = 0
@@ -90,7 +90,7 @@ class _Counts:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class _HostCounts(_Counts):
     third_party: bool = False
     types: dict[str, _Counts] = field(default_factory=dict)
@@ -122,16 +122,20 @@ class HostTraffic:
 
     def _counts(self, url: str, site: str | None) -> _HostCounts:
         hostname = url_hostname(url) or "unknown-host"
-        third_party = site is not None and host_site(hostname) != site
         counts = self._hosts.get(hostname)
-        if counts is None:
-            if len(self._hosts) >= self._max_hosts:
-                hostname = _OTHER_HOSTS[third_party]
-                counts = self._hosts.get(hostname)
-            if counts is None:
-                counts = self._hosts[hostname] = _HostCounts(third_party=third_party)
-        elif not third_party:
-            counts.third_party = False
+        if counts is not None and not counts.third_party:
+            return counts
+        third_party = site is not None and host_site(hostname) != site
+        if counts is not None:
+            if not third_party:
+                counts.third_party = False
+            return counts
+        if len(self._hosts) >= self._max_hosts:
+            hostname = _OTHER_HOSTS[third_party]
+            counts = self._hosts.get(hostname)
+            if counts is not None:
+                return counts
+        counts = self._hosts[hostname] = _HostCounts(third_party=third_party)
         return counts
 
     def request(self, url: str, site: str | None, resource_type: str = "other") -> None:
@@ -158,25 +162,16 @@ class HostTraffic:
             counts.of_type(resource_type).bytes += amount
 
     def snapshot(self, *, reported_hosts: int = REPORTED_HOSTS) -> dict[str, Any]:
-        ranked = sorted(
-            self._hosts.items(),
-            key=lambda item: (
-                -item[1].requests, -item[1].bytes, -item[1].blocked, -item[1].cached, item[0],
-            ),
-        )
-
-        def totals(third_party: bool) -> dict[str, int]:
-            group = [counts for _, counts in ranked if counts.third_party is third_party]
-            return {
-                "hosts": len(group),
-                "requests": sum(counts.requests for counts in group),
-                "blocked": sum(counts.blocked for counts in group),
-                "cached": sum(counts.cached for counts in group),
-                "bytes": sum(counts.bytes for counts in group),
-            }
-
+        first = {"hosts": 0, "requests": 0, "blocked": 0, "cached": 0, "bytes": 0}
+        third = {"hosts": 0, "requests": 0, "blocked": 0, "cached": 0, "bytes": 0}
         by_type = {name: _Counts() for name in RESOURCE_TYPES}
-        for _, counts in ranked:
+        for counts in self._hosts.values():
+            party = third if counts.third_party else first
+            party["hosts"] += 1
+            party["requests"] += counts.requests
+            party["blocked"] += counts.blocked
+            party["cached"] += counts.cached
+            party["bytes"] += counts.bytes
             for name, typed in counts.types.items():
                 total = by_type[name]
                 total.requests += typed.requests
@@ -184,7 +179,12 @@ class HostTraffic:
                 total.cached += typed.cached
                 total.bytes += typed.bytes
 
-        first, third = totals(False), totals(True)
+        ranked = sorted(
+            self._hosts.items(),
+            key=lambda item: (
+                -item[1].requests, -item[1].bytes, -item[1].blocked, -item[1].cached, item[0],
+            ),
+        )
         return {
             "requests": first["requests"] + third["requests"],
             "blocked": first["blocked"] + third["blocked"],
