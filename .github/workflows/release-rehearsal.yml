@@ -6,10 +6,12 @@ on:
       - docker-compose.yml
       - scripts/install_container_runtime.sh
       - scripts/release_artifact.py
+      - scripts/resolve_reusable_release.py
       - scripts/run_deployment_rehearsal.sh
       - security/**
       - tests/rehearsal/**
       - tests/unit/test_deployment_rehearsal.py
+      - tests/unit/test_resolve_reusable_release.py
       - .github/workflows/release-rehearsal.yml
   workflow_dispatch:
     inputs:
@@ -21,6 +23,11 @@ on:
         description: Commit to roll back to (default, the release commit's parent)
         required: false
         type: string
+      use_build_cache:
+        description: Reuse main BuildKit layer cache instead of a clean no-cache build
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -32,11 +39,18 @@ concurrency:
 jobs:
   revisions:
     name: Select the candidate and the previous revision
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       candidate: ${{ steps.revisions.outputs.candidate }}
       previous: ${{ steps.revisions.outputs.previous }}
+      previous_reusable: ${{ steps.previous_artifact.outputs.previous_reusable }}
+      previous_run_id: ${{ steps.previous_artifact.outputs.previous_run_id }}
+      previous_artifact_id: ${{ steps.previous_artifact.outputs.previous_artifact_id }}
+      previous_artifact_digest: ${{ steps.previous_artifact.outputs.previous_artifact_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,32 +74,155 @@ jobs:
           fi
           echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
+      - name: Check for a verified main release artifact for the previous revision
+        id: previous_artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.revisions.outputs.previous }}
+        run: |
+          python3 scripts/resolve_reusable_release.py find \
+            --repo "$GITHUB_REPOSITORY" \
+            --revision "$PREVIOUS" \
+            --github-output "$GITHUB_OUTPUT"
 
-  release:
-    # The two releases are built, scanned and qualified on separate runners at
-    # the same time; on one runner they took about 21 of the lane's 35 minutes
-    # one after the other (2026-10-21). Each is a clean Docker host, so neither
-    # build reuses the other's layers.
-    name: Build, scan and qualify the ${{ matrix.role }} release
+  previous-release:
+    # Reuse a verified main workflow_dispatch release artifact for the previous
+    # revision when one exists and passes digest, checksum, ownership, classic-
+    # store, and verify --scanned checks; fall back automatically to building
+    # from source otherwise.
+    name: Prepare the previous release
+    needs: revisions
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+    env:
+      REVISION: ${{ needs.revisions.outputs.previous }}
+      PREVIOUS_REUSABLE: ${{ needs.revisions.outputs.previous_reusable }}
+      PREVIOUS_RUN_ID: ${{ needs.revisions.outputs.previous_run_id }}
+      PREVIOUS_ARTIFACT_ID: ${{ needs.revisions.outputs.previous_artifact_id }}
+      PREVIOUS_ARTIFACT_DIGEST: ${{ needs.revisions.outputs.previous_artifact_digest }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Needed both for ancestor verification and source fallback builds.
+          fetch-depth: 0
+      - name: Verify reusable main release artifact if available
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$PREVIOUS_REUSABLE" = "true" ]; then
+            if python3 scripts/resolve_reusable_release.py fetch \
+              --repo "$GITHUB_REPOSITORY" \
+              --revision "$REVISION" \
+              --artifact-id "$PREVIOUS_ARTIFACT_ID" \
+              --digest "$PREVIOUS_ARTIFACT_DIGEST" \
+              --verify-only; then
+              echo "Reusing verified release artifact ${PREVIOUS_ARTIFACT_ID} from main run ${PREVIOUS_RUN_ID}."
+              echo "reused=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Reusable artifact verification failed; falling back to building previous release from source." >&2
+          fi
+          echo "reused=false" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned container runtime packages
+        if: steps.reuse.outputs.reused != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/runtime-apt-cache
+          key: runtime-debs-${{ runner.os }}-${{ hashFiles('scripts/install_container_runtime.sh') }}
+      - name: Install the container runtime the deployment guide names
+        if: steps.reuse.outputs.reused != 'true'
+        # Before anything is built: the runner image's Docker is replaced.
+        run: sudo SCRAPEYARD_RUNTIME_APT_CACHE_DIR="$RUNNER_TEMP/runtime-apt-cache" ./scripts/install_container_runtime.sh
+      - name: Show Docker runner capacity
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          docker version
+          docker compose version
+          runc --version
+          df -h . /var/lib/docker "$RUNNER_TEMP" || true
+          free -h
+      - name: Export previous revision source for cached build
+        if: steps.reuse.outputs.reused != 'true' && (github.event_name == 'pull_request' || inputs.use_build_cache == true)
+        run: |
+          mkdir -p "$RUNNER_TEMP/previous-src"
+          git archive "$REVISION" | tar -x -C "$RUNNER_TEMP/previous-src"
+      - if: steps.reuse.outputs.reused != 'true' && (github.event_name == 'pull_request' || inputs.use_build_cache == true)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build previous image with read-only main BuildKit cache
+        if: steps.reuse.outputs.reused != 'true' && (github.event_name == 'pull_request' || inputs.use_build_cache == true)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/previous-src
+          push: false
+          load: true
+          tags: scrapeyard-release-prebuilt:${{ env.REVISION }}
+          labels: org.opencontainers.image.revision=${{ env.REVISION }}
+          cache-from: type=gha,scope=main
+      - name: Build, scan and qualify the previous release
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          args=(
+            create
+            "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
+            --revision "$REVISION"
+          )
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "${{ inputs.use_build_cache }}" = "true" ]; then
+            args+=(--prebuilt-image "scrapeyard-release-prebuilt:$REVISION")
+          fi
+          python3 scripts/release_artifact.py "${args[@]}"
+      - name: Pack the previous release as an operator receives it
+        if: steps.reuse.outputs.reused != 'true'
+        # Root runs a release, so the archive must not carry this runner's account.
+        run: |
+          archive="scrapeyard-release-$REVISION.tar.zst"
+          tar -C "$RUNNER_TEMP/scrapeyard-releases" --owner=0 --group=0 --numeric-owner \
+            --use-compress-program="zstd -T0" -cf "$archive" "scrapeyard-release-$REVISION"
+          sha256sum "$archive" | tee "$archive.sha256"
+      - name: Hand the previous release to the rehearsal
+        if: steps.reuse.outputs.reused != 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-previous
+          path: |
+            scrapeyard-release-${{ env.REVISION }}.tar.zst
+            scrapeyard-release-${{ env.REVISION }}.tar.zst.sha256
+          # The archive is already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  candidate-release:
+    # Dispatched production releases default to a clean no-cache build for
+    # supply-chain reproducibility. Pull request rehearsals may read the PR and
+    # main BuildKit caches (read-only) to avoid duplicating cold builds.
+    name: Build, scan and qualify the candidate release
     needs: revisions
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      # A rehearsal needs both releases; stop the other when one fails.
-      fail-fast: true
-      matrix:
-        role: [previous, candidate]
     env:
-      REVISION: ${{ needs.revisions.outputs[matrix.role] }}
+      REVISION: ${{ needs.revisions.outputs.candidate }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The release is built from a commit, not from the working tree.
           fetch-depth: 0
+      - name: Cache pinned container runtime packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/runtime-apt-cache
+          key: runtime-debs-${{ runner.os }}-${{ hashFiles('scripts/install_container_runtime.sh') }}
       - name: Install the container runtime the deployment guide names
         # Before anything is built: the runner image's Docker is replaced.
-        run: sudo ./scripts/install_container_runtime.sh
+        run: sudo SCRAPEYARD_RUNTIME_APT_CACHE_DIR="$RUNNER_TEMP/runtime-apt-cache" ./scripts/install_container_runtime.sh
       - name: Show Docker runner capacity
         run: |
           docker version
@@ -93,22 +230,59 @@ jobs:
           runc --version
           df -h . /var/lib/docker "$RUNNER_TEMP" || true
           free -h
-      - name: Build, scan and qualify the release
-        run: >-
-          python3 scripts/release_artifact.py create
-          "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
-          --revision "$REVISION"
-      - name: Pack the release as an operator receives it
+      - name: Export candidate revision source for cached build
+        id: candidate_src
+        if: github.event_name == 'pull_request' || inputs.use_build_cache == true
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/candidate-src"
+          git archive "$REVISION" | tar -x -C "$RUNNER_TEMP/candidate-src"
+          # PR runs read PR + main scopes (never writing to main); dispatch cache reads only main.
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            {
+              echo "cache_from<<EOF"
+              echo "type=gha,scope=pr-${PR_NUMBER}"
+              echo "type=gha,scope=main"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "cache_from=type=gha,scope=main" >> "$GITHUB_OUTPUT"
+          fi
+      - if: github.event_name == 'pull_request' || inputs.use_build_cache == true
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build candidate image with read-only scoped BuildKit cache
+        if: github.event_name == 'pull_request' || inputs.use_build_cache == true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/candidate-src
+          push: false
+          load: true
+          tags: scrapeyard-release-prebuilt:${{ env.REVISION }}
+          labels: org.opencontainers.image.revision=${{ env.REVISION }}
+          cache-from: ${{ steps.candidate_src.outputs.cache_from }}
+      - name: Build, scan and qualify the candidate release
+        run: |
+          args=(
+            create
+            "$RUNNER_TEMP/scrapeyard-releases/scrapeyard-release-$REVISION"
+            --revision "$REVISION"
+          )
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "${{ inputs.use_build_cache }}" = "true" ]; then
+            args+=(--prebuilt-image "scrapeyard-release-prebuilt:$REVISION")
+          fi
+          python3 scripts/release_artifact.py "${args[@]}"
+      - name: Pack the candidate release as an operator receives it
         # Root runs a release, so the archive must not carry this runner's account.
         run: |
           archive="scrapeyard-release-$REVISION.tar.zst"
           tar -C "$RUNNER_TEMP/scrapeyard-releases" --owner=0 --group=0 --numeric-owner \
             --use-compress-program="zstd -T0" -cf "$archive" "scrapeyard-release-$REVISION"
           sha256sum "$archive" | tee "$archive.sha256"
-      - name: Hand the release to the rehearsal
+      - name: Hand the candidate release to the rehearsal
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-${{ matrix.role }}
+          name: release-candidate
           path: |
             scrapeyard-release-${{ env.REVISION }}.tar.zst
             scrapeyard-release-${{ env.REVISION }}.tar.zst.sha256
@@ -120,23 +294,51 @@ jobs:
 
   release-rehearsal:
     name: Retained release / deploy and roll back
-    needs: [revisions, release]
+    needs: [revisions, previous-release, candidate-release]
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       CANDIDATE: ${{ needs.revisions.outputs.candidate }}
       PREVIOUS: ${{ needs.revisions.outputs.previous }}
+      PREVIOUS_REUSED: ${{ needs.previous-release.outputs.reused }}
+      PREVIOUS_ARTIFACT_ID: ${{ needs.revisions.outputs.previous_artifact_id }}
+      PREVIOUS_ARTIFACT_DIGEST: ${{ needs.revisions.outputs.previous_artifact_digest }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache pinned container runtime packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/runtime-apt-cache
+          key: runtime-debs-${{ runner.os }}-${{ hashFiles('scripts/install_container_runtime.sh') }}
       - name: Install the container runtime the deployment guide names
         # Before anything is loaded: the runner image's Docker is replaced.
-        run: sudo ./scripts/install_container_runtime.sh
+        run: sudo SCRAPEYARD_RUNTIME_APT_CACHE_DIR="$RUNNER_TEMP/runtime-apt-cache" ./scripts/install_container_runtime.sh
       - name: Install age for the backup rehearsal
         # The distribution's package, as the deployment guide installs it on a host.
+        # Scope the apt refresh to Ubuntu's own sources first to skip third-party PPAs.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends age
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            only_ubuntu="$(mktemp -d)"
+            ln -s /etc/apt/sources.list.d/ubuntu.sources "$only_ubuntu/ubuntu.sources"
+            if ! sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::Languages=none \
+              -o Dir::Etc::sourcelist=/dev/null \
+              -o "Dir::Etc::sourceparts=$only_ubuntu" \
+              -o APT::Get::List-Cleanup=0 || \
+              ! sudo apt-get install -y -q --no-install-recommends age; then
+              rm -rf -- "$only_ubuntu"
+              sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::Languages=none
+              sudo apt-get install -y -q --no-install-recommends age
+            else
+              rm -rf -- "$only_ubuntu"
+            fi
+          else
+            sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::Languages=none
+            sudo apt-get install -y -q --no-install-recommends age
+          fi
           dpkg-query -W age
       - name: Show Docker runner capacity
         run: |
@@ -146,11 +348,30 @@ jobs:
           df -h . /var/lib/docker "$RUNNER_TEMP" || true
           free -h
       - name: Receive both releases
+        if: needs.previous-release.outputs.reused != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: ${{ runner.temp }}/release-archives
           merge-multiple: true
+      - name: Receive candidate release
+        if: needs.previous-release.outputs.reused == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/release-archives
+      - name: Receive verified reusable previous release from main
+        if: needs.previous-release.outputs.reused == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/resolve_reusable_release.py fetch \
+            --repo "$GITHUB_REPOSITORY" \
+            --revision "$PREVIOUS" \
+            --artifact-id "$PREVIOUS_ARTIFACT_ID" \
+            --digest "$PREVIOUS_ARTIFACT_DIGEST" \
+            --output-dir "$RUNNER_TEMP/release-archives" \
+            --archive-only
       - name: Check and unpack both releases
         # This host built neither release; every image comes from the archives.
         run: |

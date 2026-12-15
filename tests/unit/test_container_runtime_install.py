@@ -49,7 +49,7 @@ esac
     "gpgconf": ":",
     "dpkg": "echo amd64",
     "apt-get": 'echo "apt-get $*" >> "$SHIM_LOG"',
-    "apt-cache": 'cat "$SHIM_DIR/madison-$2"',
+    "apt-cache": 'shift; for pkg in "$@"; do cat "$SHIM_DIR/madison-$pkg"; done',
     "systemctl": 'echo "systemctl $*" >> "$SHIM_LOG"',
     "sleep": ":",
     "containerd": 'echo "containerd containerd.io v${FAKE_CONTAINERD} 442cb34bda9a"',
@@ -338,3 +338,15 @@ fi
     assert apt_lines[2].startswith("apt-get update ")
     assert "Dir::Etc::sourcelist=" not in apt_lines[2]
     assert apt_lines[3].startswith("apt-get install ")
+
+
+def test_installer_supports_optional_apt_deb_cache_directory(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "deb-cache"
+
+    result, log, _ = _run(tmp_path, SCRAPEYARD_RUNTIME_APT_CACHE_DIR=str(cache_dir))
+
+    assert result.returncode == 0, result.stderr
+    assert (cache_dir / "partial").is_dir()
+    install = next(line for line in log.splitlines() if line.startswith("apt-get install "))
+    assert f"Dir::Cache::Archives={cache_dir}" in install
+    assert "APT::Keep-Downloaded-Packages=true" in install

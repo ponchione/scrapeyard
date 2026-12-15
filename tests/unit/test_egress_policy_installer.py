@@ -1,143 +1,228 @@
 from __future__ import annotations
 
 import fcntl
+import ipaddress
 import json
 import os
-import shlex
 import shutil
 import signal
+import socket
+import socketserver
 import subprocess
-import sys
-import textwrap
+import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-_IPTABLES_SHIM = r"""
-import json
-import os
-import sys
+_SHIM_STATE_LOCKS: dict[str, threading.Lock] = {}
+_SHIM_STATE_LOCKS_GUARD = threading.Lock()
+_SHIM_PORT: int = 0
 
-tool = os.environ.get("SHIM_TOOL") or os.path.basename(sys.argv[0])
-args = sys.argv[1:]
-root = os.environ["SHIM_STATE_DIR"]
-state_path = os.path.join(root, f"{tool}.json")
-if os.path.exists(state_path):
-    with open(state_path, encoding="utf-8") as state_file:
-        state = json.load(state_file)
-else:
-    state = {"chains": {"DOCKER-USER": []}, "jumps": [], "interfaces": {}}
-interfaces = state.setdefault("interfaces", {})
-host_jumps = state.setdefault("input", [])
-interface = args[args.index("-i") + 1] if "-i" in args else None
-mutations = {"-N", "-A", "-I", "-D", "-F", "-X"}
-if args and args[0] in mutations:
-    counter_path = os.path.join(root, "mutation-count")
-    if os.path.exists(counter_path):
-        with open(counter_path, encoding="utf-8") as counter_file:
-            count = int(counter_file.read()) + 1
-    else:
-        count = 1
-    with open(counter_path, "w", encoding="utf-8") as counter_file:
-        counter_file.write(str(count))
-    with open(os.path.join(root, "mutations.log"), "a", encoding="utf-8") as log:
-        log.write(f"{count}\t{tool}\t{' '.join(args)}\n")
-    if count == int(os.environ.get("FAIL_AT", "0")):
-        raise SystemExit(91)
 
-def save():
-    with open(state_path, "w", encoding="utf-8") as state_file:
-        state_file.write(json.dumps(state, sort_keys=True))
+def _state_lock(root: str) -> threading.Lock:
+    with _SHIM_STATE_LOCKS_GUARD:
+        lock = _SHIM_STATE_LOCKS.get(root)
+        if lock is None:
+            lock = threading.Lock()
+            _SHIM_STATE_LOCKS[root] = lock
+        return lock
 
-if len(args) > 1 and args[1] == "INPUT":
-    # The host's INPUT chain: a list of [interface, chain] jumps.
-    if args[0] == "-S":
-        for jump_interface, chain in host_jumps:
-            print(f"-A INPUT -i {jump_interface} -j {chain}")
-        raise SystemExit(0)
-    jump = [interface, args[args.index("-j") + 1]]
-    if args[0] == "-C":
-        raise SystemExit(0 if jump in host_jumps else 1)
-    if args[0] == "-I":
-        if jump[1] not in state["chains"]:
-            raise SystemExit(1)
-        host_jumps.insert(0, jump)
-    elif args[0] == "-D":
-        if jump not in host_jumps:
-            raise SystemExit(1)
-        host_jumps.remove(jump)
-    else:
-        raise SystemExit(f"unsupported shim command: {tool} {' '.join(args)}")
-    save()
-    raise SystemExit(0)
-if args[:2] == ["-S", "DOCKER-USER"]:
-    for chain in state["jumps"]:
-        print(f"-A DOCKER-USER -i {interfaces.get(chain, 'br-test')} -j {chain}")
-    raise SystemExit(0)
-if args[:2] == ["-C", "FORWARD"]:
-    # Docker's own jump from FORWARD; a flush of the host's rules removes it.
-    raise SystemExit(0 if state.get("forward", True) else 1)
-if args and args[0] == "-S":
-    if args[1] not in state["chains"]:
-        raise SystemExit(1)
-    # As iptables lists a chain: addresses in their canonical spelling with a
-    # prefix length, and a REJECT with its default answer spelled out.
-    import ipaddress
-    print(f"-N {args[1]}")
-    for rule in state["chains"][args[1]]:
-        words = rule.split()
-        for index, word in enumerate(words[:-1]):
-            if word in ("-s", "-d"):
-                words[index + 1] = ipaddress.ip_network(words[index + 1], strict=False).compressed
-        if words[-2:] == ["-j", "REJECT"]:
-            words += ["--reject-with", "icmp6-port-unreachable" if tool == "ip6tables" else "icmp-port-unreachable"]
-        print(f"-A {args[1]} {' '.join(words)}")
-    raise SystemExit(0)
-if args[:2] == ["-C", "DOCKER-USER"]:
-    chain = args[args.index("-j") + 1]
-    present = chain in state["jumps"] and interfaces.get(chain, "br-test") == interface
-    raise SystemExit(0 if present else 1)
-if args and args[0] == "-N":
-    chain = args[1]
-    if chain in state["chains"]:
-        raise SystemExit(1)
-    state["chains"][chain] = []
-elif args and args[0] == "-A":
-    chain = args[1]
-    if chain not in state["chains"]:
-        raise SystemExit(1)
-    state["chains"][chain].append(" ".join(args[2:]))
-elif args[:2] == ["-I", "DOCKER-USER"]:
-    chain = args[args.index("-j") + 1]
-    if chain not in state["chains"]:
-        raise SystemExit(1)
-    state["jumps"].insert(0, chain)
-    interfaces[chain] = interface
-elif args[:2] == ["-D", "DOCKER-USER"]:
-    chain = args[args.index("-j") + 1]
-    if chain not in state["jumps"] or interfaces.get(chain, "br-test") != interface:
-        raise SystemExit(1)
-    state["jumps"].remove(chain)
-    interfaces.pop(chain, None)
-elif args and args[0] == "-F":
-    if args[1] not in state["chains"]:
-        raise SystemExit(1)
-    state["chains"][args[1]] = []
-elif args and args[0] == "-X":
-    chain = args[1]
-    if chain not in state["chains"] or chain in state["jumps"]:
-        raise SystemExit(1)
-    if any(chain == jumped for _interface, jumped in host_jumps):
-        raise SystemExit(1)
-    del state["chains"][chain]
-else:
-    raise SystemExit(f"unsupported shim command: {tool} {' '.join(args)}")
-save()
-if args[0] in mutations and count == int(os.environ.get("SIGNAL_AT", "0")):
-    # A stop that lands just after this command, as systemd's would.
-    import signal
-    os.kill(os.getppid(), getattr(signal, os.environ["SIGNAL_NAME"]))
+
+def _handle_iptables_call(
+    tool: str,
+    ppid: int,
+    root: str,
+    fail_at: int,
+    signal_at: int,
+    signal_name: str,
+    args: list[str],
+) -> tuple[int, str]:
+    """In-process iptables/ip6tables state machine backing the fast bash shims."""
+    with _state_lock(root):
+        state_path = os.path.join(root, f"{tool}.json")
+        if os.path.exists(state_path):
+            with open(state_path, encoding="utf-8") as state_file:
+                state = json.load(state_file)
+        else:
+            state = {"chains": {"DOCKER-USER": []}, "jumps": [], "interfaces": {}}
+        interfaces = state.setdefault("interfaces", {})
+        host_jumps = state.setdefault("input", [])
+        interface = args[args.index("-i") + 1] if "-i" in args else None
+        mutations = {"-N", "-A", "-I", "-D", "-F", "-X"}
+        count = 0
+        if args and args[0] in mutations:
+            counter_path = os.path.join(root, "mutation-count")
+            if os.path.exists(counter_path):
+                with open(counter_path, encoding="utf-8") as counter_file:
+                    count = int(counter_file.read()) + 1
+            else:
+                count = 1
+            with open(counter_path, "w", encoding="utf-8") as counter_file:
+                counter_file.write(str(count))
+            with open(os.path.join(root, "mutations.log"), "a", encoding="utf-8") as log:
+                log.write(f"{count}\t{tool}\t{' '.join(args)}\n")
+            if count == fail_at:
+                return 91, ""
+
+        def save() -> None:
+            with open(state_path, "w", encoding="utf-8") as state_file:
+                state_file.write(json.dumps(state, sort_keys=True))
+
+        if len(args) > 1 and args[1] == "INPUT":
+            if args[0] == "-S":
+                out = "".join(
+                    f"-A INPUT -i {jump_interface} -j {chain}\n"
+                    for jump_interface, chain in host_jumps
+                )
+                return 0, out
+            jump = [interface, args[args.index("-j") + 1]]
+            if args[0] == "-C":
+                return (0 if jump in host_jumps else 1), ""
+            if args[0] == "-I":
+                if jump[1] not in state["chains"]:
+                    return 1, ""
+                host_jumps.insert(0, jump)
+            elif args[0] == "-D":
+                if jump not in host_jumps:
+                    return 1, ""
+                host_jumps.remove(jump)
+            else:
+                return 1, f"unsupported shim command: {tool} {' '.join(args)}\n"
+            save()
+            return 0, ""
+
+        if args[:2] == ["-S", "DOCKER-USER"]:
+            out = "".join(
+                f"-A DOCKER-USER -i {interfaces.get(chain, 'br-test')} -j {chain}\n"
+                for chain in state["jumps"]
+            )
+            return 0, out
+        if args[:2] == ["-C", "FORWARD"]:
+            return (0 if state.get("forward", True) else 1), ""
+        if args and args[0] == "-S":
+            if args[1] not in state["chains"]:
+                return 1, ""
+            lines = [f"-N {args[1]}"]
+            for rule in state["chains"][args[1]]:
+                words = rule.split()
+                for index, word in enumerate(words[:-1]):
+                    if word in ("-s", "-d"):
+                        words[index + 1] = ipaddress.ip_network(
+                            words[index + 1], strict=False
+                        ).compressed
+                if words[-2:] == ["-j", "REJECT"]:
+                    words += [
+                        "--reject-with",
+                        "icmp6-port-unreachable" if tool == "ip6tables" else "icmp-port-unreachable",
+                    ]
+                lines.append(f"-A {args[1]} {' '.join(words)}")
+            return 0, "\n".join(lines) + "\n"
+        if args[:2] == ["-C", "DOCKER-USER"]:
+            chain = args[args.index("-j") + 1]
+            present = chain in state["jumps"] and interfaces.get(chain, "br-test") == interface
+            return (0 if present else 1), ""
+        if args and args[0] == "-N":
+            chain = args[1]
+            if chain in state["chains"]:
+                return 1, ""
+            state["chains"][chain] = []
+        elif args and args[0] == "-A":
+            chain = args[1]
+            if chain not in state["chains"]:
+                return 1, ""
+            state["chains"][chain].append(" ".join(args[2:]))
+        elif args[:2] == ["-I", "DOCKER-USER"]:
+            chain = args[args.index("-j") + 1]
+            if chain not in state["chains"]:
+                return 1, ""
+            state["jumps"].insert(0, chain)
+            interfaces[chain] = interface
+        elif args[:2] == ["-D", "DOCKER-USER"]:
+            chain = args[args.index("-j") + 1]
+            if chain not in state["jumps"] or interfaces.get(chain, "br-test") != interface:
+                return 1, ""
+            state["jumps"].remove(chain)
+            interfaces.pop(chain, None)
+        elif args and args[0] == "-F":
+            if args[1] not in state["chains"]:
+                return 1, ""
+            state["chains"][args[1]] = []
+        elif args and args[0] == "-X":
+            chain = args[1]
+            if chain not in state["chains"] or chain in state["jumps"]:
+                return 1, ""
+            if any(chain == jumped for _interface, jumped in host_jumps):
+                return 1, ""
+            del state["chains"][chain]
+        else:
+            return 1, f"unsupported shim command: {tool} {' '.join(args)}\n"
+        save()
+        if args[0] in mutations and count == signal_at and signal_name:
+            os.kill(ppid, getattr(signal, signal_name))
+        return 0, ""
+
+
+class _ShimServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+
+class _ShimHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        header = self.rfile.readline().decode("utf-8").rstrip("\r\n")
+        if not header:
+            return
+        tool, ppid_s, root, fail_at_s, signal_at_s, signal_name = header.split("\t", 5)
+        argc = int(self.rfile.readline().decode("utf-8").strip())
+        args = [self.rfile.readline().decode("utf-8").rstrip("\r\n") for _ in range(argc)]
+        status, stdout = _handle_iptables_call(
+            tool,
+            int(ppid_s),
+            root,
+            int(fail_at_s),
+            int(signal_at_s),
+            signal_name,
+            args,
+        )
+        self.wfile.write(f"{status}\n{stdout}".encode())
+        self.wfile.flush()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shim_server() -> Iterator[int]:
+    global _SHIM_PORT
+    server = _ShimServer(("127.0.0.1", 0), _ShimHandler)
+    _SHIM_PORT = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _SHIM_PORT
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _SHIM_PORT = 0
+
+
+_IPTABLES_CLIENT_SHIM = """#!/usr/bin/env bash
+exec 3<>"/dev/tcp/127.0.0.1/${SHIM_PORT}"
+printf -v payload '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n%s\\n' \\
+  "${0##*/}" "$PPID" "$SHIM_STATE_DIR" "${FAIL_AT:-0}" "${SIGNAL_AT:-0}" "${SIGNAL_NAME:-}" "$#"
+if (($# > 0)); then
+  printf -v args '%s\\n' "$@"
+  payload+="$args"
+fi
+printf '%s' "$payload" >&3
+IFS= read -r status <&3
+while IFS= read -r line <&3; do
+  printf '%s\\n' "$line"
+done
+exec 3<&-
+exit "${status:-1}"
 """
 
 
@@ -191,19 +276,7 @@ def _shim_bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shim = bin_dir / "iptables"
-    body = textwrap.dedent(_IPTABLES_SHIM).lstrip()
-    shebang = f"#!{sys.executable} -S\n"
-    if " " not in sys.executable and len(shebang) <= 127:
-        shim.write_text(shebang + body, encoding="utf-8")
-    else:
-        shim_script = bin_dir / "_iptables_shim.py"
-        shim_script.write_text(body, encoding="utf-8")
-        shim.write_text(
-            "#!/bin/sh\n"
-            f'SHIM_TOOL="${{0##*/}}" exec {shlex.quote(sys.executable)} -S '
-            f"{shlex.quote(os.fspath(shim_script))} \"$@\"\n",
-            encoding="utf-8",
-        )
+    shim.write_text(_IPTABLES_CLIENT_SHIM, encoding="utf-8")
     shim.chmod(0o755)
     (bin_dir / "ip6tables").symlink_to(shim)
     modprobe = bin_dir / "modprobe"
@@ -220,9 +293,11 @@ def _environment(bin_dir: Path, state_dir: Path) -> dict[str, str]:
     for name in tuple(environment):
         if name.startswith("COV_CORE_") or name == "COVERAGE_PROCESS_START":
             environment.pop(name)
+    assert _SHIM_PORT > 0
     environment.update(
         {
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SHIM_PORT": str(_SHIM_PORT),
             "SHIM_STATE_DIR": os.fspath(state_dir),
             "SCRAPEYARD_EGRESS_INTERFACE": "br-test",
             "SCRAPEYARD_EGRESS_POLICY_ID": "test",

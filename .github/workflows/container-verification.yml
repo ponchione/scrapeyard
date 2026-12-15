@@ -1,0 +1,408 @@
+name: Container verification
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - docker-compose.yml
+      - docker-compose.local.yml
+      - docker-compose.smoke.yml
+      - docker-compose.qualification.yml
+      - poetry.lock
+      - pyproject.toml
+      - security/**
+      - scripts/container-entrypoint.sh
+      - scripts/install_container_runtime.sh
+      - scripts/qualification_backup.py
+      - scripts/run_container_browser_smoke.sh
+      - scripts/run_container_security_scan.sh
+      - scripts/run_release_qualification.sh
+      - sql/**
+      - src/scrapeyard/**
+      - tests/qualification/**
+      - tests/smoke/**
+      - tests/unit/test_container_browser_smoke.py
+      - .github/workflows/container-verification.yml
+  push:
+    branches: [main]
+  schedule:
+    # Monday: clean-build SBOM, vulnerability, and config scan.
+    - cron: "41 8 * * 1"
+    # Saturday: clean-build full pre-release recovery, load, and soak profile.
+    - cron: "41 7 * * 6"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Verification scope
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - security
+          - smoke
+          - quick
+          - full
+      no_cache:
+        description: Force a clean Docker build without BuildKit GHA cache
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-verification-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.schedule || inputs.profile || 'default' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    # On pull requests (and full manual runs), build the production Dockerfile
+    # once into a strictly branch/PR-scoped BuildKit cache so security, browser
+    # smoke, and quick qualification fan out in parallel without repeating the
+    # multi-minute OS/browser build. Single-lane triggers (push to main, weekly
+    # schedules, single-profile dispatches) skip this job and build directly on
+    # their single runner.
+    name: Build production image once
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && inputs.profile == 'all')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      consumer_cache_from: ${{ steps.cache.outputs.consumer_cache_from }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compute scoped BuildKit cache policy
+        id: cache
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_NO_CACHE: ${{ inputs.no_cache }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            # Untrusted PR runs may read main's cache and their own PR scope,
+            # and write ONLY to their own PR scope (never to main).
+            {
+              echo "cache_from<<EOF"
+              echo "type=gha,scope=pr-${PR_NUMBER}"
+              echo "type=gha,scope=main"
+              echo "EOF"
+              echo "cache_to=type=gha,mode=max,scope=pr-${PR_NUMBER}"
+              echo "no_cache=false"
+              echo "consumer_cache_from<<EOF"
+              echo "type=gha,scope=pr-${PR_NUMBER}"
+              echo "type=gha,scope=main"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          elif [ "$INPUT_NO_CACHE" = "true" ]; then
+            {
+              echo "cache_from="
+              echo "cache_to=type=gha,mode=max,scope=dispatch-${GITHUB_RUN_ID}"
+              echo "no_cache=true"
+              echo "consumer_cache_from=type=gha,scope=dispatch-${GITHUB_RUN_ID}"
+            } >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            {
+              echo "cache_from=type=gha,scope=main"
+              echo "cache_to=type=gha,mode=max,scope=main"
+              echo "no_cache=false"
+              echo "consumer_cache_from=type=gha,scope=main"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "cache_from<<EOF"
+              echo "type=gha,scope=dispatch-${GITHUB_RUN_ID}"
+              echo "type=gha,scope=main"
+              echo "EOF"
+              echo "cache_to=type=gha,mode=max,scope=dispatch-${GITHUB_RUN_ID}"
+              echo "no_cache=false"
+              echo "consumer_cache_from<<EOF"
+              echo "type=gha,scope=dispatch-${GITHUB_RUN_ID}"
+              echo "type=gha,scope=main"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build production image and populate scoped BuildKit cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          pull: true
+          push: false
+          load: false
+          no-cache: ${{ steps.cache.outputs.no_cache }}
+          cache-from: ${{ steps.cache.outputs.cache_from }}
+          cache-to: ${{ steps.cache.outputs.cache_to }}
+
+  security:
+    name: Pinned image / SBOM / vulnerability and config scan
+    needs: build
+    if: >-
+      always() &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (
+        github.event_name == 'pull_request' ||
+        github.event_name == 'push' ||
+        (github.event_name == 'schedule' && github.event.schedule == '41 8 * * 1') ||
+        (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'security'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compute image build cache settings
+        id: cache
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          CONSUMER_CACHE_FROM: ${{ needs.build.outputs.consumer_cache_from }}
+          INPUT_NO_CACHE: ${{ inputs.no_cache }}
+        run: |
+          if [ "$BUILD_RESULT" = "success" ]; then
+            {
+              echo "use_buildx=true"
+              echo "no_cache=false"
+              echo "cache_from<<EOF"
+              printf '%s\n' "$CONSUMER_CACHE_FROM"
+              echo "EOF"
+              echo "cache_to="
+            } >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$INPUT_NO_CACHE" = "true" ]; then
+            {
+              echo "use_buildx=false"
+              echo "no_cache=true"
+              echo "cache_from="
+              echo "cache_to="
+            } >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            {
+              echo "use_buildx=true"
+              echo "no_cache=false"
+              echo "cache_from=type=gha,scope=main"
+              echo "cache_to=type=gha,mode=max,scope=main"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "use_buildx=true"
+              echo "no_cache=false"
+              echo "cache_from=type=gha,scope=main"
+              echo "cache_to="
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.cache.outputs.use_buildx == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Load production image from scoped BuildKit cache
+        if: steps.cache.outputs.use_buildx == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          pull: ${{ needs.build.result != 'success' }}
+          push: false
+          load: true
+          tags: scrapeyard:security-scan
+          cache-from: ${{ steps.cache.outputs.cache_from }}
+          cache-to: ${{ steps.cache.outputs.cache_to }}
+      - name: Build the immutable-input production image cleanly
+        if: steps.cache.outputs.use_buildx != 'true'
+        run: docker build --pull --no-cache --tag scrapeyard:security-scan .
+      - name: Generate CycloneDX SBOM and enforce scans
+        env:
+          # Placeholders that let Compose resolve the file; nothing is started.
+          SCRAPEYARD_API_CREDENTIALS: "{}"
+          SCRAPEYARD_ENCRYPTION_KEYS: "{}"
+          SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID: scan
+        # A release ships Redis and the egress probe beside the application.
+        run: |
+          mapfile -t dependencies < <(docker compose -f docker-compose.yml config --images redis egress-probe)
+          test "${#dependencies[@]}" -eq 2
+          pull_pids=()
+          for image in "${dependencies[@]}"; do
+            docker pull --quiet "$image" &
+            pull_pids+=("$!")
+          done
+          for pid in "${pull_pids[@]}"; do
+            wait "$pid"
+          done
+          ./scripts/run_container_security_scan.sh scrapeyard:security-scan "${dependencies[@]}"
+      - name: Upload bounded security reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: container-security-reports
+          path: artifacts/container-security/
+          if-no-files-found: warn
+          retention-days: 14
+
+  browser-smoke:
+    name: Production image / real browsers
+    needs: build
+    if: >-
+      always() &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'smoke'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SCRAPEYARD_SMOKE_PROJECT: scrapeyard-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      SCRAPEYARD_SMOKE_API_PORT: "18420"
+      SCRAPEYARD_SMOKE_FIXTURE_PORT: "18080"
+      SCRAPEYARD_SMOKE_BUILD_TIMEOUT: "2700"
+      SCRAPEYARD_SMOKE_START_TIMEOUT: "240"
+      SCRAPEYARD_SMOKE_JOB_TIMEOUT: "180"
+      SCRAPEYARD_SMOKE_DIAGNOSTICS_DIR: artifacts/container-browser-smoke
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache pinned container runtime packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/runtime-apt-cache
+          key: runtime-debs-${{ runner.os }}-${{ hashFiles('scripts/install_container_runtime.sh') }}
+      - name: Install the container runtime the deployment guide names
+        # Before anything is built or loaded: the runner image's Docker is replaced.
+        run: sudo SCRAPEYARD_RUNTIME_APT_CACHE_DIR="$RUNNER_TEMP/runtime-apt-cache" ./scripts/install_container_runtime.sh
+      - name: Show Docker runner capacity
+        run: |
+          docker version
+          docker compose version
+          runc --version
+          df -h . /var/lib/docker || true
+          free -h
+      - name: Load production image from scoped BuildKit cache
+        if: needs.build.result == 'success' || inputs.no_cache != true
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Materialize cached production image into the pinned runtime
+        if: needs.build.result == 'success' || inputs.no_cache != true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          pull: ${{ needs.build.result != 'success' }}
+          push: false
+          load: true
+          tags: ${{ env.SCRAPEYARD_SMOKE_PROJECT }}-scrapeyard
+          cache-from: ${{ needs.build.result == 'success' && needs.build.outputs.consumer_cache_from || 'type=gha,scope=main' }}
+      - name: Run real browser smoke tests against the production image
+        run: |
+          if [ "${{ needs.build.result }}" = "success" ] || [ "${{ inputs.no_cache }}" != "true" ]; then
+            ./scripts/run_container_browser_smoke.sh --no-build
+          else
+            ./scripts/run_container_browser_smoke.sh --no-cache
+          fi
+      - name: Pack focused smoke diagnostics on failure
+        # Result artifacts sit under directories named host:port, and
+        # upload-artifact refuses a path with a colon in it.
+        if: failure()
+        run: |
+          if [ -d artifacts/container-browser-smoke ]; then
+            tar -C artifacts -czf container-browser-smoke-diagnostics.tar.gz container-browser-smoke
+          fi
+      - name: Upload focused smoke diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: container-browser-smoke-diagnostics
+          path: container-browser-smoke-diagnostics.tar.gz
+          if-no-files-found: warn
+          retention-days: 7
+
+  quick-qualification:
+    name: Quick recovery and restore / production runtime
+    needs: build
+    if: >-
+      always() &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'workflow_dispatch' && (inputs.profile == 'all' || inputs.profile == 'quick'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SCRAPEYARD_QUALIFICATION_PROJECT: scrapeyard-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+      SCRAPEYARD_QUALIFICATION_DIAGNOSTICS_DIR: artifacts/release-qualification-quick
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show intended-host capacity
+        run: |
+          docker version
+          docker compose version
+          free -h
+          df -h . /var/lib/docker || true
+      - if: needs.build.result == 'success' || inputs.no_cache != true
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Materialize cached production image
+        if: needs.build.result == 'success' || inputs.no_cache != true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          pull: ${{ needs.build.result != 'success' }}
+          push: false
+          load: true
+          tags: ${{ env.SCRAPEYARD_QUALIFICATION_PROJECT }}-scrapeyard
+          cache-from: ${{ needs.build.result == 'success' && needs.build.outputs.consumer_cache_from || 'type=gha,scope=main' }}
+      - name: Run bounded recovery, restore, load, and soak profile
+        run: |
+          if [ "${{ needs.build.result }}" = "success" ] || [ "${{ inputs.no_cache }}" != "true" ]; then
+            ./scripts/run_release_qualification.sh --profile quick --no-build
+          else
+            ./scripts/run_release_qualification.sh --profile quick --no-cache
+          fi
+      - name: Upload bounded qualification report and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-qualification-quick-${{ github.run_attempt }}
+          path: artifacts/release-qualification-quick/
+          if-no-files-found: warn
+          retention-days: 7
+
+  full-load-soak:
+    name: Full load and soak / production runtime
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '41 7 * * 6') ||
+      (github.event_name == 'workflow_dispatch' && inputs.profile == 'full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SCRAPEYARD_QUALIFICATION_PROJECT: scrapeyard-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+      SCRAPEYARD_QUALIFICATION_DIAGNOSTICS_DIR: artifacts/release-qualification-full
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show intended-host capacity
+        run: |
+          docker version
+          docker compose version
+          free -h
+          df -h . /var/lib/docker || true
+      - if: github.event_name == 'workflow_dispatch' && inputs.no_cache != true
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Materialize cached production image
+        if: github.event_name == 'workflow_dispatch' && inputs.no_cache != true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          pull: true
+          push: false
+          load: true
+          tags: ${{ env.SCRAPEYARD_QUALIFICATION_PROJECT }}-scrapeyard
+          cache-from: type=gha,scope=main
+      - name: Run full pre-release recovery, restore, load, and soak profile
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${{ inputs.no_cache }}" != "true" ]; then
+            ./scripts/run_release_qualification.sh --profile full --no-build
+          else
+            ./scripts/run_release_qualification.sh --profile full --no-cache
+          fi
+      - name: Upload bounded qualification report and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-qualification-full-${{ github.run_attempt }}
+          path: artifacts/release-qualification-full/
+          if-no-files-found: warn
+          retention-days: 7

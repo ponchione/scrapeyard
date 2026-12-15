@@ -22,6 +22,7 @@ RUNC_VERSION="1.5.2"
 REPOSITORY="https://download.docker.com/linux/ubuntu"
 REPOSITORY_KEY_FINGERPRINT="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 APT_DIR="${SCRAPEYARD_RUNTIME_APT_DIR:-/etc/apt}"
+APT_CACHE_DIR="${SCRAPEYARD_RUNTIME_APT_CACHE_DIR:-}"
 DOCKER_DIR="${SCRAPEYARD_RUNTIME_DOCKER_DIR:-/etc/docker}"
 
 usage() {
@@ -93,9 +94,15 @@ add_repository() {
 # packaging revision is given, require that exact revision rather than taking a
 # newer one (e.g. containerd.io revisions that bump the bundled runc).
 package_version() {
-  local package="$1" upstream="$2" revision="${3:-}" version
-  version="$(apt-cache madison "$package" | awk -F'|' -v want="$upstream" -v rev="$revision" '
+  local package="$1" upstream="$2" revision="${3:-}" madison="${4:-}" version
+  if [[ -z "$madison" ]]; then
+    madison="$(apt-cache madison "$package")"
+  fi
+  version="$(printf '%s\n' "$madison" | awk -F'|' -v pkg="$package" -v want="$upstream" -v rev="$revision" '
     {
+      name = $1
+      gsub(/[[:space:]]/, "", name)
+      if (name != pkg) next
       gsub(/[[:space:]]/, "", $2)
       bare = $2
       sub(/^[0-9]+:/, "", bare)
@@ -131,7 +138,7 @@ update_apt_lists() {
       only_parts="$(mktemp -d)"
       abs_source="$(cd "$(dirname "$docker_source")" && printf '%s/%s\n' "$PWD" "$(basename "$docker_source")")"
       ln -s "$abs_source" "$only_parts/$(basename "$docker_source")"
-      if apt-get update -q -o Acquire::Retries=3 \
+      if apt-get update -q -o Acquire::Retries=3 -o Acquire::Languages=none \
         -o "Dir::Etc::sourcelist=/dev/null" \
         -o "Dir::Etc::sourceparts=$only_parts" \
         -o APT::Get::List-Cleanup=0; then
@@ -142,20 +149,31 @@ update_apt_lists() {
       rm -rf -- "$only_parts"
     fi
   fi
-  apt-get update -q -o Acquire::Retries=3
+  apt-get update -q -o Acquire::Retries=3 -o Acquire::Languages=none
 }
 
 resolve_pinned_packages() {
-  engine_package="$(package_version docker-ce "$DOCKER_VERSION")"
-  client_package="$(package_version docker-ce-cli "$DOCKER_VERSION")"
-  containerd_package="$(package_version containerd.io "$CONTAINERD_VERSION" "$CONTAINERD_PACKAGE_REVISION")"
-  compose_package="$(package_version docker-compose-plugin "$COMPOSE_VERSION")"
+  local madison
+  madison="$(apt-cache madison docker-ce docker-ce-cli containerd.io docker-compose-plugin)"
+  engine_package="$(package_version docker-ce "$DOCKER_VERSION" "" "$madison")"
+  client_package="$(package_version docker-ce-cli "$DOCKER_VERSION" "" "$madison")"
+  containerd_package="$(package_version containerd.io "$CONTAINERD_VERSION" "$CONTAINERD_PACKAGE_REVISION" "$madison")"
+  compose_package="$(package_version docker-compose-plugin "$COMPOSE_VERSION" "" "$madison")"
 }
 
 install_pinned_packages() {
+  local -a cache_options=()
+  if [[ -n "$APT_CACHE_DIR" ]]; then
+    mkdir -p "$APT_CACHE_DIR/partial"
+    cache_options=(
+      -o "Dir::Cache::Archives=$APT_CACHE_DIR"
+      -o "APT::Keep-Downloaded-Packages=true"
+    )
+  fi
   # A runner carries a newer or an older Docker, and the image may hold it.
   apt-get install -y -q --no-install-recommends --allow-downgrades --allow-change-held-packages \
     -o Acquire::Retries=3 -o Dpkg::Options::=--force-confold \
+    "${cache_options[@]}" \
     "docker-ce=$engine_package" "docker-ce-cli=$client_package" \
     "containerd.io=$containerd_package" "docker-compose-plugin=$compose_package"
 }
