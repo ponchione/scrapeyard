@@ -1438,11 +1438,11 @@ keys are on the host and in Cloudflare only.
 | Bucket | `scrapeyard-backups` in the operator's Cloudflare account, R2 Standard storage, location hint ENAM, default jurisdiction, created with no public access configured. |
 | Lock | Bucket lock rule `retain-35-days`, every object (empty prefix), 35 days from upload. Nobody, the host's key included, can delete or overwrite an object before then. |
 | Lifecycle | `delete-backups-after-36-days` (prefix `scrapeyard-backup-`) and `delete-probes-after-36-days` (prefix `upload-probe-`) delete those objects 36 days after upload, a day after their lock ends, so no rule meets a locked object; `abort-multipart-after-1-day` (every prefix). Nothing deletes `releases/`. |
-| Releases | `releases/scrapeyard-release-<commit>.tar.zst` and its `.sha256`, packed as the release workflow packs a release, by `/usr/local/sbin/scrapeyard-release-upload` (root, 755; the same bytes as [`security/upload-release-r2.sh`](../security/upload-release-r2.sh)) with the backup hook's store and key. Initial uploads on 2026-10-21 included `fbc340c`, `e31e6a3`, `7bccba5`, `38d0483`, and `7783ba3`; subsequent promoted releases (`54c6608`, `69678f0`, `3c076c0`, and `c5d1ae0`) were uploaded alongside them. Because no lifecycle rule deletes `releases/`, prune unlocked (>35 days old) superseded releases by hand to stay inside R2's 10 GB free tier. |
+| Releases | `releases/scrapeyard-release-<commit>.tar.zst` and its `.sha256`, packed as the release workflow packs a release, by `/usr/local/sbin/scrapeyard-release-upload` (root, 755; the same bytes as [`security/upload-release-r2.sh`](../security/upload-release-r2.sh)) with the backup hook's store and key. Audited on 2026-12-15: pre-Nov-25 releases are removed; only `c5d1ae0` (1.99 GB, running), `3c076c0` (1.98 GB, rollback), and `69678f0` (1.98 GB, locked under `retain-35-days` until 2026-12-30) remain. Because no lifecycle rule deletes `releases/`, prune unlocked (>35 days old) superseded releases by hand. |
 | Host's key | An account API token, `scrapeyard-backup-upload`, with *Workers R2 Storage Bucket Item Write* (the dashboard's "Object Read & Write") on that bucket alone, expiring 2027-10-21. Its S3 form is in `/etc/scrapeyard/backup-store.json`, root:root, mode 600: the endpoint, the bucket, the access key id (the token's id) and the secret access key (the SHA-256 of the token's value). Listing the account's buckets with it answers 403. |
 | Hook | `/etc/scrapeyard/backup-upload`, root:root, mode 755, the same bytes as `security/backup-upload-r2.sh`. It signs with `curl --aws-sigv4`, gives the key to `curl` on standard input rather than its command line, and sends `If-None-Match: *`. |
 | Schedule | `scrapeyard-backup.timer`, daily at 04:40 UTC. Each run stops the application for about 30 s (28.0 s on 2026-10-21), then uploads. |
-| On the host | The script keeps the newest 7 archives in `/var/backups/scrapeyard` (`SCRAPEYARD_BACKUP_KEEP`); R2 holds every uploaded archive for 36 days independently. |
+| On the host | The script keeps the newest 7 archives and the newest archive of each of the last 7 UTC days in `/var/backups/scrapeyard` (`SCRAPEYARD_BACKUP_KEEP`); R2 holds every uploaded archive for 36 days independently. Sealed copies of `/etc/scrapeyard/deploy.env` (verified SHA-256 `7857fb17…`, synced 2026-12-15) are kept on the operator workstation (`~/.config/scrapeyard/deploy.env.age`) and off-workstation in Eyebox's SOPS recovery store (`recovery/scrapeyard-deploy.env.sops.json`). |
 
 The object permission R2 offers also allows deletion: there is no
 write-only R2 permission. The lock is what keeps a compromised host from
@@ -1454,18 +1454,17 @@ fails the run and replaces nothing; it never deletes, so the lock cannot
 make it fail on a deletion.
 
 **Cost** (Cloudflare's list prices on 2026-10-21): initial archives were about
-14 MB/day (~0.5 GB over 36 days); in steady state past the 30-day retention
-window archives grew to 59.2 MB (2026-11-25) and 75.9 MB (2026-12-15, ~2.7 GB
-over 36 days), with about 60 writes a month, and two retained releases add
-~2.6 GB (~5.3 GB total). R2's free tier (10 GB-month of Standard storage, 1
-million Class A and 10 million Class B operations a month, no egress charge)
-covers that and a full download for a recovery: **$0 a month expected**
-provided old unlocked releases are pruned from `releases/`. Amazon S3 Standard
-would be about $0.01 a month plus egress past 100 GB; R2 was chosen because the
-account and its API access existed already. Each release kept adds about
-1.3 GB; the 10 GB would be passed at about six releases, or with archives of
-about 200 MB a day, at $0.015 per GB-month beyond it. Cloudflare's auto-created
-budget alert emails the operator at $10 of spend.
+14 MB/day (~0.5 GB over 36 days); in steady state (audited 2026-12-15) the 39
+daily backups hold 2.45 GB (~75 MB/archive), and two retained releases add
+~3.97 GB (~6.4 GB total for Scrapeyard; a third release `69678f0` adds 1.98 GB
+until its 35-day lock ends on 2026-12-30). R2's free tier (10 GB-month of
+Standard storage, 1 million Class A and 10 million Class B operations a month,
+no egress charge) covers Scrapeyard's storage and a full recovery download:
+**$0 a month expected** for Scrapeyard alone provided old unlocked releases are
+pruned from `releases/` (other objects in the bucket such as workstation
+archives count against the same 10 GB allowance at $0.015 per GB-month beyond
+it). Cloudflare's auto-created budget alert emails the operator at $10 of
+spend.
 
 **Upgrading from a release the scan now refuses** (2026-10-21, `e31e6a3`
 to `7bccba5`). The rehearsal builds and scans the previous release too, so a
