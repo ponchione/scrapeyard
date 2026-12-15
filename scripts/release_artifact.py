@@ -91,9 +91,9 @@ def verify(directory: Path) -> dict:
     overlay = json.loads((directory / "images.json").read_text())
     if overlay != {"services": {name: {"image": value} for name, value in images.items()}}:
         raise ValueError("release Compose images differ from the manifest")
-    # The checksums cover whatever was saved, and a rehearsal's daemon already
-    # holds every image it built or pulled, so only this shows an image the
-    # archive left out before a host's load refuses it.
+    # File checksums only prove images.tar is unchanged since create, not that
+    # docker image save included every manifest image; catch an incomplete
+    # archive before a rehearsal or host load fails on it.
     archived = archived_image_ids(directory / "images.tar")
     for name, image in images.items():
         if image not in archived:

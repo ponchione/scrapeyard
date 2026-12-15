@@ -1063,6 +1063,99 @@ def test_pruning_keeps_the_newest_archives_and_touches_nothing_else(host, keep):
     assert (host.backups / "notes.txt").read_text() == "someone else's"
 
 
+def test_pruning_keeps_previous_utc_days_newest_archives_across_many_same_day_runs(host):
+    host.tool(
+        "date",
+        '#!/bin/bash\n'
+        'if [[ "$*" == "-u +%Y-%m-%dT%H:%M:%SZ" ]]; then echo 2026-10-20T12:00:00Z; '
+        'else exec /usr/bin/date "$@"; fi\n',
+    )
+    host.backups.mkdir(mode=0o700)
+    same_day = [f"scrapeyard-backup-20261020T0{hour}0000Z.tar.zst.age" for hour in range(1, 9)]
+    prior_days = [
+        "scrapeyard-backup-20261019T010000Z.tar.zst.age",
+        "scrapeyard-backup-20261019T090000Z.tar.zst.age",
+        "scrapeyard-backup-20261018T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261017T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261016T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261015T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261014T050000Z.tar.zst.age",
+    ]
+    too_old = [
+        "scrapeyard-backup-20261013T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261012T050000Z.tar.zst.age",
+    ]
+    for name in [*same_day, *prior_days, *too_old]:
+        (host.backups / name).write_text("an archive")
+        (host.backups / f"{name}.sha256").write_text("its checksum")
+
+    # Default KEEP is 7: 9 runs on 2026-10-20 must not evict the prior 6 UTC days.
+    result = host.run("run")
+
+    assert result.returncode == 0, result.stderr
+    new = "scrapeyard-backup-20261020T120000Z.tar.zst.age"
+    kept = {
+        new,
+        *same_day[2:],  # T03..T08 + T12 = newest 7 archives overall
+        "scrapeyard-backup-20261019T090000Z.tar.zst.age",
+        "scrapeyard-backup-20261018T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261017T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261016T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261015T050000Z.tar.zst.age",
+        "scrapeyard-backup-20261014T050000Z.tar.zst.age",
+    }
+    assert host.left_in_backups() == {
+        *kept,
+        *(f"{name}.sha256" for name in kept),
+    }
+
+
+def test_failing_upload_hook_skips_pruning_and_succeeding_hook_prunes_after_upload(host):
+    host.tool(
+        "date",
+        '#!/bin/bash\n'
+        'if [[ "$*" == "-u +%Y-%m-%dT%H:%M:%SZ" ]]; then cat "$STATE/now"; '
+        'else exec /usr/bin/date "$@"; fi\n',
+    )
+    host.backups.mkdir(mode=0o700)
+    older = [
+        "scrapeyard-backup-20200101T000000Z.tar.zst.age",
+        "scrapeyard-backup-20200102T000000Z.tar.zst.age",
+        "scrapeyard-backup-20200103T000000Z.tar.zst.age",
+    ]
+    for name in older:
+        (host.backups / name).write_text("an archive")
+        (host.backups / f"{name}.sha256").write_text("its checksum")
+
+    (host.state / "now").write_text("2026-10-20T01:00:00Z\n")
+    host.install_hook('echo "the store refused it" >&2\nexit 1\n')
+    failed = host.run("run", SCRAPEYARD_BACKUP_KEEP="1")
+
+    assert failed.returncode == 2
+    assert "failed; the archive is on this host only" in failed.stderr
+    first_new = "scrapeyard-backup-20261020T010000Z.tar.zst.age"
+    kept_before_upload = {*older, first_new}
+    assert host.left_in_backups() == {
+        *kept_before_upload,
+        *(f"{name}.sha256" for name in kept_before_upload),
+    }
+
+    for name in ("unit-active", "app-running"):
+        (host.state / name).touch()
+    (host.state / "now").write_text("2026-10-20T02:00:00Z\n")
+    host.install_hook('ls -1 "$(dirname -- "$1")" > "$STATE/during-upload"\n')
+    succeeded = host.run("run", SCRAPEYARD_BACKUP_KEEP="1")
+
+    assert succeeded.returncode == 0, succeeded.stderr
+    second_new = "scrapeyard-backup-20261020T020000Z.tar.zst.age"
+    all_before_prune = {*kept_before_upload, second_new}
+    assert set((host.state / "during-upload").read_text().splitlines()) == {
+        *all_before_prune,
+        *(f"{name}.sha256" for name in all_before_prune),
+    }
+    assert host.left_in_backups() == {second_new, f"{second_new}.sha256"}
+
+
 def _backed_up(host: _Host, **env: str) -> Path:
     result = host.run("run", **env)
     assert result.returncode == 0, result.stderr
