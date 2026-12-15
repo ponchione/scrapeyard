@@ -474,9 +474,22 @@ What is given up:
 - The `transport-admin` gate. Any credential with `submit` can name a proxy
   or a remote browser (`browser.cdp_url`) for its own targets; both must
   still be public addresses.
-- The host's address is the one target sites see. A site that blocks it can
-  be given a proxy by itself, with `proxy:` on that job or target; nothing
-  about the deployment changes.
+- The host's address is the one target sites see when `SCRAPEYARD_PROXY_URL` is
+  unset. A site that blocks it can be given a proxy by itself, with `proxy:` on
+  that job or target; nothing about the deployment changes.
+
+**Hybrid trusted mode with a default commercial proxy.** A trusted single-consumer
+deployment can also set `SCRAPEYARD_UNTRUSTED_SUBMISSIONS=false` together with
+a service-wide `SCRAPEYARD_PROXY_URL` (for example, a dedicated ISP proxy), and
+let individual jobs opt out to the host's own address with `proxy: {url: direct}`.
+The first production host runs this way: Eyebox submits jobs that need the
+commercial proxy without a `proxy:` override and injects `proxy: {url: direct}`
+for all other jobs. In this mode, `DOCKER-USER` filters egress to the proxy's
+address rather than destinations reached past the commercial proxy, and
+browser redirects (`3xx`) through the proxy are not filtered by the host
+firewall; this is accepted because Eyebox is the sole submitter and sends only
+repository-committed configurations (and `SCRAPEYARD_ALLOWED_HOSTS` prevents
+loopback API access).
 
 A host set up this way cannot roll back to a release built from a commit
 before this mode existed: that release's wrapper asks for the proxy and
@@ -1425,11 +1438,11 @@ keys are on the host and in Cloudflare only.
 | Bucket | `scrapeyard-backups` in the operator's Cloudflare account, R2 Standard storage, location hint ENAM, default jurisdiction, created with no public access configured. |
 | Lock | Bucket lock rule `retain-35-days`, every object (empty prefix), 35 days from upload. Nobody, the host's key included, can delete or overwrite an object before then. |
 | Lifecycle | `delete-backups-after-36-days` (prefix `scrapeyard-backup-`) and `delete-probes-after-36-days` (prefix `upload-probe-`) delete those objects 36 days after upload, a day after their lock ends, so no rule meets a locked object; `abort-multipart-after-1-day` (every prefix). Nothing deletes `releases/`. |
-| Releases | `releases/scrapeyard-release-<commit>.tar.zst` and its `.sha256`, packed as the release workflow packs a release, by `/usr/local/sbin/scrapeyard-release-upload` (root, 755; the same bytes as [`security/upload-release-r2.sh`](../security/upload-release-r2.sh)) with the backup hook's store and key. In the store since 2026-10-21: `e31e6a3` (1,257,948,526 bytes, SHA-256 `ce3afaf0e65c4f9d…`), then the release running, and `fbc340c` (1,269,766,849 bytes, `29c9afa7c71432b4…`). Since 2026-10-21 15:30 UTC also `7bccba5` (1,258,209,373 bytes, `840846ab04d9edfb…`), the release running; `e31e6a3` is its rollback. The store's packs are made on the host and their checksums differ from the CI artifact's (`7bccba5`: `c8ceefca20f6e3a4…`), though they hold the same files. Since 2026-10-21 21:24 UTC also `7783ba3`, uploaded by the guarded deployment as the release workflow's own archive (1,378,067,801 bytes, `983f103b225ddfc6…`, the run's checksum), the release running, and `38d0483`, its rollback. |
+| Releases | `releases/scrapeyard-release-<commit>.tar.zst` and its `.sha256`, packed as the release workflow packs a release, by `/usr/local/sbin/scrapeyard-release-upload` (root, 755; the same bytes as [`security/upload-release-r2.sh`](../security/upload-release-r2.sh)) with the backup hook's store and key. Initial uploads on 2026-10-21 included `fbc340c`, `e31e6a3`, `7bccba5`, `38d0483`, and `7783ba3`; subsequent promoted releases (`54c6608`, `69678f0`, `3c076c0`, and `c5d1ae0`) were uploaded alongside them. Because no lifecycle rule deletes `releases/`, prune unlocked (>35 days old) superseded releases by hand to stay inside R2's 10 GB free tier. |
 | Host's key | An account API token, `scrapeyard-backup-upload`, with *Workers R2 Storage Bucket Item Write* (the dashboard's "Object Read & Write") on that bucket alone, expiring 2027-10-21. Its S3 form is in `/etc/scrapeyard/backup-store.json`, root:root, mode 600: the endpoint, the bucket, the access key id (the token's id) and the secret access key (the SHA-256 of the token's value). Listing the account's buckets with it answers 403. |
 | Hook | `/etc/scrapeyard/backup-upload`, root:root, mode 755, the same bytes as `security/backup-upload-r2.sh`. It signs with `curl --aws-sigv4`, gives the key to `curl` on standard input rather than its command line, and sends `If-None-Match: *`. |
 | Schedule | `scrapeyard-backup.timer`, daily at 04:40 UTC. Each run stops the application for about 30 s (28.0 s on 2026-10-21), then uploads. |
-| On the host | The script still keeps the newest 7 archives in `/var/backups/scrapeyard` (`SCRAPEYARD_BACKUP_KEEP`; see TD-112). |
+| On the host | The script keeps the newest 7 archives in `/var/backups/scrapeyard` (`SCRAPEYARD_BACKUP_KEEP`); R2 holds every uploaded archive for 36 days independently. |
 
 The object permission R2 offers also allows deletion: there is no
 write-only R2 permission. The lock is what keeps a compromised host from
@@ -1440,17 +1453,19 @@ read back unchanged. The hook takes 409 and 412 as "already in the store",
 fails the run and replaces nothing; it never deletes, so the lock cannot
 make it fail on a deletion.
 
-**Cost** (Cloudflare's list prices on 2026-10-21): about 14 MB a day kept
-36 days is about 0.5 GB, with about 60 writes a month, and the two releases
-2.5 GB: about 3 GB in all. R2's free tier
-(10 GB-month of Standard storage, 1 million Class A and 10 million Class B
-operations a month, no egress charge) covers that and a full download for a
-recovery: **$0 a month expected**. Amazon S3 Standard would be about $0.01 a
-month plus egress past 100 GB; R2 was chosen because the account and its API
-access existed already. Each release kept adds about 1.3 GB; the 10 GB would
-be passed at about six releases, or with archives of about 200 MB a day, at
-$0.015 per GB-month beyond it. Cloudflare's auto-created budget alert emails
-the operator at $10 of spend.
+**Cost** (Cloudflare's list prices on 2026-10-21): initial archives were about
+14 MB/day (~0.5 GB over 36 days); in steady state past the 30-day retention
+window archives grew to 59.2 MB (2026-11-25) and 75.9 MB (2026-12-15, ~2.7 GB
+over 36 days), with about 60 writes a month, and two retained releases add
+~2.6 GB (~5.3 GB total). R2's free tier (10 GB-month of Standard storage, 1
+million Class A and 10 million Class B operations a month, no egress charge)
+covers that and a full download for a recovery: **$0 a month expected**
+provided old unlocked releases are pruned from `releases/`. Amazon S3 Standard
+would be about $0.01 a month plus egress past 100 GB; R2 was chosen because the
+account and its API access existed already. Each release kept adds about
+1.3 GB; the 10 GB would be passed at about six releases, or with archives of
+about 200 MB a day, at $0.015 per GB-month beyond it. Cloudflare's auto-created
+budget alert emails the operator at $10 of spend.
 
 **Upgrading from a release the scan now refuses** (2026-10-21, `e31e6a3`
 to `7bccba5`). The rehearsal builds and scans the previous release too, so a
@@ -1577,7 +1592,7 @@ It holds `/run/scrapeyard/guarded-deploy.lock`, so two do not overlap. It
 must never hold `deploy.lock`, the release wrapper's: the backup and the
 promotion start the application through the wrapper, and on 2026-10-21 a
 first version that took that lock held the application stopped for 5.7
-minutes, until it was stopped by hand (see TD-21).
+minutes, until it was stopped by hand.
 
 **Bounds.** That outage lasted until an operator acted, because nothing in
 the run gave up: the backup's start of the application waited for a lock the
@@ -1633,9 +1648,8 @@ scripts/deploy_production.sh <run id> <ssh destination>
 the artifact. It copies the archive to the host and runs `scrapeyard-deploy`
 there as the unit `scrapeyard-deploy.service`, so a dropped connection
 cannot stop it half way (`journalctl -fu scrapeyard-deploy` to follow).
-Nothing runs it on a schedule or on a merge: a deployment is still started
-by the operator, until the [open safeguards](../TECH_DEBT.md#td-21--unattended-coordinated-off-host-backup-and-restoration-are-incomplete)
-are closed.
+Nothing runs it on a schedule or on a merge: production deployments are
+intentionally started by the operator.
 
 Install it beside `scrapeyard-release`:
 

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 import os
+import socket
 import subprocess
+import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
+from scripts import release_artifact
 from tests.rehearsal import probe_health, verify_deployment
 from tests.rehearsal.verify_deployment import KNOWN_CONFIG, PROJECT, RehearsalFailure
 
@@ -289,3 +294,339 @@ def test_probe_health_fails_a_check_that_is_slow_every_time(seconds, status):
     assert done.returncode == status
     assert done.stdout.strip() == f"{min(seconds):.3f}"
     assert ("over the 0.5s this runner allows" in done.stderr) == bool(status)
+
+
+def _extract_shell_function(text: str, name: str) -> str:
+    start = text.index(f"\n{name}() {{\n")
+    return text[start : text.index("\n}\n", start) + 3]
+
+
+def _make_release(directory: Path, revision: str, images: dict[str, str], deploy_script: str) -> None:
+    (directory / "source" / "security").mkdir(parents=True)
+    (directory / "source" / "docker-compose.yml").write_text(
+        "services:\n  scrapeyard: {}\n  redis: {}\n  egress-probe: {}\n"
+        "networks:\n  backend:\n    ipam:\n      config:\n        - subnet: 172.30.0.0/24\n",
+        encoding="utf-8",
+    )
+    deploy_path = directory / "source" / "security" / "deploy-secure-compose.sh"
+    deploy_path.write_text(deploy_script, encoding="utf-8")
+    deploy_path.chmod(0o755)
+    (directory / "images.json").write_text(
+        json.dumps({"services": {name: {"image": image} for name, image in images.items()}}),
+        encoding="utf-8",
+    )
+    hexes = [image.removeprefix("sha256:") for image in images.values()]
+    tar_manifest = [{"Config": f"blobs/sha256/{value}", "Layers": []} for value in hexes]
+    with tarfile.open(directory / "images.tar", "w") as archive:
+        data = json.dumps(tar_manifest).encode()
+        member = tarfile.TarInfo("manifest.json")
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+    manifest = {
+        "format": "scrapeyard-release-v1",
+        "revision": revision,
+        "images": images,
+        "files": release_artifact.inventory(directory),
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _stripped_cov_env(extra: dict[str, str]) -> dict[str, str]:
+    base = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COV_CORE_") and key != "COVERAGE_PROCESS_START"
+    }
+    base.update(extra)
+    return base
+
+
+def test_runner_streams_image_events_across_restarts_and_refuses_preloaded_images():
+    text = RUNNER.read_text(encoding="utf-8")
+    assert "docker events --since" not in text
+    assert "EVENTS_SINCE" not in text
+    assert "docker events --filter type=image --format '{{.Action}} {{.Actor.ID}}'" in text
+    assert '>> "$DIAGNOSTICS_DIR/image-events.txt"' in text
+
+    cleanup = _extract_shell_function(text, "cleanup_resources")
+    on_exit = _extract_shell_function(text, "on_exit")
+    assert "stop_image_events" in cleanup
+    assert "stop_image_events" in on_exit
+    assert on_exit.index("stop_image_events") < on_exit.index("capture_diagnostics")
+    assert text.index("assert_no_release_images") < text.index("PREFLIGHT_PASSED=1")
+    assert text.index("assert_no_release_images") < text.index('rm -rf -- "$DIAGNOSTICS_DIR"')
+
+    lifecycle_markers = [
+        "\nstart_image_events\n",
+        "\ndeploy candidate ",
+        "\n  stop_image_events\n  BEFORE=",
+        "\n  systemctl restart docker.service\n  start_image_events\n  await_unit docker-restart",
+        "\n  systemctl kill --signal=KILL --kill-whom=main docker.service\n",
+        "\n  start_image_events\n  echo \"docker_back_after_seconds=",
+        "\n  await_unit docker-crash",
+        "\n  stop_image_events\n  systemctl reset-failed docker.service",
+        "\n  systemctl start docker.service\n  start_image_events\n  await_unit cold-start",
+        "\nstop_image_events\nif grep -E -q '^pull '",
+    ]
+    positions = [text.index(marker) for marker in lifecycle_markers]
+    assert positions == sorted(positions)
+    # Every restart section stops the streamer before restarting Docker.
+    crash_section_stop = text.index(
+        "Killing the Docker daemon; it must come back without waiting for the boot service's stop..."
+    )
+    assert "\n  stop_image_events\n" in text[crash_section_stop : text.index("await_unit docker-crash")]
+
+
+def test_image_event_streamer_lifecycle_across_restarts_and_exit(tmp_path):
+    text = RUNNER.read_text(encoding="utf-8")
+    functions = "\n".join(
+        _extract_shell_function(text, name)
+        for name in ("start_image_events", "stop_image_events", "cleanup_resources", "on_exit")
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    diagnostics = tmp_path / "diagnostics"
+    diagnostics.mkdir()
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "events" ]]; then\n'
+        '  echo "$$" >> "$STATE/event-pids"\n'
+        '  n=$(( $(cat "$STATE/event-count" 2>/dev/null || echo 0) + 1 ))\n'
+        '  echo "$n" > "$STATE/event-count"\n'
+        '  echo "load sha256:run-$n"\n'
+        "  exec sleep 60\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+    harness = (
+        "set -euo pipefail\n"
+        'DIAGNOSTICS_DIR="$STATE/diagnostics"\n'
+        'WORK_DIR=""\n'
+        "BOOT_SERVICE_ACTIVE=0\n"
+        "APPARMOR_PROFILE_ACTIVE=0\n"
+        "ROUTE_ACTIVE=0\n"
+        'HOST_LISTENER_PID=""\n'
+        'CORRUPTED=""\n'
+        "PREFLIGHT_PASSED=1\n"
+        "CLEANUP_COMPLETE=0\n"
+        'IMAGE_EVENTS_PID=""\n'
+        'project_resources() { :; }\n'
+        'remove_egress_policy() { :; }\n'
+        'capture_diagnostics() { :; }\n'
+        'scan_diagnostics() { :; }\n'
+        + functions
+        + "\n"
+        "wait_event() {\n"
+        '  local target=$1 deadline=$((SECONDS + 10))\n'
+        '  while (( $(cat "$STATE/event-count" 2>/dev/null || echo 0) < target )); do\n'
+        "    ((SECONDS < deadline)) || exit 99\n"
+        "    sleep 0.02\n"
+        "  done\n"
+        "}\n"
+        "start_image_events\n"
+        "wait_event 1\n"
+        'pid1="$IMAGE_EVENTS_PID"\n'
+        '[[ -n "$pid1" ]] && kill -0 "$pid1"\n'
+        "stop_image_events\n"
+        '[[ -z "$IMAGE_EVENTS_PID" ]] && ! kill -0 "$pid1" 2>/dev/null\n'
+        # Stopping again when already stopped is a clean no-op.
+        "stop_image_events\n"
+        # Restarting after a daemon restart appends to image-events.txt.
+        "start_image_events\n"
+        "wait_event 2\n"
+        'pid2="$IMAGE_EVENTS_PID"\n'
+        "stop_image_events\n"
+        '! kill -0 "$pid2" 2>/dev/null\n'
+        # cleanup_resources also stops and reaps an active streamer.
+        "start_image_events\n"
+        "wait_event 3\n"
+        'pid3="$IMAGE_EVENTS_PID"\n'
+        "cleanup_resources\n"
+        '[[ -z "$IMAGE_EVENTS_PID" ]] && ! kill -0 "$pid3" 2>/dev/null\n'
+        # on_exit stops and reaps an active streamer on non-zero failure.
+        "CLEANUP_COMPLETE=0\n"
+        "trap on_exit EXIT\n"
+        "start_image_events\n"
+        "wait_event 4\n"
+        "exit 7\n"
+    )
+    (state_dir / "diagnostics").symlink_to(diagnostics)
+    env = _stripped_cov_env({"PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state_dir)})
+    result = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 7, result.stderr
+    assert (diagnostics / "image-events.txt").read_text(encoding="utf-8").splitlines() == [
+        "load sha256:run-1",
+        "load sha256:run-2",
+        "load sha256:run-3",
+        "load sha256:run-4",
+    ]
+    pids = [int(line) for line in (state_dir / "event-pids").read_text(encoding="utf-8").splitlines()]
+    assert len(pids) == 4
+    # Give the kernel a moment if needed, though wait() already reaped every child.
+    deadline = time.monotonic() + 2
+    for pid in pids:
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_preflight_refuses_preloaded_release_images_and_allows_clean_daemon(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    docker0 = tmp_path / "docker0"
+    docker0.touch()
+    with socket.socket() as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        probe_port = probe_sock.getsockname()[1]
+
+    runner_copy = repo / "scripts" / "run_deployment_rehearsal.sh"
+    text = RUNNER.read_text(encoding="utf-8")
+    for old, new in (
+        ('((EUID == 0)) || fail "run as root: the production wrapper installs host policy"', "true"),
+        ("/sys/class/net/docker0", str(docker0)),
+        ("HOST_PROBE_PORT=18999", f"HOST_PROBE_PORT={probe_port}"),
+    ):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    runner_copy.write_text(text, encoding="utf-8")
+    runner_copy.chmod(0o755)
+    (repo / "scripts" / "release_artifact.py").symlink_to(Path("scripts/release_artifact.py").resolve())
+
+    candidate_images = {
+        "scrapeyard": "sha256:" + "1" * 64,
+        "redis": "sha256:" + "2" * 64,
+        "egress-probe": "sha256:" + "3" * 64,
+    }
+    previous_images = {
+        "scrapeyard": "sha256:" + "4" * 64,
+        "redis": "sha256:" + "2" * 64,
+        "egress-probe": "sha256:" + "5" * 64,
+    }
+    deploy_stub = (
+        "#!/usr/bin/env bash\n"
+        'echo "$*" >> "$STATE/deployed"\n'
+        'deadline=$((SECONDS + 5))\n'
+        'while [[ ! -s "$STATE/event-pids" ]] && ((SECONDS < deadline)); do sleep 0.02; done\n'
+        "exit 2\n"
+    )
+    candidate = tmp_path / "candidate"
+    previous = tmp_path / "previous"
+    _make_release(candidate, "a" * 40, candidate_images, deploy_stub)
+    _make_release(previous, "b" * 40, previous_images, deploy_stub)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+
+    (bin_dir / "docker").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "state = Path(os.environ['STATE'])\n"
+        "with open(state / 'docker-calls', 'a') as handle:\n"
+        "    handle.write(' '.join(args) + '\\n')\n"
+        "cmd = args[0]\n"
+        "if cmd == 'compose' and 'version' in args:\n"
+        "    print('2.30.0')\n"
+        "elif cmd == 'compose' and 'config' in args:\n"
+        "    print(json.dumps({'networks': {'backend': {'ipam': {'config': [{'subnet': '172.30.0.0/24'}]}}}}))\n"
+        "elif cmd == 'info':\n"
+        "    print('overlay2')\n"
+        "elif cmd == 'version':\n"
+        "    print('28.0.0')\n"
+        "elif cmd == 'image' and args[1] == 'inspect':\n"
+        "    loaded = set(os.environ.get('LOADED_IMAGES', '').split())\n"
+        "    sys.exit(0 if args[-1] in loaded else 1)\n"
+        "elif cmd == 'network' and args[1] == 'ls':\n"
+        "    if not any(arg.startswith('--filter') for arg in args) and '-q' in args:\n"
+        "        print('bridge')\n"
+        "elif cmd == 'network' and args[1] == 'inspect':\n"
+        "    print(json.dumps([{'Name': 'bridge', 'IPAM': {'Config': [{'Subnet': '172.17.0.0/16'}]}}]))\n"
+        "elif cmd == 'events':\n"
+        "    with open(state / 'event-pids', 'a') as handle:\n"
+        "        handle.write(f'{os.getpid()}\\n')\n"
+        "    print('load ' + 'sha256:' + '1' * 64, flush=True)\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "iptables").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "ip").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == "-4 route get 1.1.1.1" ]]; then\n'
+        '  echo "1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    for tool in (bin_dir / "docker", bin_dir / "iptables", bin_dir / "ip"):
+        tool.chmod(0o755)
+
+    diagnostics = tmp_path / "diagnostics"
+    diagnostics.mkdir()
+    sentinel = diagnostics / "keep-me"
+    sentinel.write_text("do not wipe before preflight passes", encoding="utf-8")
+
+    # Case 1 & 2: Any candidate or previous image ID present on the daemon fails preflight.
+    for preloaded in (candidate_images["scrapeyard"], previous_images["egress-probe"]):
+        env = _stripped_cov_env(
+            {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "STATE": str(state_dir),
+                "LOADED_IMAGES": preloaded,
+                "SCRAPEYARD_REHEARSAL_DIAGNOSTICS_DIR": str(diagnostics),
+            }
+        )
+        refused = subprocess.run(
+            [str(runner_copy), "--candidate", str(candidate), "--previous", str(previous)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert refused.returncode == 2
+        assert "is already loaded" in refused.stderr
+        assert "use an isolated Docker host" in refused.stderr
+        assert sentinel.exists()
+        assert not (state_dir / "deployed").exists()
+
+    # Case 3: Clean daemon passes preflight, starts the event streamer, and reaps it on exit.
+    (state_dir / "docker-calls").unlink()
+    clean_env = _stripped_cov_env(
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "STATE": str(state_dir),
+            "LOADED_IMAGES": "",
+            "SCRAPEYARD_REHEARSAL_DIAGNOSTICS_DIR": str(diagnostics),
+        }
+    )
+    passed = subprocess.run(
+        [str(runner_copy), "--candidate", str(candidate), "--previous", str(previous)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert passed.returncode == 2
+    assert (state_dir / "deployed").exists()
+    calls = (state_dir / "docker-calls").read_text(encoding="utf-8").splitlines()
+    for image in {*candidate_images.values(), *previous_images.values()}:
+        assert f"image inspect {image}" in calls
+    assert "events --filter type=image --format {{.Action}} {{.Actor.ID}}" in calls
+    assert (diagnostics / "image-events.txt").read_text(encoding="utf-8").splitlines() == [
+        "load " + candidate_images["scrapeyard"]
+    ]
+    event_pid = int((state_dir / "event-pids").read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(event_pid, 0)

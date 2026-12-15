@@ -119,7 +119,7 @@ against a compromised running process that holds the key.
 After schema migrations and before workers/scheduler start, one atomic
 `jobs.db` transaction:
 
-1. authenticates every existing envelope;
+1. checks every existing envelope's key ID (and verifies or backfills `config_hash`), authenticating and rotating rows that are legacy plaintext, encrypted under an older key, or missing a valid SHA-256 hash;
 2. encrypts every legacy job config, accepted queued snapshot, and unsanitized outbox request;
 3. backfills a legacy run snapshot only when its hash proves the current parent
    is the exact configuration that run accepted (a run with a failure code is
@@ -127,10 +127,12 @@ After schema migrations and before workers/scheduler start, one atomic
 4. writes a SHA-256 config fingerprint used only for compare-and-set behavior;
 5. rotates parent, queued-snapshot, run-snapshot, and outbox envelopes to the configured active key.
 
-Already-current envelopes are still authenticated and their config hashes are
-verified, but their rows are not rewritten. A no-change restart therefore
-performs no `UPDATE` statements; only plaintext, old-key envelopes, or stale
-config hashes acquire the write lock and change rows.
+Already-current envelopes (active key ID on `job_runs`, and active key ID plus
+a valid 64-hex `config_hash` on `jobs` and `queued_run_snapshots`) are skipped
+without decrypting or rewriting their rows. A no-change restart therefore
+performs no `UPDATE` statements and avoids unnecessary AES-GCM decryption on
+startup; only plaintext, old-key envelopes, or missing/malformed config hashes
+are authenticated, acquire the write lock, and rewrite rows.
 
 Any failure rolls back the whole mutation, preserving the original rows. For
 legacy plaintext, SQLite `secure_delete` is enabled and the WAL is checkpointed

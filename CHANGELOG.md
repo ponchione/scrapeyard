@@ -13,6 +13,48 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
 
 ## Unreleased
 
+### Hardening & Tech-Debt Closeout
+- **Bounded pre-auth HTTP parsing (TD-103):** Switched `Dockerfile`,
+  `docker-compose.yml`, and `README.md` Uvicorn invocations to
+  `--http h11 --h11-max-incomplete-event-size 32768`, rejecting oversized
+  pre-auth headers and URLs with `400` before middleware or authentication
+  (including direct container-loopback requests).
+- **Foreign-key-safe SQLite migrations (TD-113):** Updated `_apply_migration`
+  in `src/scrapeyard/storage/database.py` to disable `PRAGMA foreign_keys`
+  outside `BEGIN IMMEDIATE`, run `PRAGMA foreign_key_check` before commit
+  (rolling back on any violation), and restore `PRAGMA foreign_keys = ON` in
+  `finally` so future table-rebuilding migrations cannot silently cascade-delete
+  child rows.
+- **Orphaned queue delivery regression coverage (TD-85):** Added unit test
+  coverage proving a Redis queue delivery for a missing `jobs` row skips cleanly
+  via `RunOwnershipError` without issuing outbound fetches or DB writes.
+- **Typed fetch error classification (TD-110):** Classified `UnsafeURLError`
+  (`http_error`), `URLResolutionError` (`network_error`), `httpx.ProxyError`
+  (`proxy_rejected`), unparseable-`Location` `httpx.RemoteProtocolError`
+  (non-retryable `http_error`), and other `httpx.TransportError` subclasses
+  (`network_error`) before string-marker fallback in
+  `src/scrapeyard/engine/fetch_classifier.py` and `resilience.py`.
+- **Normalized stealthy basic `Sec-Fetch-*` headers (TD-111):** Corrected
+  `browserforge`'s rotated `Sec-Fetch-*` values in
+  `src/scrapeyard/engine/basic_fetch.py` to spec-valid navigation headers
+  (`Sec-Fetch-Site: cross-site|none`, `Sec-Fetch-Mode: navigate`,
+  `Sec-Fetch-User: ?1`, `Sec-Fetch-Dest: document`) while preserving explicit
+  caller overrides case-insensitively.
+- **Deployment rehearsal image-event streaming (TD-108):** Replaced lossy
+  `docker events --since` polling in `scripts/run_deployment_rehearsal.sh` with
+  a continuous `docker events --filter type=image` background streamer managed
+  across Docker daemon restarts and exit traps, added a preflight refusal when
+  release images are already loaded locally, and removed the stale comment in
+  `scripts/release_artifact.py`.
+- **UTC-day backup retention and post-upload pruning (TD-112):** Updated
+  `prune()` in `security/backup.sh` to retain both the newest `KEEP` archives
+  and the newest archive of each of the last `KEEP` distinct UTC days, and
+  moved pruning after `$UPLOAD_HOOK` succeeds.
+- **Documentation and consumer contract:** Extracted the Eyebox consumer
+  contract to `docs/EYEBOX_CONTRACT.md`, refreshed `docs/DEPLOYMENT.md`,
+  `docs/MONITORING.md`, and `docs/SECRET_STORAGE.md`, and pruned resolved and
+  deferred items from `TECH_DEBT.md`.
+
 ### CI & Release Infrastructure
 - **CI, container verification, and release-rehearsal structural optimizations (Phase 2):**
   Eliminated duplicate Docker builds, redundant 4+ GiB image reloads, and

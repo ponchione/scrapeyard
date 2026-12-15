@@ -10,8 +10,13 @@ import httpx
 
 from scrapeyard.config.schema import FetcherType
 from scrapeyard.config.transforms import TransformOutputLimitError, TransformTimeoutError
-from scrapeyard.engine.resilience import RetryableError, has_extracted_value
+from scrapeyard.engine.resilience import (
+    RetryableError,
+    has_extracted_value,
+    is_invalid_location_protocol_error,
+)
 from scrapeyard.engine.scrape_models import FetchError, ScrapeStop
+from scrapeyard.engine.url_guard import UnsafeURLError, URLResolutionError
 from scrapeyard.models.job import ErrorType
 
 ACCESS_DENIAL_TYPES = frozenset({
@@ -215,6 +220,16 @@ def classify_fetch_exception(
             None,
             debug,
         )
+    if isinstance(exc, UnsafeURLError):
+        return ErrorType.http_error, None, debug
+    if isinstance(exc, URLResolutionError):
+        return ErrorType.network_error, None, debug
+    if isinstance(exc, httpx.ProxyError):
+        return ErrorType.proxy_rejected, None, debug
+    if is_invalid_location_protocol_error(exc):
+        return ErrorType.http_error, None, debug
+    if isinstance(exc, httpx.TransportError):
+        return ErrorType.network_error, None, debug
 
     detail = _URL.sub("", f"{type(exc).__name__}: {exc}".lower())
     if _token_match(detail, _PROXY_MARKERS):

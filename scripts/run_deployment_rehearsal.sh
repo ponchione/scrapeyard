@@ -166,6 +166,7 @@ BRIDGE=""
 PROBE_ADDRESS=""
 ROUTE_ACTIVE=0
 HOST_LISTENER_PID=""
+IMAGE_EVENTS_PID=""
 HOST_PROBE_PORT=18999
 APPARMOR_PROFILE_ACTIVE=0
 PREFLIGHT_PASSED=0
@@ -203,6 +204,18 @@ assert_no_project_resources() {
   for kind in container network volume; do
     ids="$(project_resources "$kind")"
     [[ -z "$ids" ]] || fail "rehearsal $kind resources already exist or were left behind: $ids"
+  done
+}
+
+assert_no_release_images() {
+  local release service image
+  for release in "$CANDIDATE" "$PREVIOUS"; do
+    for service in scrapeyard redis egress-probe; do
+      image="$(manifest_value "$release" "images.$service")"
+      if docker image inspect "$image" >/dev/null 2>&1; then
+        fail "$service image from $release is already loaded ($image); use an isolated Docker host"
+      fi
+    done
   done
 }
 
@@ -268,9 +281,27 @@ scan_diagnostics() {
   done
 }
 
+# Stream image events live to disk rather than polling Docker's bounded
+# in-memory ring buffer, which health-check exec events quickly overflow.
+start_image_events() {
+  [[ -z "$IMAGE_EVENTS_PID" ]] || return 0
+  : >> "$DIAGNOSTICS_DIR/image-events.txt"
+  docker events --filter type=image --format '{{.Action}} {{.Actor.ID}}' \
+    >> "$DIAGNOSTICS_DIR/image-events.txt" 2>/dev/null &
+  IMAGE_EVENTS_PID=$!
+}
+
+stop_image_events() {
+  [[ -n "$IMAGE_EVENTS_PID" ]] || return 0
+  kill "$IMAGE_EVENTS_PID" >/dev/null 2>&1 || true
+  wait "$IMAGE_EVENTS_PID" >/dev/null 2>&1 || true
+  IMAGE_EVENTS_PID=""
+}
+
 cleanup_resources() {
   set +e
   local ids
+  stop_image_events
   if ((BOOT_SERVICE_ACTIVE == 1)); then
     systemctl stop "$PROMOTE_UNIT" >/dev/null 2>&1
     # The backup's timer and unit go first: a backup that is still running
@@ -338,7 +369,10 @@ cleanup_resources() {
     ip route del unreachable "$PROXY_ADDRESS/32" >/dev/null 2>&1
     ROUTE_ACTIVE=0
   fi
-  [[ -z "$HOST_LISTENER_PID" ]] || kill "$HOST_LISTENER_PID" >/dev/null 2>&1
+  if [[ -n "$HOST_LISTENER_PID" ]]; then
+    kill "$HOST_LISTENER_PID" >/dev/null 2>&1 || true
+    wait "$HOST_LISTENER_PID" >/dev/null 2>&1 || true
+  fi
   HOST_LISTENER_PID=""
   [[ -z "$CORRUPTED" ]] || rm -rf -- "$CORRUPTED"
   set -e
@@ -348,6 +382,7 @@ cleanup_resources() {
 on_exit() {
   local status=$?
   trap - EXIT INT TERM HUP
+  stop_image_events
   if ((status != 0 && PREFLIGHT_PASSED == 1)) && [[ -d "$DIAGNOSTICS_DIR" ]]; then
     echo "Deployment rehearsal failed; retaining diagnostics in $DIAGNOSTICS_DIR" >&2
     capture_diagnostics
@@ -364,6 +399,7 @@ trap on_exit EXIT
 trap 'exit 130' INT TERM HUP
 
 assert_no_project_resources
+assert_no_release_images
 [[ -z "$(policy_jumps)$(host_policy_jumps)" ]] || \
   fail "a rehearsal egress policy is already installed on this host"
 if [[ -e "$DIAGNOSTICS_DIR" && ! -d "$DIAGNOSTICS_DIR" ]]; then
@@ -466,16 +502,7 @@ if ! apparmor_profile_loaded; then
   APPARMOR_PROFILE_ACTIVE=1
 fi
 
-# The daemon keeps its events in memory, so they are collected before every
-# Docker restart as well as at the end.
-EVENTS_SINCE=$STARTED_EPOCH
-record_image_events() {
-  local now
-  now=$(date +%s)
-  docker events --since "$EVENTS_SINCE" --until "$now" --filter type=image \
-    --format '{{.Action}} {{.Actor.ID}}' >> "$DIAGNOSTICS_DIR/image-events.txt"
-  EVENTS_SINCE=$now
-}
+start_image_events
 
 deploy() {
   local label=$1 release=$2
@@ -1092,15 +1119,16 @@ PY
     fail "a job submitted after Redis came back did not run"
 
   echo "Restarting Docker; the boot service must bring the release back..."
-  record_image_events
+  stop_image_events
   BEFORE="$(invocation)"
   systemctl restart docker.service
+  start_image_events
   await_unit docker-restart "$BEFORE"
   verify_runtime docker-restart "$BOOT_CANDIDATE" candidate
   verify_api docker-restart --known "$WORK_DIR/known-run.json"
 
   echo "Killing the Docker daemon; it must come back without waiting for the boot service's stop..."
-  record_image_events
+  stop_image_events
   # Docker's own unit allows three starts a minute, and this run makes three.
   systemctl reset-failed docker.service
   BEFORE="$(invocation)"
@@ -1110,13 +1138,14 @@ PY
     ((SECONDS < CRASHED_AT + 60)) || fail "Docker was held down for a minute after its crash"
     sleep 1
   done
+  start_image_events
   echo "docker_back_after_seconds=$((SECONDS - CRASHED_AT))" > "$DIAGNOSTICS_DIR/docker-crash.txt"
   await_unit docker-crash "$BEFORE"
   verify_runtime docker-crash "$BOOT_CANDIDATE" candidate
   verify_api docker-crash --known "$WORK_DIR/known-run.json"
 
   echo "Stopping Docker and removing what a reboot loses: the policy, the bridge hook and the AppArmor profile..."
-  record_image_events
+  stop_image_events
   systemctl reset-failed docker.service
   BEFORE="$(invocation)"
   systemctl stop docker.socket docker.service
@@ -1135,6 +1164,7 @@ PY
   apparmor_profile_loaded && fail "the AppArmor profile could not be unloaded"
   # As at boot, nothing starts the boot service but Docker's own start.
   systemctl start docker.service
+  start_image_events
   await_unit cold-start "$BEFORE"
   verify_runtime cold-start "$BOOT_CANDIDATE" candidate
   verify_api cold-start --known "$WORK_DIR/known-run.json"
@@ -1363,7 +1393,7 @@ PY
 fi
 
 # Promotion and rollback must work from the retained archives alone.
-record_image_events
+stop_image_events
 if grep -E -q '^pull ' "$DIAGNOSTICS_DIR/image-events.txt"; then
   fail "an image was pulled during the rehearsal"
 fi

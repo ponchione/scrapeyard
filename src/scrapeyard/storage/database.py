@@ -335,30 +335,54 @@ async def _prepare_legacy_schema(
     await db.commit()
 
 
-def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 async def _apply_migration(
     db: aiosqlite.Connection,
     migration: Migration,
 ) -> None:
+    """Apply one migration with foreign-key cascades disabled and verified pre-commit."""
+
+    if db.in_transaction:
+        raise RuntimeError(
+            f"Cannot apply migration {migration.filename} while a transaction is active"
+        )
     applied_at = datetime.now(timezone.utc).isoformat()
-    ledger_insert = (
-        f"INSERT INTO {_MIGRATION_TABLE} "
-        "(migration_id, filename, checksum, applied_at) VALUES ("
-        f"{_sql_literal(migration.migration_id)}, "
-        f"{_sql_literal(migration.filename)}, "
-        f"{_sql_literal(migration.checksum)}, "
-        f"{_sql_literal(applied_at)});"
-    )
-    script = f"BEGIN IMMEDIATE;\n{migration.sql}\n{ledger_insert}\nCOMMIT;"
+    # SQLite silently ignores PRAGMA foreign_keys changes inside a transaction.
+    await db.execute("PRAGMA foreign_keys = OFF")
     try:
-        await db.executescript(script)
-    except BaseException:
-        if db.in_transaction:
-            await db.rollback()
-        raise
+        try:
+            await db.executescript(f"BEGIN IMMEDIATE;\n{migration.sql}")
+            if not db.in_transaction:
+                raise RuntimeError(
+                    f"Migration {migration.filename} prematurely ended its transaction"
+                )
+            await db.execute(
+                f"""INSERT INTO {_MIGRATION_TABLE}
+                    (migration_id, filename, checksum, applied_at)
+                    VALUES (?, ?, ?, ?)""",
+                (
+                    migration.migration_id,
+                    migration.filename,
+                    migration.checksum,
+                    applied_at,
+                ),
+            )
+            cursor = await db.execute("PRAGMA foreign_key_check")
+            violations = await cursor.fetchall()
+            if violations:
+                details = ", ".join(
+                    f"{row[0]}(rowid={row[1]})->{row[2]}[fk={row[3]}]"
+                    for row in violations
+                )
+                raise RuntimeError(
+                    f"Migration {migration.filename} failed foreign key check: {details}"
+                )
+            await db.commit()
+        except BaseException:
+            if db.in_transaction:
+                await await_cleanup(db.rollback())
+            raise
+    finally:
+        await await_cleanup(db.execute("PRAGMA foreign_keys = ON"))
 
 
 async def _record_baseline(

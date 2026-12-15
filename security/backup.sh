@@ -776,17 +776,31 @@ PY
   PARTIAL=""
 }
 
-# Keeps the newest archives by name, which carries the UTC time of the copy.
-# Only files this script names are counted or removed, and never the archive
-# just written, whatever the clock said when it was named.
+# Keeps the newest KEEP archives by name (which carries the UTC time of the
+# copy) and the newest archive of each of the last KEEP distinct UTC days
+# present. Only files this script names are counted or removed, and never the
+# archive just written, whatever the clock said when it was named.
 prune() {
-  local newest=$1 name
-  find "$BACKUP_DIR" -maxdepth 1 -type f \
-    -name 'scrapeyard-backup-????????T??????Z.tar.zst.age' -printf '%f\n' | sort -r | \
-    tail -n "+$((KEEP + 1))" | while IFS= read -r name; do
-    [[ "$name" != "$newest" ]] || continue
+  local newest=$1 name day last_day="" count=0 days=0
+  while IFS= read -r name; do
+    [[ "$name" =~ ^scrapeyard-backup-([0-9]{8})T[0-9]{6}Z\.tar\.zst\.age$ ]] || continue
+    count=$((count + 1))
+    day=${BASH_REMATCH[1]}
+    if [[ "$day" != "$last_day" ]]; then
+      last_day=$day
+      days=$((days + 1))
+      if ((days <= KEEP)); then
+        continue
+      fi
+    fi
+    if ((count <= KEEP)) || [[ "$name" == "$newest" ]]; then
+      continue
+    fi
     rm -f -- "$BACKUP_DIR/$name" "$BACKUP_DIR/$name.sha256"
-  done
+  done < <(
+    find "$BACKUP_DIR" -maxdepth 1 -type f \
+      -name 'scrapeyard-backup-????????T??????Z.tar.zst.age' -printf '%f\n' | LC_ALL=C sort -r
+  )
 }
 
 # What a monitoring check reads for a backup-age alert. It holds no secret.
@@ -1147,7 +1161,6 @@ case "$ACTION" in
     size=$(stat -c %s "$archive")
     printf '%s  %s\n' "$sum" "$name" > "$archive.sha256"
     echo "Wrote $archive: $size bytes, sha256 $sum"
-    prune "$name"
 
     if [[ "$uploading" == yes ]]; then
       timeout --kill-after=10 "$UPLOAD_TIMEOUT" "$UPLOAD_HOOK" "$archive" || \
@@ -1156,6 +1169,7 @@ case "$ACTION" in
     else
       echo "No $UPLOAD_HOOK is installed: the archive is kept on the host only"
     fi
+    prune "$name"
     [[ "$back" == yes ]] || \
       fail "the archive was written, but the application did not come back ready; see systemctl status $UNIT"
     write_status "$archive" "$size" "$sum" "$uploading" "$down" "$waited" "$(basename -- "$RELEASE")"

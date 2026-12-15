@@ -86,21 +86,77 @@ class BasicSession:
             await client.aclose()
 
 
-def _request_headers(url: str, supplied: object, *, stealthy: bool) -> dict[str, str]:
-    headers = {
-        str(name): str(value)
-        for name, value in (supplied.items() if isinstance(supplied, Mapping) else ())
+def _set_header_case_insensitive(
+    headers: dict[str, str],
+    name: str,
+    value: str,
+) -> None:
+    """Set *name* to *value* while removing any case-variant duplicate keys."""
+    target_lower = name.lower()
+    existing = [key for key in headers if key.lower() == target_lower]
+    if not existing or existing == [name]:
+        headers[name] = value
+        return
+    updated: dict[str, str] = {}
+    placed = False
+    for key, current_value in headers.items():
+        if key.lower() == target_lower:
+            if not placed:
+                updated[name] = value
+                placed = True
+        else:
+            updated[key] = current_value
+    headers.clear()
+    headers.update(updated)
+
+
+def _normalize_sec_fetch_headers(
+    headers: dict[str, str],
+    *,
+    supplied_names: set[str],
+) -> None:
+    """Replace browserforge's rotated Sec-Fetch-* values unless caller-supplied."""
+    has_referer = any(
+        name.lower() == "referer" and bool(value.strip())
+        for name, value in headers.items()
+    )
+    normalized = {
+        "Sec-Fetch-Site": "cross-site" if has_referer else "none",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-User": "?1",
+        "Sec-Fetch-Dest": "document",
     }
-    names = {name.lower() for name in headers}
+    for name, value in normalized.items():
+        if name.lower() not in supplied_names:
+            _set_header_case_insensitive(headers, name, value)
+
+
+def _request_headers(url: str, supplied: object, *, stealthy: bool) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if isinstance(supplied, Mapping):
+        for name, value in supplied.items():
+            _set_header_case_insensitive(headers, str(name), str(value))
+    supplied_names = {name.lower() for name in headers}
     if stealthy:
         generated = generate_headers(browser_mode=False)
+        generated_names: set[str] = set()
         for name, value in generated.items():
-            if name.lower() not in names:
-                headers[str(name)] = str(value)
-        if "referer" not in names:
-            headers["referer"] = generate_convincing_referer(url)
-    elif "user-agent" not in names:
-        user_agent = generate_headers(browser_mode=False).get("User-Agent")
+            key = str(name)
+            lower_key = key.lower()
+            if lower_key not in supplied_names and lower_key not in generated_names:
+                headers[key] = str(value)
+                generated_names.add(lower_key)
+        if "referer" not in supplied_names:
+            referer = generate_convincing_referer(url)
+            if referer:
+                headers["referer"] = str(referer)
+        _normalize_sec_fetch_headers(headers, supplied_names=supplied_names)
+    elif "user-agent" not in supplied_names:
+        generated = generate_headers(browser_mode=False)
+        user_agent = next(
+            (value for name, value in generated.items() if str(name).lower() == "user-agent"),
+            None,
+        )
         if user_agent is not None:
             headers["User-Agent"] = str(user_agent)
     return headers

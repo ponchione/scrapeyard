@@ -98,6 +98,7 @@ class TestRetryHandler:
         [
             httpx.ReadError("response reset"),
             httpx.RemoteProtocolError("incomplete upstream response"),
+            httpx.RemoteProtocolError("Server disconnected without sending a response."),
             httpx.ProxyError("proxy tunnel failed"),
             TimeoutError("operation timed out"),
         ],
@@ -159,6 +160,7 @@ class TestRetryHandler:
         [
             httpx.UnsupportedProtocol("unsupported URL scheme"),
             httpx.LocalProtocolError("malformed request"),
+            httpx.RemoteProtocolError("Invalid URL in location header: Invalid port: ':1'."),
             UnsafeURLError("URL points at a non-public address"),
         ],
     )

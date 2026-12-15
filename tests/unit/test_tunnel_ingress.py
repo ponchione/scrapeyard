@@ -11,7 +11,7 @@ from scrapeyard.main import app
 UNIT = Path("security/systemd/cloudflared-scrapeyard.service")
 ROUTES = Path("security/cloudflared/ingress.example.yml")
 
-# The paths Eyebox calls (TECH_DEBT.md, "Eyebox contract"), plus liveness.
+# The paths Eyebox calls (docs/EYEBOX_CONTRACT.md), plus liveness.
 EYEBOX_PATHS = {
     "/health",
     "/scrape",

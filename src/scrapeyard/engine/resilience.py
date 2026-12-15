@@ -31,6 +31,21 @@ _TRANSIENT_TRANSPORT_ERRORS = (
     httpx.ProxyError,
     httpx.TimeoutException,
 )
+_INVALID_LOCATION_HEADER_MARKER = "invalid url in location header"
+
+
+def is_invalid_location_protocol_error(exc: BaseException) -> bool:
+    """Return True when httpx rejected an unparseable redirect Location header.
+
+    ``httpx.AsyncClient`` builds ``response.next_request`` even when
+    ``follow_redirects=False``, raising ``httpx.RemoteProtocolError`` with
+    ``"Invalid URL in location header"`` when a response carries a malformed
+    ``Location``. That is a permanent response defect, not a transient failure.
+    """
+    return (
+        isinstance(exc, httpx.RemoteProtocolError)
+        and _INVALID_LOCATION_HEADER_MARKER in str(exc).lower()
+    )
 
 
 class RetryableError(Exception):
@@ -101,6 +116,8 @@ class RetryHandler:
                 *_TRANSIENT_TRANSPORT_ERRORS,
             ) as exc:
                 if isinstance(exc, RetryableError) and exc.status in {401, 403, 407}:
+                    raise
+                if is_invalid_location_protocol_error(exc):
                     raise
                 if attempt == self._max_attempts - 1:
                     RETRIES.labels("scrape", "exhausted").inc()

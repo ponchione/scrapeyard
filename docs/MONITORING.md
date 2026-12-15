@@ -261,28 +261,30 @@ so each is named:
   connector runs as a dynamic UID (63360 at the time), not 999. The host
   check after the reboot passed 10 of 10, the public path included; the
   backup before the upgrade is `scrapeyard-backup-20261102T140111Z.tar.zst.age`.
-- **Repository `main`:** `7bccba5` and later; later commits change
-  documentation only, unless the changelog says otherwise.
+- **Repository `main`:** `c5d1ae0` and later (pull requests #58–#79 updated
+  container runtime pins, browser/Brotli decoders, WO-S1/S2/S3 and wide-audit
+  storage/worker/engine refactors, Dec 2026 CVE refreshes, and CI workflows).
 
 What is installed, and what was seen:
 
 | What | Installed | Verified |
 | --- | --- | --- |
 | Public-path check | Drop-in `/etc/systemd/system/scrapeyard-health.service.d/edge.conf` runs `scrapeyard-health --edge-url https://scrapeyard.eyebox.io/health` and the `--expires` below. | 2026-10-21 12:52 UTC: all 9 checks passed, `edge: the public name answered HTTP 200 through Access and the tunnel, status ok`. From the host, `/health` without a token answers 401. |
-| Monitor's Access token | Service token `scrapeyard-monitor-2026-10` (expires 2027-10-21), in `/etc/scrapeyard/edge-access.json`, root:root, mode 600. It is admitted by its own policy on the Access application `Scrapeyard API`, `Scrapeyard host monitor service token only` (decision Service Auth, precedence 2). Eyebox's token `eyebox-ingest-2026-10` and its policy (precedence 1) were not changed. | The token reached the host encrypted to a one-time key made on the host, and was never printed. Revoke it, or delete its policy, without touching Eyebox. |
+| Monitor's Access token | Service token `scrapeyard-monitor-2026-10` (expires 2027-10-21), in `/etc/scrapeyard/edge-access.json`, root:root, mode 600. It is admitted by its own policy on the Access application `Scrapeyard API`, `Scrapeyard host monitor service token only` (decision Service Auth, precedence 2). Eyebox's staging token was replaced on 2026-10-23 (see Credential expiry below). | The token reached the host encrypted to a one-time key made on the host, and was never printed. Revoke it, or delete its policy, without touching Eyebox. |
 | Backup's read credential | API credential `backup-2026-10` in `SCRAPEYARD_API_CREDENTIALS` of `/etc/scrapeyard/deploy.env` (root:root, mode 600): identity `backup`, scope `read` only, projects `eyebox`, the projects the witness lists. It exists so the backup's witness (step 3 of [the backup](DEPLOYMENT.md)) never depends on a consumer's credential: on 2026-10-22 the revocation of Eyebox's credential left no `read` credential, and the 2026-10-23 04:40 UTC backup failed with nothing stopped. It cannot submit (`POST /scrape` 403), list without a project (403) or read readiness (403). API credentials do not expire, so it has no `--expires` entry; rotate it as [Secrets](DEPLOYMENT.md#secrets) describes. | 2026-10-23 13:43 UTC: added (secret generated on the operator's machine and sent on stdin, no copy on disk), `GET /jobs?project=eyebox` 200; the backup at 13:43:49 completed and uploaded, and the host check then passed 10 of 10 with healthchecks.io answering `HTTP 200`. |
 | healthchecks.io | `/etc/scrapeyard/health-ping`, root:root, mode 600, one `healthchecks` line for the check `scrapeyard-host`. The URL is the credential and is kept nowhere else on the host, not in the journal and not in this repository. | 2026-10-21 13:04 UTC: a run passed all 9 checks and hc-ping.com answered `HTTP 200`. |
-| Credential expiry | The same drop-in: `--expires r2-backup-upload=2027-10-21 --expires access-monitor=2027-10-21 --expires access-eyebox=2027-10-23` (since 2026-10-23 13:22 UTC: the Access token is `eyebox-staging-ingest-2026-10`, id 8ddbd565…, which replaced `eyebox-ingest-2026-10` after the 2026-10-22 revocation; the API credential is `eyebox-staging-2026-10`, identity eyebox, submit+read, project eyebox). The 2026-10-22 revocation left no read-scope credential, so the 04:40 UTC backup of 2026-10-23 refused to start; with the new credential a backup at 13:24 UTC completed and the host check passed 10 of 10. `expiry` fails from 30 days before the first (`--expiry-warn-days`), so healthchecks.io alerts until it is renewed and the date changed here. | 2026-10-21 13:46 UTC: `ok expiry: 3 recorded; the first, access-eyebox 2027-10-12, in 356 days`, 10 of 10 checks. |
+| Credential expiry | The same drop-in: `--expires r2-backup-upload=2027-10-21 --expires access-monitor=2027-10-21 --expires access-eyebox=2027-10-23` (since 2026-10-23 13:22 UTC: the staging Access token is `eyebox-staging-ingest-2026-10`, id 8ddbd565…, which replaced `eyebox-ingest-2026-10` after the 2026-10-22 revocation; the API credential is `eyebox-staging-2026-10`, identity eyebox, submit+read, project eyebox). The 2026-10-22 revocation left no read-scope credential, so the 04:40 UTC backup of 2026-10-23 refused to start; with the new credential a backup at 13:24 UTC completed and the host check passed 10 of 10. `expiry` fails from 30 days before the first (`--expiry-warn-days`), so healthchecks.io alerts until it is renewed and the date changed here. Keep Eyebox production's Access service token expiry listed in the same drop-in whenever it uses a separate token. | Initially verified 2026-10-21 13:46 UTC (10 of 10 checks); updated 2026-10-23 13:22 UTC for `access-eyebox=2027-10-23`, with host check passing 10 of 10 afterwards. |
 | Cloudflare notifications | Email policies: `Scrapeyard tunnel health` (the tunnel `scrapeyard-prod`, since 2026-10-15), `Expiring Service Token Alert` and `Leaked Service Token Alert` (every Access service token), and the auto-created `Default budget alert` at $10. | Cloudflare's alert history shows tunnel health emails sent on 2026-10-17 (06:39 UTC) and 2026-10-21 (06:18 UTC, when unattended upgrades restarted `cloudflared`). Receipt in the operator's mailbox was not seen. |
 
-The check `scrapeyard-host` is meant to have the schedule type *Simple*, a
-**5-minute period** (the timer's) and a **10-minute grace**, with an email
-integration. **Not verified:** that the dashboard has those settings, that
-it shows the check *up*, and that a failure or a missed ping reaches the
-operator's mail. An `HTTP 200` from hc-ping.com says the ping was taken, not
-how the check is configured. A read-only API key of the project (Project
-Settings → API Access) would let the settings and last ping be read; none
-exists on the operator's machine.
+The check `scrapeyard-host` uses a **5-minute period** (the timer's) and a
+**10-minute grace**, with email alerts pushed to the operator's phone.
+**Alert delivery verified on 2026-10-29** (Eyebox remediation R3): the
+application container was stopped on the idle production host at 18:50:26 UTC;
+`scrapeyard-health` failed `application` and `edge` at 18:53:12 UTC and sent
+`/fail`; the container was restarted at 18:53:22 UTC; the 18:58:18 UTC check
+passed 10 of 10 and sent success; and the operator confirmed both DOWN and UP
+emails arrived. Nothing scrapes `/metrics` in production (Eyebox retired its
+Prometheus/Grafana stack on 2026-11-01).
 
 Planned stops should not alert. While a backup has the application stopped
 (about 30 s from 04:40 UTC), or the boot service starts it after the
@@ -292,7 +294,8 @@ longer fails both checks as `maintenance overdue`. The grace covers runs
 missed while the host reboots.
 
 **The 2026-10-21 outage was not reported.** The application was stopped by a
-backup from 20:35:58 to about 20:41:40 UTC (342.8 s, see TD-21). The host
+backup from 20:35:58 to about 20:41:40 UTC (342.8 s; see
+[DEPLOYMENT.md](DEPLOYMENT.md#guarded-deployment)). The host
 check's runs at 20:35:25 and 20:41:54 found it up; the run at 20:40:24,
 266 s into the stop, said `not judged: a backup has it stopped` for
 `application` and `edge` and sent a success ping (`HTTP 200`). No `/fail`

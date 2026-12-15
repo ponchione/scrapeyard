@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import socket
+from pathlib import Path
 
 import pytest
+import uvicorn
+import yaml
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
@@ -513,3 +518,83 @@ async def test_host_check_admits_an_allowed_name_from_another_address() -> None:
     # Through the tunnel's connector on the host, and from a neighbour container.
     for client in (("172.30.0.1", 40000), ("172.30.0.7", 40000)):
         assert (await _health_with_host(app, "scrapeyard.example", client=client))[0] == 200
+
+
+@pytest.mark.asyncio
+async def test_h11_header_limit_rejects_oversized_pre_auth_headers_before_middleware() -> None:
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))
+    command = compose["services"]["scrapeyard"]["command"]
+    assert command[command.index("--http") + 1] == "h11"
+    limit = int(command[command.index("--h11-max-incomplete-event-size") + 1])
+    assert limit == 32768
+
+    auth_app = _auth_app(keys={"secret"})
+    middleware_calls = 0
+
+    async def tracked_app(scope, receive, send) -> None:
+        nonlocal middleware_calls
+        middleware_calls += 1
+        await auth_app(scope, receive, send)
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            tracked_app,
+            host="127.0.0.1",
+            port=0,
+            http="h11",
+            h11_max_incomplete_event_size=limit,
+            ws="none",
+            lifespan="off",
+            log_level="critical",
+        )
+    )
+    serving = asyncio.create_task(server.serve())
+    try:
+        while not server.started:
+            assert not serving.done(), serving.exception()
+            await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        loop = asyncio.get_running_loop()
+
+        async def send_raw(payload: bytes) -> bytes:
+            with socket.socket() as client:
+                client.setblocking(False)
+                await loop.sock_connect(client, ("127.0.0.1", port))
+                try:
+                    await loop.sock_sendall(client, payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                chunks: list[bytes] = []
+                while chunk := await asyncio.wait_for(loop.sock_recv(client, 4096), timeout=5):
+                    chunks.append(chunk)
+                    if b"\r\n\r\n" in b"".join(chunks):
+                        break
+                return b"".join(chunks)
+
+        # Typical request headers (including Cloudflare Access JWT size) reach auth.
+        normal_headers = (
+            b"GET /protected HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Connection: close\r\n"
+            b"Cf-Access-Jwt-Assertion: " + b"a" * 4096 + b"\r\n\r\n"
+        )
+        normal_response = await send_raw(normal_headers)
+        assert normal_response.startswith(b"HTTP/1.1 401")
+        assert middleware_calls == 1
+
+        # Pre-auth incomplete header block over 32 KiB is rejected by h11 with 400
+        # before the header terminator arrives and before auth/middleware runs.
+        oversized_headers = (
+            b"GET /protected HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"X-API-Key: secret\r\n"
+            b"Connection: close\r\n"
+            b"X-Oversized: " + b"a" * (limit + 1024) + b"\r\n"
+        )
+        assert len(oversized_headers) > limit
+        oversized_response = await send_raw(oversized_headers)
+        assert oversized_response.startswith(b"HTTP/1.1 400")
+        assert middleware_calls == 1
+    finally:
+        server.should_exit = server.force_exit = True
+        await asyncio.wait_for(serving, timeout=5)

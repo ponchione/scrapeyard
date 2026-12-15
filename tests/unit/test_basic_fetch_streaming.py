@@ -834,3 +834,96 @@ async def test_cookie_jar_preserves_redirect_and_rfc_scope_without_conflicts() -
     assert "secure=secret" not in same_origin
     assert observed[2][1] is None
     assert observed[3][1] == "scoped=yes"
+
+
+@pytest.mark.asyncio
+async def test_unparseable_location_header_is_not_retried_and_classifies_as_http_error(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    attempts = 0
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal attempts
+        attempts += 1
+        try:
+            await _read_request(reader)
+            writer.write(
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: http://[::1/\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                await writer.wait_closed()
+
+    server, connect_url = await _request_url(handler)
+    target = TargetConfig.model_validate(
+        {"url": "http://origin.example/redirect", "selectors": {"title": "h1"}}
+    )
+    monkeypatch.setattr(
+        "scrapeyard.engine.scraper.resolve_public_url",
+        lambda _url: ResolvedPublicURL(connect_url, "origin.example", "origin.example"),
+    )
+    try:
+        result = await scrape_target(
+            target,
+            adaptive=False,
+            retry=RetryConfig(max_attempts=3, backoff_max=0),
+            adaptive_dir=str(tmp_path),
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert attempts == 1
+    assert result.status == "failed"
+    assert result.error_type is ErrorType.http_error
+    assert result.http_status is None
+    assert result.error_detail is not None
+    assert "Invalid URL in location header" in result.error_detail
+
+
+@pytest.mark.asyncio
+async def test_server_disconnect_before_response_retries_and_classifies_as_network_error(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    attempts = 0
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal attempts
+        attempts += 1
+        try:
+            await _read_request(reader)
+        finally:
+            writer.close()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                await writer.wait_closed()
+
+    server, connect_url = await _request_url(handler)
+    target = TargetConfig.model_validate(
+        {"url": "http://origin.example/disconnect", "selectors": {"title": "h1"}}
+    )
+    monkeypatch.setattr(
+        "scrapeyard.engine.scraper.resolve_public_url",
+        lambda _url: ResolvedPublicURL(connect_url, "origin.example", "origin.example"),
+    )
+    try:
+        result = await scrape_target(
+            target,
+            adaptive=False,
+            retry=RetryConfig(max_attempts=3, backoff_max=0),
+            adaptive_dir=str(tmp_path),
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert attempts == 3
+    assert result.status == "failed"
+    assert result.error_type is ErrorType.network_error
+    assert result.http_status is None
