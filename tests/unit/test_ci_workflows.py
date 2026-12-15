@@ -76,7 +76,7 @@ def test_ci_lets_the_real_browser_tests_start_a_sandboxed_chromium() -> None:
         step for step in quality["steps"] if step.get("name", "").startswith("Install Chromium")
     )
     assert install["if"] == "matrix.python-version == '3.14'"
-    assert "playwright install --with-deps chromium" in install["run"]
+    assert "playwright install --with-deps --no-shell chromium" in install["run"]
     # Scrapeyard never starts Chromium with --no-sandbox, so the runner has to
     # allow the user namespaces the sandbox is built from.
     assert "sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in install["run"]

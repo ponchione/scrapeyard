@@ -3,9 +3,11 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,36 +15,40 @@ from pathlib import Path
 import pytest
 
 _IPTABLES_SHIM = r"""
-#!/usr/bin/env python3
 import json
 import os
 import sys
-from pathlib import Path
 
-tool = Path(sys.argv[0]).name
+tool = os.environ.get("SHIM_TOOL") or os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-root = Path(os.environ["SHIM_STATE_DIR"])
-state_path = root / f"{tool}.json"
-state = (
-    json.loads(state_path.read_text())
-    if state_path.exists()
-    else {"chains": {"DOCKER-USER": []}, "jumps": [], "interfaces": {}}
-)
+root = os.environ["SHIM_STATE_DIR"]
+state_path = os.path.join(root, f"{tool}.json")
+if os.path.exists(state_path):
+    with open(state_path, encoding="utf-8") as state_file:
+        state = json.load(state_file)
+else:
+    state = {"chains": {"DOCKER-USER": []}, "jumps": [], "interfaces": {}}
 interfaces = state.setdefault("interfaces", {})
 host_jumps = state.setdefault("input", [])
 interface = args[args.index("-i") + 1] if "-i" in args else None
 mutations = {"-N", "-A", "-I", "-D", "-F", "-X"}
 if args and args[0] in mutations:
-    counter_path = root / "mutation-count"
-    count = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
-    counter_path.write_text(str(count))
-    with (root / "mutations.log").open("a") as log:
+    counter_path = os.path.join(root, "mutation-count")
+    if os.path.exists(counter_path):
+        with open(counter_path, encoding="utf-8") as counter_file:
+            count = int(counter_file.read()) + 1
+    else:
+        count = 1
+    with open(counter_path, "w", encoding="utf-8") as counter_file:
+        counter_file.write(str(count))
+    with open(os.path.join(root, "mutations.log"), "a", encoding="utf-8") as log:
         log.write(f"{count}\t{tool}\t{' '.join(args)}\n")
     if count == int(os.environ.get("FAIL_AT", "0")):
         raise SystemExit(91)
 
 def save():
-    state_path.write_text(json.dumps(state, sort_keys=True))
+    with open(state_path, "w", encoding="utf-8") as state_file:
+        state_file.write(json.dumps(state, sort_keys=True))
 
 if len(args) > 1 and args[1] == "INPUT":
     # The host's INPUT chain: a list of [interface, chain] jumps.
@@ -63,7 +69,7 @@ if len(args) > 1 and args[1] == "INPUT":
         host_jumps.remove(jump)
     else:
         raise SystemExit(f"unsupported shim command: {tool} {' '.join(args)}")
-    state_path.write_text(json.dumps(state, sort_keys=True))
+    save()
     raise SystemExit(0)
 if args[:2] == ["-S", "DOCKER-USER"]:
     for chain in state["jumps"]:
@@ -185,7 +191,19 @@ def _shim_bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shim = bin_dir / "iptables"
-    shim.write_text(textwrap.dedent(_IPTABLES_SHIM).lstrip(), encoding="utf-8")
+    body = textwrap.dedent(_IPTABLES_SHIM).lstrip()
+    shebang = f"#!{sys.executable} -S\n"
+    if " " not in sys.executable and len(shebang) <= 127:
+        shim.write_text(shebang + body, encoding="utf-8")
+    else:
+        shim_script = bin_dir / "_iptables_shim.py"
+        shim_script.write_text(body, encoding="utf-8")
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'SHIM_TOOL="${{0##*/}}" exec {shlex.quote(sys.executable)} -S '
+            f"{shlex.quote(os.fspath(shim_script))} \"$@\"\n",
+            encoding="utf-8",
+        )
     shim.chmod(0o755)
     (bin_dir / "ip6tables").symlink_to(shim)
     modprobe = bin_dir / "modprobe"
