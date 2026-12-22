@@ -44,6 +44,8 @@ _T = TypeVar("_T")
 _CLICK_CHANGE_POLL_MS = 50
 # Pause before re-arming the wait when a click navigation replaced the document.
 _CLICK_NAVIGATION_RETRY_MS = 250
+# Bound the wait for a grid that a click emptied to fill again.
+_CLICK_REFILL_TIMEOUT_MS = 10_000
 # Bound the actionability wait before falling back to dispatching the click.
 _CLICK_ACTIONABLE_TIMEOUT_MS = 10_000
 # After a click has changed the items, the configured wait ends early once the
@@ -581,16 +583,14 @@ class BrowserSession:
 
     async def _next_control(self, page: Any, spec: ClickPaginationSpec) -> Any | None:
         candidates = page.locator(self._locator_query(spec.next_query, spec.next_type))
-        if await candidates.count() == 0:
-            return None
-        control = candidates.first
-        if (
-            not await control.is_visible()
-            or not await control.is_enabled()
-            or await control.get_attribute("aria-disabled") == "true"
-        ):
-            return None
-        return control
+        for control in await candidates.all():
+            if (
+                await control.is_visible()
+                and await control.is_enabled()
+                and await control.get_attribute("aria-disabled") != "true"
+            ):
+                return control
+        return None
 
     @staticmethod
     async def _item_fingerprint(page: Any, spec: ClickPaginationSpec) -> tuple[int, str]:
@@ -784,6 +784,11 @@ class BrowserSession:
                 )
                 if changed is None:
                     return ClickPaginationResult(pages=pages, stop_reason="repeated_page")
+                if spec.item_query is not None and changed[0] == 0:
+                    # A grid is often emptied before its next items arrive.
+                    await self._wait_for_changed_items(
+                        page, spec, changed, min(timeout_ms, _CLICK_REFILL_TIMEOUT_MS), budget,
+                    )
                 with suppress(Exception):
                     await page.wait_for_load_state("domcontentloaded")
                 if engine.wait_selector:
@@ -903,9 +908,11 @@ class BrowserSession:
 
         def handle_response(response: Any) -> None:
             nonlocal final_response
+            # An iframe's document navigates too; its status is not the page's.
             if (
                 response.request.resource_type == "document"
                 and response.request.is_navigation_request()
+                and response.request.frame.parent_frame is None
             ):
                 final_response = response
 

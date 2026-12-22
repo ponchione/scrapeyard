@@ -191,6 +191,20 @@ def test_classify_page_signals_detects_akamai_interstitial_markers_in_html_excer
     assert classify_page_signals(debug) == ErrorType.challenge_page
 
 
+def test_consent_and_login_markers_count_only_where_a_visitor_reads_them():
+    head = "<html><head><script src='/consent/sign in.js'></script><style>.consent{}</style>"
+
+    assert classify_page_signals(
+        {"page_title": "Scopes", "html_excerpt": f"{head}</head><body><ul></ul><!-- consent"}
+    ) is None
+    assert classify_page_signals(
+        {"page_title": "Shop", "html_excerpt": f"{head}</head><p>Accept cookies to continue</p>"}
+    ) == ErrorType.consent_gate
+    assert classify_page_signals({"page_title": "Sign In", "html_excerpt": head}) == (
+        ErrorType.login_gate
+    )
+
+
 def test_classify_page_signals_detects_akamai_interstitial_markers_in_console_and_request_failures():
     debug = {
         "page_title": None,

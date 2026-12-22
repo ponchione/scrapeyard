@@ -86,6 +86,24 @@ PAGES: dict[tuple[str, str], tuple[str, str]] = {
         "text/javascript", f"document.getElementById('grid').innerHTML = {json.dumps(_CARDS)};",
     ),
 }
+# An embedded frame's own failure says nothing about the page around it.
+NOT_FOUND = {("widgets.example-ads.test", "/frame.html")}
+# The first "next" link is hidden, and each click empties the grid before filling it.
+PAGES["www.example.test", "/click-catalog"] = ("text/html", """<!doctype html><title>Catalog</title>
+<ul id="grid"></ul><a class="next" style="display:none" href="#">Next</a>
+<a class="next" id="next" href="#">Next</a>
+<script>
+let page = 0;
+const grid = document.getElementById('grid'), next = document.getElementById('next');
+const fill = () => { grid.innerHTML = `<li class="product"><span class="name">Item ${++page}</span></li>`; };
+fill();
+next.onclick = event => {
+    event.preventDefault();
+    grid.innerHTML = '';
+    if (page === 2) next.remove();
+    setTimeout(fill, 300);
+};
+</script>""")
 THIRD_PARTY = ("tags.example-ads.test", "collect.example-metrics.test", "widgets.example-ads.test")
 
 
@@ -104,7 +122,8 @@ class FixtureSite:
                 site.hits[host] += 1
                 content_type, body = PAGES.get((host, path), ("text/plain", ""))
                 payload = body.encode()
-                self.send_response(200 if (host, path) in PAGES else 404)
+                found = (host, path) in PAGES and (host, path) not in NOT_FOUND
+                self.send_response(200 if found else 404)
                 self.send_header("Content-Type", content_type)
                 if path.endswith(".js"):
                     self.send_header("Cache-Control", "public, max-age=600")
@@ -144,7 +163,7 @@ def fixture_site(monkeypatch: pytest.MonkeyPatch) -> Iterator[FixtureSite]:
 
 
 async def scrape_fixture(
-    tmp_path: Path, path: str = "/catalog", **browser: Any,
+    tmp_path: Path, path: str = "/catalog", pagination: dict[str, Any] | None = None, **browser: Any,
 ) -> tuple[Any, dict[str, Any], RunBudget]:
     target = TargetConfig.model_validate({
         "url": f"http://www.example.test{path}",
@@ -152,6 +171,7 @@ async def scrape_fixture(
         "browser": {"timeout_ms": 20_000, **browser},
         "item_selector": "li.product",
         "selectors": {"name": ".name::text", "price": ".price::text"},
+        "pagination": pagination,
     })
     budget = RunBudget(
         max_duration_seconds=45,
@@ -249,6 +269,17 @@ async def test_allow_listed_cdn_still_renders_the_items(fixture_site, tmp_path, 
     assert fixture_site.hits["static.example-cdn.test"] == int(allow)
     assert fixture_site.hits["tags.example-ads.test"] == 0
     assert traffic["third_party"]["requests"] == int(allow)
+
+
+async def test_click_pagination_uses_the_visible_control_and_waits_for_a_refilled_grid(
+    fixture_site, tmp_path,
+) -> None:
+    result, _, _ = await scrape_fixture(
+        tmp_path, "/click-catalog", pagination={"mode": "click", "next": "a.next", "max_pages": 9},
+    )
+
+    assert [row["name"] for row in result.data] == ["Item 1", "Item 2", "Item 3"]
+    assert result.pagination_stop_reason == "exhausted"
 
 
 @pytest.mark.skipif(

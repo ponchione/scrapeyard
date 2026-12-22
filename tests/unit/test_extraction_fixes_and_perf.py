@@ -1059,6 +1059,7 @@ async def test_perf7_selector_debug_computed_once_and_transform_cache_shared_acr
         "https://shop.example.test/p1",
         "<html><head><title>Catalog</title></head><body>"
         "<nav>My account</nav>"
+        '<div class="card">Summer sale</div>'
         '<div class="card"><h2>  First  </h2></div>'
         '<a class="next" href="/p2">Next</a>'
         "</body></html>",
@@ -1121,12 +1122,13 @@ async def test_perf7_selector_debug_computed_once_and_transform_cache_shared_acr
     )
 
     assert result.is_success
-    assert [row["name"] for row in result.data] == ["FIRST", "SECOND"]
-    # Page 1 has "My account" (access-denial signal) with valid cards -> _selector_debug ran in
+    assert [row["name"] for row in result.data] == [None, "FIRST", "SECOND"]
+    # Page 1 has "My account" (access-denial signal), a card without fields and then a valid
+    # card, so it shows its expected content -> _selector_debug ran in
     # _fetch_page and was reused in _scrape_first_page without running a second time.
     assert selector_debug_calls == 1
     assert result.debug is not None
-    assert result.debug["item_selector_count"] == 1
+    assert result.debug["item_selector_count"] == 2
     assert result.debug["selector_counts"] == {"name": 1}
     assert "_selector_debug_computed" not in result.debug
     # Transform pipeline was parsed once and reused across both paginated pages.

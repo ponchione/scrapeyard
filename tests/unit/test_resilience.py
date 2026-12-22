@@ -82,9 +82,10 @@ class TestRetryHandler:
             httpx.RemoteProtocolError("incomplete upstream response"),
             httpx.ProxyError("proxy tunnel failed"),
             TimeoutError("operation timed out"),
+            Exception("Page.goto: net::ERR_CONNECTION_RESET at https://shop.test/"),
         ],
     )
-    async def test_retries_on_httpx_connection_and_timeout_failures(self, failure):
+    async def test_retries_on_connection_and_timeout_failures(self, failure):
         handler = RetryHandler(self._config(max_attempts=2, backoff_max=0))
         fn = AsyncMock(side_effect=[failure, "ok"])
 
@@ -162,6 +163,7 @@ class TestRetryHandler:
             httpx.LocalProtocolError("malformed request"),
             httpx.RemoteProtocolError("Invalid URL in location header: Invalid port: ':1'."),
             UnsafeURLError("URL points at a non-public address"),
+            Exception("Page.goto: net::ERR_CERT_AUTHORITY_INVALID at https://shop.test/"),
         ],
     )
     async def test_permanent_and_safety_failures_are_not_retried(self, failure):

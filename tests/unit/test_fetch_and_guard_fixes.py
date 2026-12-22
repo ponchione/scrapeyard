@@ -96,6 +96,7 @@ def _make_mock_browser_page(
         request=MagicMock(
             resource_type="document",
             is_navigation_request=MagicMock(return_value=True),
+            frame=MagicMock(parent_frame=None),
             all_headers=AsyncMock(return_value={}),
             redirected_from=None,
         ),
@@ -346,13 +347,8 @@ class _ClickNavPage:
         page = self
 
         class _Loc:
-            first = None
-
-            def __init__(self) -> None:
-                self.first = self
-
-            async def count(self) -> int:
-                return 0 if page.index >= len(page._urls) - 1 else 1
+            async def all(self) -> list[Any]:
+                return [] if page.index >= len(page._urls) - 1 else [self]
 
             async def is_visible(self) -> bool:
                 return True

@@ -29,6 +29,8 @@ from scrapeyard.engine.content_coding import content_decoder
 from scrapeyard.engine.url_guard import canonical_url_origin
 
 _STREAM_CHUNK_BYTES = 64 * 1024
+# A page that names its encoding in a <meta> does so in its first KiB.
+_META_CHARSET_RE = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 _SURROGATE_FREE_CODECS = frozenset({"utf-8", "ascii", "iso8859-1", "cp1252"})
 # Response attribute carrying the encoded body bytes received for the traffic report.
@@ -174,8 +176,18 @@ def _declared_content_length(response: httpx.Response) -> int | None:
     return int(token)
 
 
-def _decode_body(body: bytes, encoding: str) -> str:
-    """Decode *body* as declared, or as UTF-8 when that gives nothing parseable."""
+def _decode_body(body: bytes, encoding: str | None) -> str:
+    """Decode *body* as declared, or as UTF-8 when that gives nothing parseable.
+
+    Without an *encoding* from the response's headers, a body that is not UTF-8
+    is decoded as its own <meta> declares.
+    """
+    if encoding is None:
+        try:
+            return body.decode("utf-8")
+        except UnicodeDecodeError:
+            declared = _META_CHARSET_RE.search(body, 0, 1024)
+            encoding = "utf-8" if declared is None else declared[1].decode("ascii")
     try:
         codec = codecs.lookup(encoding)
         if codec.name == "punycode":
@@ -194,7 +206,7 @@ def _decode_body(body: bytes, encoding: str) -> str:
     return text
 
 
-def _parsed_response(body: bytes, encoding: str, response_kwargs: dict[str, Any]) -> Response:
+def _parsed_response(body: bytes, encoding: str | None, response_kwargs: dict[str, Any]) -> Response:
     text = _decode_body(body, encoding)
     return Response(text=text, body=b"", encoding="", **response_kwargs)
 
@@ -342,7 +354,7 @@ async def fetch_streaming_response(
             chunks.clear()
             downloaded = (
                 body,
-                response.encoding or "utf-8",
+                response.charset_encoding,
                 {
                     "url": str(response.url),
                     "status": response.status_code,
@@ -360,7 +372,7 @@ async def fetch_streaming_response(
             )
             return downloaded
 
-    async def _parse(downloaded: tuple[bytes, str, dict[str, Any], int]) -> Any:
+    async def _parse(downloaded: tuple[bytes, str | None, dict[str, Any], int]) -> Any:
         # Decoding and parsing take about 14 ms per MiB, so they run on the
         # run's threads: on the event loop a 20 MiB page held every other run,
         # and the API, for a third of a second. Outside the request's own

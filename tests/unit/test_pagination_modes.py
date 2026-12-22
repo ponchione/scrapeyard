@@ -520,13 +520,9 @@ class _Locator:
     def __init__(self, listing: _Listing) -> None:
         self.listing = listing
 
-    @property
-    def first(self) -> _Locator:
-        return self
-
-    async def count(self) -> int:
+    async def all(self) -> list[_Locator]:
         last = self.listing.index == len(self.listing.pages) - 1
-        return 0 if last and not self.listing.disabled_on_last else 1
+        return [] if last and not self.listing.disabled_on_last else [self]
 
     async def is_visible(self) -> bool:
         return True

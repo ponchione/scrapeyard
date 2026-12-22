@@ -302,22 +302,28 @@ async def test_chunked_body_stops_at_live_byte_ceiling() -> None:
         ("iso-8859-1", b"caf\xe9", "caf\xe9"),
         ("utf-7", b"caf+AOk-", "caf\xe9"),
         ("punycode", b"scope", "scope"),
+        (None, b"\x80 9.99", "\u20ac 9.99"),
+        (None, "\u20ac 9.99".encode(), "\u20ac 9.99"),
     ],
     ids=[
         "utf-7-surrogate", "unicode-escape", "raw-unicode-escape", "idna", "undefined",
-        "zlib", "latin-1", "utf-7-text", "punycode",
+        "zlib", "latin-1", "utf-7-text", "punycode", "meta", "utf-8-despite-meta",
     ],
 )
-async def test_declared_charset_that_cannot_be_parsed_falls_back_to_utf8(
-    charset: str, heading: bytes, expected: str
+async def test_page_is_decoded_as_declared_or_as_utf8(
+    charset: str | None, heading: bytes, expected: str
 ) -> None:
-    body = b"<html><body><h1>" + heading + b"</h1></body></html>"
+    body = (
+        b"<html><head><meta charset='windows-1252'></head><body><h1>"
+        + heading + b"</h1></body></html>"
+    )
+    content_type = "text/html" + ("" if charset is None else f"; charset={charset}")
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await _read_request(reader)
         writer.write(
             b"HTTP/1.1 200 OK\r\n"
-            + f"Content-Type: text/html; charset={charset}\r\n".encode()
+            + f"Content-Type: {content_type}\r\n".encode()
             + f"Content-Length: {len(body)}\r\n\r\n".encode()
             + body
         )

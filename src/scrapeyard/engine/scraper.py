@@ -470,7 +470,7 @@ def _count_selector_debug(
     xpath_cache: XPathCache | None = None,
 ) -> dict[str, Any]:
     item_selector_count = None
-    selector_scope = page
+    selector_counts: dict[str, int] = {}
     cache = xpath_cache if xpath_cache is not None else {}
     if target.item_selector is not None:
         if items is None:
@@ -482,17 +482,20 @@ def _count_selector_debug(
                 adaptive_relocate=False,
             )
         item_selector_count = len(items)
-        if items:
-            selector_scope = items[0]
-    selector_counts = {
-        name: count_selector_matches_strict(
-            selector_scope,
-            selector,
-            field_name=name,
-            xpath_cache=cache,
-        )
-        for name, selector in target.selectors.items()
-    }
+    # A promotion tile can come before the first real item, so count in the
+    # first item that shows any field.
+    for scope in items or [page]:
+        selector_counts = {
+            name: count_selector_matches_strict(
+                scope,
+                selector,
+                field_name=name,
+                xpath_cache=cache,
+            )
+            for name, selector in target.selectors.items()
+        }
+        if any(selector_counts.values()):
+            break
     return {
         "item_selector_count": item_selector_count,
         "selector_counts": selector_counts,
