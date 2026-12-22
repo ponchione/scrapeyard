@@ -13,6 +13,50 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
 
 ## Unreleased
 
+### December audit
+
+Bug fixes:
+- **Scraping:** a scrape no longer loses products because an iframe answered an
+  error, a hidden duplicate came before the visible "next" control, a click
+  emptied the grid before refilling it, a promotion tile came first, a script
+  address mentioned a login page, or a page named its encoding only in a
+  `<meta>` tag. Browser fetches retry reset, refused and dropped connections.
+- **Startup:** runs that a killed process left `running` fail at once instead of
+  after up to eleven minutes. A finished run whose webhook cannot be worked out
+  no longer stops the service from starting.
+- **Webhooks:** an unanswered webhook no longer leaves the databases unclosed at
+  shutdown, a store failure no longer resends one delivery in a tight loop, and
+  header values that are not ASCII or have outer spaces are delivered.
+- **Memory:** a run waiting for browser memory closes its own idle browsers
+  first. A regex transform that passed validation could take over 200 MB to
+  compile; it is now rejected.
+- **Secrets:** `GET /jobs/{id}` withholds a stored config it cannot parse. The
+  old redaction could show secrets held in inline mappings.
+- **Operations:** Redis runs with `no-new-privileges`, which two accepted CVEs
+  rely on. A failed smoke test no longer skips the security scan.
+
+Behavior changes:
+- `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_MAX_SIZE` and
+  `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_IDLE_TTL_SECONDS` are gone; webhooks use one
+  client that keeps no connections.
+- A database from before 11 July 2026, which has no migration ledger, can no
+  longer be upgraded.
+- A sync request whose queue delivery is lost waits out the sync timeout before
+  it answers `202`.
+- A scheduled or manual trigger skips a job with an active run, stalled or not;
+  the reconciliation loops repair stalled runs. A manual trigger then answers
+  `409` even when Redis is down, and `queue_state_unavailable` is gone.
+- libyaml parses configs. Some malformed YAML is newly accepted or refused, and
+  some syntax errors are worded differently.
+
+Performance: the 53 Eyebox configs load in 47 ms instead of 380 ms, polling an
+exact run takes about a fifth less time, and result cleanup, run claims and
+browser fetches make fewer database and browser calls.
+
+Removed: about 4,000 lines of source, among them duplicate storage paths, the
+sync queue handle, unreachable API fallbacks, unused fetch options, and the
+finished benchmark scripts and reports.
+
 ### Hardening & Tech-Debt Closeout
 - **Bounded pre-auth HTTP parsing (TD-103):** Switched `Dockerfile`,
   `docker-compose.yml`, and `README.md` Uvicorn invocations to
@@ -38,8 +82,7 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
   `browserforge`'s rotated `Sec-Fetch-*` values in
   `src/scrapeyard/engine/basic_fetch.py` to spec-valid navigation headers
   (`Sec-Fetch-Site: cross-site|none`, `Sec-Fetch-Mode: navigate`,
-  `Sec-Fetch-User: ?1`, `Sec-Fetch-Dest: document`) while preserving explicit
-  caller overrides case-insensitively.
+  `Sec-Fetch-User: ?1`, `Sec-Fetch-Dest: document`).
 - **Deployment rehearsal image-event streaming (TD-108):** Replaced lossy
   `docker events --since` polling in `scripts/run_deployment_rehearsal.sh` with
   a continuous `docker events --filter type=image` background streamer managed
