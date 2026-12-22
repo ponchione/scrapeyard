@@ -32,8 +32,8 @@ Bug fixes:
   compile; it is now rejected.
 - **Secrets:** `GET /jobs/{id}` withholds a stored config it cannot parse. The
   old redaction could show secrets held in inline mappings.
-- **Operations:** Redis runs with `no-new-privileges`, which two accepted CVEs
-  rely on. A failed smoke test no longer skips the security scan.
+- **Operations:** Redis runs with `no-new-privileges`, like the other services.
+  A failed smoke test no longer skips the security scan.
 
 Behavior changes:
 - `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_MAX_SIZE` and
