@@ -1,6 +1,6 @@
 services:
   egress-probe:
-    image: python:3.12.16-alpine3.25@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7
+    image: python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
     command: ["python", "/opt/scrapeyard/egress_probe.py", "--challenge-port", "8080", "--liveness-port", "8081"]
     user: "10001:10001"
     init: true
@@ -26,7 +26,7 @@ services:
         ipv4_address: 172.30.0.248
 
   redis:
-    image: redis:7.4.12-bookworm@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    image: redis:7.4.12-bookworm@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
     user: redis
     command: ["redis-server", "--appendonly", "yes"]
     init: true

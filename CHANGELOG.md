@@ -198,6 +198,12 @@ Until 1.0, the API is not considered stable and MINOR bumps may include breaking
   the host.
 
 ### Dependencies
+- Second December 2026 security refresh, for fixes published after 14 December:
+  `DEBIAN_SNAPSHOT` moves to `20261222T143409Z` (six HIGH CVEs in `libexpat1`,
+  `login` and `passwd`), Redis to the rebuilt `redis:7.4.12-bookworm`, and
+  `egress-probe` from `python:3.12.16-alpine3.25`, whose BusyBox and SQLite still
+  lack fixes, to `python:3.12.16-slim-bookworm`. Both images scan clean, so
+  the five Redis exceptions due to expire on `2027-01-14` are gone.
 - December 2026 security refresh: advanced `Dockerfile` `DEBIAN_SNAPSHOT` to
   `20261214T204653Z` (closing 28 Debian 12 HIGH CVEs in `util-linux`, `dbus`,
   `glibc`, `libcups2`, `libpam`, `libtiff6`, `libzstd1`, and `zlib1g`), moved
