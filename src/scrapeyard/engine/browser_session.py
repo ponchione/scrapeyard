@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import resource
+import signal
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
 from contextvars import copy_context
@@ -18,7 +20,7 @@ from scrapling.engines.camo import CamoufoxEngine
 from scrapling.engines.pw import PlaywrightEngine
 from scrapling.engines.toolbelt.custom import StatusText
 
-from scrapeyard.common.async_tools import await_cleanup
+from scrapeyard.common.async_tools import await_cleanup, cancel_task_nowait, shield
 from scrapeyard.common.budgets import BudgetExceeded, RunBudget
 from scrapeyard.common.run_threads import run_thread_work
 from scrapeyard.common.traffic import url_site
@@ -116,6 +118,9 @@ _SIZES_SETTLE_SECONDS = 0.5
 # renderer: set_offline never returned). Past this bound the whole browser
 # session is stopped instead.
 _PAGE_RELEASE_SECONDS = 10
+# How long a browser may take to close, or to end a cancelled fetch, before it
+# is killed.
+_CLOSE_SECONDS = 10
 
 
 _core_dumps_discarded = False
@@ -213,6 +218,26 @@ async def _close_resource(resource: Any, browser: Any) -> None:
         # The remaining stack must still stop the driver before a retry.
         if browser.is_connected():
             raise
+
+
+def _kill_driver(manager: Any) -> None:
+    """Kill a Playwright driver and the browser it launched."""
+    try:
+        process = manager._connection._transport._proc
+    except AttributeError:
+        return  # The driver never started.
+    if process.returncode is not None:
+        return
+    driver = process.pid
+    browsers: list[str] = []
+    with suppress(OSError):
+        browsers = Path(f"/proc/{driver}/task/{driver}/children").read_text().split()
+    for browser in browsers:
+        # The driver starts each browser as the leader of its own process group.
+        with suppress(OSError):
+            os.killpg(int(browser), signal.SIGKILL)
+    with suppress(OSError):
+        os.kill(driver, signal.SIGKILL)
 
 
 _DENY_DOCUMENT_REQUESTS = """() => {
@@ -404,6 +429,8 @@ class BrowserSession:
     def __init__(self, fetcher_cls: Any, *, assets: AssetCache | None = None) -> None:
         self.fetcher_cls = fetcher_cls
         self._stack = AsyncExitStack()
+        # Playwright's context manager, which owns the driver process.
+        self._driver: Any = None
         self._context: Any = None
         self._assets = assets
         # Requests the route guard handled since the browser opened.
@@ -417,7 +444,27 @@ class BrowserSession:
     async def aclose(self) -> None:
         self._context = None
         self.routed_requests = 0
-        await self._stack.aclose()
+        stack, self._stack = self._stack, AsyncExitStack()
+        closing = asyncio.ensure_future(stack.aclose())
+        if await self._ends(closing):
+            await closing
+
+    async def _ends(self, work: asyncio.Future[Any]) -> bool:
+        """Wait for *work* to end, killing the browser when it takes too long.
+
+        Closing a browser, and even cancelling one of its calls, waits for its
+        driver to answer. A browser or driver that hangs never does, and the
+        run would hold its worker for good.
+        """
+        await asyncio.wait((work,), timeout=_CLOSE_SECONDS)
+        if work.done():
+            return True
+        logger.warning("Browser did not stop within %ss; killing it", _CLOSE_SECONDS)
+        _kill_driver(self._driver)
+        # Its unanswered calls fail once the driver's pipe closes.
+        await asyncio.wait((work,), timeout=_CLOSE_SECONDS)
+        cancel_task_nowait(work)
+        return False
 
     async def _open(self, engine: Any) -> None:
         _discard_core_dumps()
@@ -432,6 +479,7 @@ class BrowserSession:
             # Register before startup: cancellation can interrupt __aenter__
             # after the driver starts, before enter_async_context would own it.
             self._stack.push_async_exit(runtime_manager)
+            self._driver = runtime_manager
             runtime = await runtime_manager.__aenter__()
             if engine.cdp_url:
                 browser = await runtime.chromium.connect_over_cdp(engine._cdp_url_logic())
@@ -459,6 +507,7 @@ class BrowserSession:
             }
             manager = cast(Any, AsyncCamoufox)(**firefox_options)
             self._stack.push_async_exit(manager)
+            self._driver = manager
             browser = await manager.__aenter__()
             options = {}
         context = await browser.new_context(**{**options, "service_workers": "block"})
@@ -955,7 +1004,17 @@ class BrowserSession:
         finally:
             await state.finalize_reservations(stopped=stopped)
 
-    async def fetch(
+    async def fetch(self, *args: Any, **kwargs: Any) -> Any:
+        """Fetch one page; see ``_fetch``. Cancelling it cannot hang on the browser."""
+        fetching = asyncio.ensure_future(self._fetch(*args, **kwargs))
+        try:
+            return await shield(fetching)
+        except asyncio.CancelledError:
+            cancel_task_nowait(fetching)
+            await await_cleanup(self._ends(fetching))
+            raise
+
+    async def _fetch(
         self,
         url: str,
         call_kwargs: dict[str, Any],
