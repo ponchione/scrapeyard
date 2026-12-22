@@ -83,7 +83,11 @@ def test_docker_compose_enables_dynamic_stealth_sandbox_requirements() -> None:
     assert "seccomp:unconfined" not in compose
     assert 'cap_drop: ["ALL"]' in compose
     assert 'cap_add: ["SYS_CHROOT"]' in compose
-    assert "no-new-privileges:true" in compose
+    services = yaml.safe_load(compose)["services"]
+    assert [
+        name for name, service in services.items()
+        if "no-new-privileges:true" not in service.get("security_opt", [])
+    ] == []
     assert "apparmor:scrapeyard-chromium" in compose
     assert "seccomp:./security/seccomp/chromium.json" in compose
     assert "read_only: true" in compose

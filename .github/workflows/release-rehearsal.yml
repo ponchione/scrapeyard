@@ -5,6 +5,7 @@ on:
     paths:
       - docker-compose.yml
       - scripts/install_container_runtime.sh
+      - scripts/qualification_backup.py
       - scripts/release_artifact.py
       - scripts/resolve_reusable_release.py
       - scripts/run_deployment_rehearsal.sh
