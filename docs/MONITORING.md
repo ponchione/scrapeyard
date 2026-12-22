@@ -205,7 +205,7 @@ sudo scrapeyard-health --dry-run
 
 ### On the first production host
 
-State on 2026-12-22, after 20:50 UTC. Three things can run different code,
+State on 2026-12-22, after 20:41 UTC. Three things can run different code,
 so each is named:
 
 - **Deployed release:** `9e5417f` (`main` after pull requests #82 to #86: the
