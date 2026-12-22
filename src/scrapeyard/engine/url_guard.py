@@ -26,7 +26,7 @@ import idna
 import yaml
 from yaml import YAMLError
 
-from scrapeyard.common.yaml import ScrapeyardSafeLoader
+from scrapeyard.common.yaml import load_yaml_mapping
 from scrapeyard.engine.ip_policy import ip_is_blocked
 
 
@@ -624,10 +624,6 @@ def _is_sensitive_parts(lowered: str, normalized: str) -> bool:
     )
 
 
-def _is_sensitive_key(key: str) -> bool:
-    return _is_sensitive_parts(*_normalize_key(key))
-
-
 def redact_sensitive_mapping(
     value: Any,
     *,
@@ -650,14 +646,6 @@ def redact_sensitive_mapping(
         depth=0,
         max_depth=max_depth,
     )
-
-
-def _is_secret_container_key(key: str) -> bool:
-    return key.lower().replace("-", "").replace("_", "") in _SECRET_CONTAINER_KEYS
-
-
-def _is_redacted_yaml_key(key: str) -> bool:
-    return _is_sensitive_key(key) or _is_secret_container_key(key)
 
 
 def _redact_mapping_key(
@@ -725,72 +713,16 @@ def _redact_sensitive_mapping(
     return value
 
 
-def _redact_sensitive_yaml_lines(text: str) -> str:
-    """Best-effort fallback for invalid YAML that still contains key/value secrets."""
-    lines: list[str] = []
-    redacting_indent: int | None = None
-    pending_sensitive_key_indent: int | None = None
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        newline = line[len(body) :]
-        stripped = body.lstrip()
-        indent = len(body) - len(stripped)
-
-        if redacting_indent is not None:
-            if stripped and indent <= redacting_indent:
-                redacting_indent = None
-            else:
-                lines.append(f"{body[:indent]}{_REDACTED_VALUE}{newline}" if stripped else line)
-                continue
-
-        if pending_sensitive_key_indent is not None:
-            if stripped.startswith(":"):
-                prefix, _separator, value = body.partition(":")
-                lines.append(f"{prefix}: {_REDACTED_VALUE}{newline}")
-                if not value.strip() or value.strip() in {"|", ">"}:
-                    redacting_indent = pending_sensitive_key_indent
-                pending_sensitive_key_indent = None
-                continue
-            if stripped:
-                pending_sensitive_key_indent = None
-
-        if not stripped or stripped.startswith("#") or ":" not in body:
-            if stripped.startswith(("? ", "- ? ")) and _is_redacted_yaml_key(
-                _yaml_fallback_key_name(stripped)
-            ):
-                pending_sensitive_key_indent = indent
-            lines.append(line)
-            continue
-
-        key, _separator, value = body.partition(":")
-        key_name = _yaml_fallback_key_name(key)
-        if not _is_redacted_yaml_key(key_name):
-            lines.append(line)
-            continue
-
-        lines.append(f"{key}: {_REDACTED_VALUE}{newline}")
-        if not value.strip() or value.strip() in {"|", ">"}:
-            redacting_indent = indent
-    return "".join(lines)
-
-
-def _yaml_fallback_key_name(raw_key: str) -> str:
-    key = raw_key.strip()
-    for prefix in ("- ", "? "):
-        if key.startswith(prefix):
-            key = key[len(prefix) :].lstrip()
-    return key.strip("'\"")
-
-
 def redact_sensitive_config_text(text: str) -> str:
-    """Redact userinfo and common secret keys from stored YAML config text."""
-    redacted_text = redact_userinfo_in_text(text)
+    """Redact userinfo and common secret keys from stored YAML config text.
+
+    A config is stored only once it has parsed. One that no longer does is
+    withheld whole, since nothing can tell which of its text is secret.
+    """
     try:
-        data = yaml.load(redacted_text, Loader=ScrapeyardSafeLoader)
+        data = load_yaml_mapping(redact_userinfo_in_text(text))
     except (TypeError, ValueError, YAMLError):
-        return _redact_sensitive_yaml_lines(redacted_text)
-    if not isinstance(data, dict | list):
-        return redacted_text
+        return "# Withheld: this stored config cannot be read as YAML.\n"
     return yaml.safe_dump(redact_sensitive_mapping(data), sort_keys=False)
 
 

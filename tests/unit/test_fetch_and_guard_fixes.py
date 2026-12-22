@@ -52,7 +52,6 @@ from scrapeyard.engine.url_guard import (
     URLResolutionError,
     activate_deployment_secret_redaction,
     canonical_url_origin,
-    redact_sensitive_config_text,
     redact_sensitive_mapping,
     reset_deployment_secret_redaction,
     resolve_public_url,
@@ -1090,19 +1089,6 @@ def test_secret_container_redaction_covers_keys_and_invalid_yaml_blocks() -> Non
     )
     assert redacted["headers"] == {"X-<redacted>": "<redacted>", "X-<redacted>#2": "<redacted>"}
     assert redacted["extra_headers"] == {"<redacted>": "<redacted>"}
-
-    invalid_yaml = (
-        "headers: {X-Custom: top-secret}\n"
-        "extra_headers:\n"
-        "  X-Another: also-secret\n"
-        "keep: ok\n"
-        "copy: &copy [1]\n"
-        "ref: *copy\n"
-    )
-    redacted_yaml = redact_sensitive_config_text(invalid_yaml)
-    assert "top-secret" not in redacted_yaml
-    assert "also-secret" not in redacted_yaml
-    assert "keep: ok" in redacted_yaml
 
 
 def test_url_guard_removed_dead_logger_and_wrapper() -> None:

@@ -21,6 +21,7 @@ from scrapling.parser import Adaptor
 from scrapeyard.common.traffic import OFFLINE_TLD_EXTRACTOR
 from scrapeyard.config.schema import SelectorType, SelectorValue
 from scrapeyard.config.transforms import (
+    Transform,
     apply_transforms,
     checked_selector_value_size,
     parse_transform_pipeline,
@@ -52,7 +53,7 @@ _patch_scrapling_storage_base_url()
 
 OutputByteReserver = Callable[[int], None]
 # Parsed transform pipelines keyed by their source, shared by one target's pages.
-TransformCache = dict[str, list[Callable[[str], str]]]
+TransformCache = dict[str, list[Transform]]
 # Compiled lxml XPath expressions keyed by (selector_type, query), scoped per call/target.
 XPathCache = dict[tuple[SelectorType, str], Any]
 
@@ -244,7 +245,7 @@ def extract_selector_value_strict(
 def _transform_pipeline(
     transform_str: str,
     transform_cache: TransformCache | None,
-) -> list[Callable[[str], str]]:
+) -> list[Transform]:
     if transform_cache is None:
         return parse_transform_pipeline(transform_str)
     transforms = transform_cache.get(transform_str)

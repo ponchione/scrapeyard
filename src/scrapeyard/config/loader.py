@@ -18,57 +18,16 @@ from scrapeyard.config.schema import ScrapeConfig
 from scrapeyard.config.transforms import config_regex_budget
 
 _SECRET_REFERENCE_RE = re.compile(r"\$\{(SCRAPEYARD_SECRET_[A-Z0-9_]+)\}")
-# YAML's \uD800-style escapes load as surrogate code points, which no UTF-8
-# encoder accepts, so a string holding one breaks every response it reaches.
-_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 MIN_DEPLOYMENT_SECRET_LENGTH = 8
 _WITHHELD_MESSAGE = "invalid; the message is withheld because the value holds a deployment secret"
 
 
-def _format_location(parts: list[Any]) -> str:
-    if not parts:
-        return "config"
-    # Escaped, so the error message itself stays encodable.
-    return ".".join(
-        str(part).encode("utf-8", "backslashreplace").decode("utf-8") for part in parts
-    )
-
-
-def _scan_config_strings(data: dict[str, Any]) -> set[str]:
-    """Reject surrogate code points and collect all deployment secret references."""
-    references: set[str] = set()
-    path: list[Any] = []
-
-    def _walk(value: Any) -> None:
-        if isinstance(value, str):
-            if not value.isascii() and _SURROGATE_RE.search(value):
-                raise ValueError(
-                    "Config strings must not contain surrogate code points (U+D800 to U+DFFF): "
-                    f"{_format_location(path)}"
-                )
-            if "${" in value:
-                for match in _SECRET_REFERENCE_RE.finditer(value):
-                    references.add(match.group(1))
-            return
-        if isinstance(value, dict):
-            for key, item in value.items():
-                path.append(key)
-                if isinstance(key, str) and not key.isascii() and _SURROGATE_RE.search(key):
-                    raise ValueError(
-                        "Config strings must not contain surrogate code points (U+D800 to U+DFFF): "
-                        f"{_format_location(path)}"
-                    )
-                _walk(item)
-                path.pop()
-            return
-        if isinstance(value, list):
-            for index, item in enumerate(value):
-                path.append(index)
-                _walk(item)
-                path.pop()
-
-    _walk(data)
-    return references
+def _secret_references(value: Any) -> set[str]:
+    """Collect every deployment secret reference in the config's values."""
+    if isinstance(value, str):
+        return set(_SECRET_REFERENCE_RE.findall(value)) if "${" in value else set()
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return set().union(*map(_secret_references, items))
 
 
 def _browser_header_secret_reference(data: dict[str, Any]) -> str | None:
@@ -208,7 +167,7 @@ def _redact_secret_spellings(text: str, secrets: Iterable[str]) -> str:
 
 def load_config_mapping(data: dict[str, Any]) -> ScrapeConfig:
     """Validate a parsed YAML mapping into a ScrapeConfig."""
-    references = _scan_config_strings(data)
+    references = _secret_references(data)
     resolved_secrets: dict[str, str] = {}
     if references:
         in_browser_headers = _browser_header_secret_reference(data)

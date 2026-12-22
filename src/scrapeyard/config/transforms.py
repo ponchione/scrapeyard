@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from typing import Any
 
 import regex
@@ -19,8 +20,9 @@ _FUNC_RE = re.compile(r"^(\w+)\((.*)\)$", re.DOTALL)
 _PIPELINE_PREFIX_RE = re.compile(r"\s*(?:(extract:|regex:)|\w+\s*\()")
 _CSV_FIELD_RE = re.compile(r'(?:^|,)( *"(?:[^"]|"")*"|[^,]*)')
 _WHITESPACE_RE = re.compile(r"\s+")
-_DEFAULT_MAX_PIPELINE_STEPS = 32
-_DEFAULT_MAX_VALUE_BYTES = 1048576
+# A parsed transform: takes a value and its UTF-8 byte ceiling. Each one that can
+# lengthen a value holds its own output to the ceiling, so nothing remeasures it.
+Transform = Callable[[str, int], str]
 # The size check walks the library's own parse tree: a separate scanner read
 # some patterns differently from the compiler and let oversized ones through.
 _regex_core: Any = importlib.import_module("regex._regex_core")
@@ -61,18 +63,6 @@ class TransformOutputLimitError(ValueError):
     The historical exception name is retained for compatibility.  The limit
     now applies to every selector value, whether or not it has transforms.
     """
-
-
-def transform_pipeline_limit() -> int:
-    """Return the configured maximum number of transforms per selector."""
-
-    return int(
-        getattr(
-            get_settings(),
-            "transform_max_pipeline_steps",
-            _DEFAULT_MAX_PIPELINE_STEPS,
-        )
-    )
 
 
 def split_transform_pipeline(raw: str) -> list[str]:
@@ -138,11 +128,11 @@ def split_transform_pipeline(raw: str) -> list[str]:
     return steps
 
 
-def parse_transform_pipeline(raw: str) -> list[Callable[[str], str]]:
+def parse_transform_pipeline(raw: str) -> list[Transform]:
     """Parse and enforce the configured limit for a complete pipeline."""
 
     steps = split_transform_pipeline(raw)
-    limit = transform_pipeline_limit()
+    limit = get_settings().transform_max_pipeline_steps
     if len(steps) > limit:
         raise ValueError(f"Selector transform pipeline exceeds {limit} steps")
     if any(not step for step in steps):
@@ -150,22 +140,11 @@ def parse_transform_pipeline(raw: str) -> list[Callable[[str], str]]:
     return [parse_transform(step) for step in steps]
 
 
-def selector_value_limit() -> int:
-    """Return the UTF-8 byte ceiling applied to every selector value."""
-
-    return int(
-        getattr(
-            get_settings(),
-            "transform_max_value_bytes",
-            _DEFAULT_MAX_VALUE_BYTES,
+def _check_size(size: int, limit: int) -> None:
+    if size > limit:
+        raise TransformOutputLimitError(
+            f"Selector value exceeds {limit} UTF-8 bytes (predicted {size})"
         )
-    )
-
-
-def _raise_output_limit(observed: int, limit: int) -> None:
-    raise TransformOutputLimitError(
-        f"Selector value exceeds {limit} UTF-8 bytes (predicted {observed})"
-    )
 
 
 def _utf8_len(value: str) -> int:
@@ -175,57 +154,31 @@ def _utf8_len(value: str) -> int:
 def checked_selector_value_size(value: str, *, limit: int | None = None) -> int:
     """Return a value's UTF-8 size, rejecting it before avoidable allocation."""
 
-    resolved_limit = selector_value_limit() if limit is None else limit
+    if limit is None:
+        limit = get_settings().transform_max_value_bytes
     # Every Unicode code point occupies at least one UTF-8 byte. Avoid making a
     # second large allocation merely to discover an already-over-limit value.
-    if len(value) > resolved_limit:
-        _raise_output_limit(len(value), resolved_limit)
+    _check_size(len(value), limit)
     size = _utf8_len(value)
-    if size > resolved_limit:
-        _raise_output_limit(size, resolved_limit)
+    _check_size(size, limit)
     return size
 
 
-class _TransformStep:
-    """Self-bounding transform callable that avoids redundant size checks in pipelines."""
-
-    __slots__ = ("_apply_in_pipeline",)
-
-    def __init__(self, apply_in_pipeline: Callable[[str, int], str]) -> None:
-        self._apply_in_pipeline = apply_in_pipeline
-
-    def __call__(self, value: str) -> str:
-        limit = selector_value_limit()
-        checked_selector_value_size(value, limit=limit)
-        return self._apply_in_pipeline(value, limit)
-
-
-def _collapse_whitespace(value: str) -> str:
-    return _WHITESPACE_RE.sub(" ", value).strip()
-
-
-def _non_expanding(fn: Callable[[str], str]) -> _TransformStep:
-    def _step(value: str, _limit: int) -> str:
-        return fn(value)
-
-    return _TransformStep(_step)
-
-
-def _bounded_output(fn: Callable[[str], str]) -> _TransformStep:
+def _change_case(change: Callable[[str], str]) -> Transform:
     def _step(value: str, limit: int) -> str:
-        result = fn(value)
+        result = change(value)
         if not value.isascii():
             checked_selector_value_size(result, limit=limit)
         return result
 
-    return _TransformStep(_step)
+    return _step
 
 
-_ZERO_ARG_TRANSFORMS: dict[str, _TransformStep] = {
-    "trim": _non_expanding(str.strip),
-    "collapse_whitespace": _non_expanding(_collapse_whitespace),
-    "lowercase": _bounded_output(str.lower),
-    "uppercase": _bounded_output(str.upper),
+_ZERO_ARG_TRANSFORMS: dict[str, Transform] = {
+    "trim": lambda value, _limit: value.strip(),
+    "collapse_whitespace": lambda value, _limit: _WHITESPACE_RE.sub(" ", value).strip(),
+    "lowercase": _change_case(str.lower),
+    "uppercase": _change_case(str.upper),
 }
 
 
@@ -233,7 +186,6 @@ def _bounded_regex_replace(
     compiled: regex.Pattern[str],
     replacement: str,
     value: str,
-    *,
     limit: int,
 ) -> str:
     """Build a regex replacement incrementally under the value byte ceiling."""
@@ -247,8 +199,7 @@ def _bounded_regex_replace(
             unchanged = value[match.end() : cursor] if reverse else value[cursor : match.start()]
             expanded = match.expand(replacement)
             output_bytes += _utf8_len(unchanged) + _utf8_len(expanded)
-            if output_bytes > limit:
-                _raise_output_limit(output_bytes, limit)
+            _check_size(output_bytes, limit)
             chunks.append(unchanged)
             chunks.append(expanded)
             cursor = match.start() if reverse else match.end()
@@ -258,8 +209,7 @@ def _bounded_regex_replace(
         return value
     remainder = value[:cursor] if reverse else value[cursor:]
     output_bytes += _utf8_len(remainder)
-    if output_bytes > limit:
-        _raise_output_limit(output_bytes, limit)
+    _check_size(output_bytes, limit)
     chunks.append(remainder)
     return "".join(reversed(chunks) if reverse else chunks)
 
@@ -417,7 +367,7 @@ def _validate_arity(name: str, raw: str, args: list[str]) -> None:
         )
 
 
-def parse_transform(raw: str) -> Callable[[str], str]:
+def parse_transform(raw: str) -> Transform:
     """Parse a single transform string into a callable.
 
     Supports both colon syntax (``prepend:value``) and spec function-call
@@ -439,66 +389,30 @@ def parse_transform(raw: str) -> Callable[[str], str]:
     zero_arg = _ZERO_ARG_TRANSFORMS.get(name)
     if zero_arg is not None:
         return zero_arg
-    if name == "prepend":
-        prefix = args[0]
-        prefix_bytes = _utf8_len(prefix)
+    if name in {"prepend", "append"}:
+        added = args[0]
+        added_bytes = _utf8_len(added)
 
-        def _prepend(value: str, limit: int) -> str:
-            predicted = _utf8_len(value) + prefix_bytes
-            if predicted > limit:
-                _raise_output_limit(predicted, limit)
-            return prefix + value
+        def _add(value: str, limit: int) -> str:
+            _check_size(_utf8_len(value) + added_bytes, limit)
+            return added + value if name == "prepend" else value + added
 
-        return _TransformStep(_prepend)
-    if name == "append":
-        suffix = args[0]
-        suffix_bytes = _utf8_len(suffix)
+        return _add
+    if name in {"replace", "remove"}:
+        old = args[0]
+        new = args[1] if name == "replace" else ""
+        growth = _utf8_len(new) - _utf8_len(old)
 
-        def _append(value: str, limit: int) -> str:
-            predicted = _utf8_len(value) + suffix_bytes
-            if predicted > limit:
-                _raise_output_limit(predicted, limit)
-            return value + suffix
-
-        return _TransformStep(_append)
-    if name == "replace":
-        old, new = args[0], args[1]
-        delta = _utf8_len(new) - _utf8_len(old)
-        if delta <= 0:
-
-            def _shrink_replace(value: str, _limit: int) -> str:
-                return value.replace(old, new)
-
-            return _TransformStep(_shrink_replace)
-
-        def _grow_replace(value: str, limit: int) -> str:
-            predicted = _utf8_len(value) + value.count(old) * delta
-            if predicted > limit:
-                _raise_output_limit(predicted, limit)
+        def _replace(value: str, limit: int) -> str:
+            if growth > 0:
+                _check_size(_utf8_len(value) + value.count(old) * growth, limit)
             return value.replace(old, new)
 
-        return _TransformStep(_grow_replace)
-    if name == "remove":
-        needle = args[0]
-
-        def _remove(value: str, _limit: int) -> str:
-            return value.replace(needle, "")
-
-        return _TransformStep(_remove)
+        return _replace
     if name == "strip_prefix":
-        prefix = args[0]
-
-        def _strip_prefix(value: str, _limit: int) -> str:
-            return value.removeprefix(prefix)
-
-        return _TransformStep(_strip_prefix)
+        return lambda value, _limit: value.removeprefix(args[0])
     if name == "strip_suffix":
-        suffix = args[0]
-
-        def _strip_suffix(value: str, _limit: int) -> str:
-            return value.removesuffix(suffix)
-
-        return _TransformStep(_strip_suffix)
+        return lambda value, _limit: value.removesuffix(args[0])
     if name == "extract":
         compiled = _compile_regex(args[0])
 
@@ -513,7 +427,7 @@ def parse_transform(raw: str) -> Callable[[str], str]:
                 return match.group(1) or ""
             return match.group(0)
 
-        return _TransformStep(_extract)
+        return _extract
     if name == "default":
         fallback = args[0]
         fallback_bytes = _utf8_len(fallback)
@@ -521,20 +435,16 @@ def parse_transform(raw: str) -> Callable[[str], str]:
         def _default(value: str, limit: int) -> str:
             if value.strip():
                 return value
-            if fallback_bytes > limit:
-                _raise_output_limit(fallback_bytes, limit)
+            _check_size(fallback_bytes, limit)
             return fallback
 
-        return _TransformStep(_default)
+        return _default
     if name == "regex":
         pattern, replacement = args[0], args[1]
         compiled = _compile_regex(pattern)
         _check_replacement(compiled, replacement)
 
-        def _replace_regex(value: str, limit: int) -> str:
-            return _bounded_regex_replace(compiled, replacement, value, limit=limit)
-
-        return _TransformStep(_replace_regex)
+        return partial(_bounded_regex_replace, compiled, replacement)
     if name == "join":
         raise ValueError(
             f"'join' is a list-level operation not supported as a per-value transform. Got '{raw}'"
@@ -542,14 +452,10 @@ def parse_transform(raw: str) -> Callable[[str], str]:
     raise ValueError(f"Unknown transform: '{name}'")
 
 
-def apply_transforms(value: str, transforms: list[Callable[[str], str]]) -> str:
+def apply_transforms(value: str, transforms: list[Transform]) -> str:
     """Chain transforms left-to-right, returning the final string."""
-    limit = selector_value_limit()
+    limit = get_settings().transform_max_value_bytes
     checked_selector_value_size(value, limit=limit)
     for transform in transforms:
-        if isinstance(transform, _TransformStep):
-            value = transform._apply_in_pipeline(value, limit)
-        else:
-            value = transform(value)
-            checked_selector_value_size(value, limit=limit)
+        value = transform(value, limit)
     return value
