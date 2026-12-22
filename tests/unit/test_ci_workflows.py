@@ -51,7 +51,7 @@ def test_ci_required_gate_contracts() -> None:
     live_redis = workflow["jobs"]["live-redis"]
     assert live_redis["services"]["redis"]["image"] == (
         "redis:7.4.12-bookworm@sha256:"
-        "6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738"
+        "19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669"
     )
     assert live_redis["env"]["SCRAPEYARD_API_CREDENTIALS"]
     assert live_redis["env"]["SCRAPEYARD_REDIS_DSN"].endswith("/15")

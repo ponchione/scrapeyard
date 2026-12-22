@@ -981,7 +981,7 @@ bind-mounted data directory while the application is stopped:
 
 ```bash
 docker run --rm --user 0 -v scrapeyard_scrapeyard-data:/data \
-  redis:7.4.12-bookworm@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738 \
+  redis:7.4.12-bookworm@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669 \
   sh -c 'chown -R 10001:10001 /data && find /data -type d -exec chmod 0750 {} +'
 ```
 
