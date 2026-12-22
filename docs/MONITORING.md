@@ -205,50 +205,44 @@ sudo scrapeyard-health --dry-run
 
 ### On the first production host
 
-State on 2026-12-15, after 10:58 UTC. Three things can run different code,
+State on 2026-12-22, after 20:50 UTC. Three things can run different code,
 so each is named:
 
-- **Deployed release:** `c5d1ae0` (`main` after pull requests #75, #74, and
-  #76: Dec 2026 CVE refresh, repo-wide bug/security/performance/accuracy
-  fixes, and dead-code/module consolidation), promoted 2026-12-15 02:38 UTC
-  over `3c076c0` by the guarded deployment (`scripts/deploy_production.sh` /
-  `scrapeyard-deploy`) from rehearsal run 49441119776 and linked from
-  `/srv/scrapeyard-releases/current`
-  ([DEPLOYMENT.md](DEPLOYMENT.md#guarded-deployment)). Application image
-  `sha256:478fa4c793d8…` (`python:3.14.8-slim-bookworm`,
-  `DEBIAN_SNAPSHOT=20261214T204653Z`, `filelock 4.6.0`, archive SHA-256
-  `f1245f56c56b…`); egress probe updated to `python:3.12.16-alpine3.25`
-  (`sha256:12ac3d9505bf…`); Redis `redis:7.4.12-bookworm`
-  (`sha256:7631cf0694bd…`) unchanged from `3c076c0`. SQLite schema migrations
-  (`sql/001`–`026`) and the `syenc:v1` secret envelope format are unchanged,
-  so `3c076c0` remains the immediate host rollback; the rehearsal rolled back
-  to `7f84005` (`c5d1ae0~1`) because pre-#75 revisions fail the Dec 2026
-  vulnerability scan. The pre-promotion backup is
-  `scrapeyard-backup-20261215T023612Z.tar.zst.age` (75.9 MB, SHA-256
-  `686b5baf2bef…`, application down 40.7 s), uploaded to the R2 store. After
-  promotion, the host check passed 10 of 10 including the public path and
-  healthchecks.io (`HTTP 200`), authenticated `/health/ready` returned `200`,
-  result artifact reconciliation validated all 742 live artifacts (`0`
-  failures), AppArmor `scrapeyard-chromium` enforced on
-  `/usr/local/bin/python3.14`, Redis held 13 keys at promotion (15 keys after
-  the 04:40 UTC scheduled backup, 75.3 MB, down 41.6 s, uploaded), and both
-  `c5d1ae0` and rollback `3c076c0` are in the R2 store. Unused old Docker
-  images (24.49 GB) were pruned before promotion, and seven pre-`3c076c0`
-  retained release directories were removed at 2026-12-15 10:58 UTC (leaving
-  `c5d1ae0` and `3c076c0` on disk, 50.8 GiB / 71% free).
-- **Installed host scripts:** on 2026-12-15 02:21 UTC, before promoting
-  `c5d1ae0`, `/usr/local/sbin/scrapeyard-deploy`, `scrapeyard-release`,
-  `scrapeyard-backup`, and `scrapeyard-release-upload` were updated byte for
-  byte to `security/deploy-release.sh`, `security/manage-release.sh`,
-  `security/backup.sh`, and `security/upload-release-r2.sh` of `main` at
-  `deec5fb` (pull request #74, unchanged at `c5d1ae0`); the previous copies
-  are saved as `/root/scrapeyard-*.before-c5d1ae0`. `/usr/local/sbin/scrapeyard-health`
-  remains `security/health-check.py` of `main` at `f0507c6` (pull request #56;
-  functionally identical at `c5d1ae0`; earlier copies are
+- **Deployed release:** `9e5417f` (`main` after pull requests #82 to #86: the
+  December audit, the late-December CVE refresh, records kept when a later
+  page answers 404, a hung browser killed after 10 s, and an R2 upload
+  accepted when the store already holds the same bytes), promoted 2026-12-22
+  20:39 UTC over `c5d1ae0` from rehearsal run 51155472564, which upgraded
+  from and rolled back to `c5d1ae0`. It is linked from
+  `/srv/scrapeyard-releases/current`. The guarded deployment passed its host
+  check and verified the archive (SHA-256 `bb14e6fe6b82…`), then refused the
+  release because `sql/README.md` had changed; the 26 migrations are
+  identical, so it was
+  [promoted by hand](DEPLOYMENT.md#retained-release-artifacts-and-rollback).
+  Application image `sha256:ec9ff0d5dc9d…`
+  (`DEBIAN_SNAPSHOT=20261222T143409Z`), egress probe `sha256:979e616872f4…`
+  (now `python:3.12.16-slim-bookworm`), Redis `sha256:a2b507fe6b2e…`
+  (`redis:7.4.12-bookworm`). The host rollback is `c5d1ae0`; `3c076c0` is
+  still retained too. The backup before the promotion is
+  `scrapeyard-backup-20261222T203713Z.tar.zst.age` (79.4 MB, SHA-256
+  `a6ae6714f221…`, application down 41.7 s), in the R2 store, as are both
+  `9e5417f` and `c5d1ae0`. After it, the host check passed 10 of 10, the
+  public path included; all 806 stored job configurations decrypted, the
+  newest 150 of them parsed, and the newest 100 results were read.
+- **Installed host scripts:** on 2026-12-22, after the promotion,
+  `/usr/local/sbin/scrapeyard-deploy`,
+  `/usr/local/sbin/scrapeyard-release-upload` and
+  `/etc/scrapeyard/backup-upload` were updated byte for byte to
+  `security/deploy-release.sh`, `security/upload-release-r2.sh` and
+  `security/backup-upload-r2.sh` of `9e5417f`; the previous copies are
+  `/root/scrapeyard-*.before-9e5417f`. The new hook was given an archive the
+  store already held and accepted it as the same bytes. The installed
+  `scrapeyard-release` and `scrapeyard-backup` already matched
+  `security/manage-release.sh` and `security/backup.sh`, and
+  `/usr/local/sbin/scrapeyard-health` remains `security/health-check.py` of
+  `main` at `f0507c6` (pull request #56; earlier copies are
   `/root/scrapeyard-health.before-bounds` and
-  `/root/scrapeyard-health.before-edge`). `/etc/scrapeyard/backup-upload`
-  remains `security/backup-upload-r2.sh`
-  ([DEPLOYMENT.md](DEPLOYMENT.md#the-first-production-hosts-store)).
+  `/root/scrapeyard-health.before-edge`).
 - **Host runtime and tunnel (pull request #58):** since 2026-11-02 about
   14:03 UTC, Docker 29.9.2, containerd.io 2.4.2 (runc 1.5.2) and Compose
   5.6.0 from `scripts/install_container_runtime.sh` of `main` at `6a6cf43`,
@@ -261,9 +255,8 @@ so each is named:
   connector runs as a dynamic UID (63360 at the time), not 999. The host
   check after the reboot passed 10 of 10, the public path included; the
   backup before the upgrade is `scrapeyard-backup-20261102T140111Z.tar.zst.age`.
-- **Repository `main`:** `c5d1ae0` and later (pull requests #58–#79 updated
-  container runtime pins, browser/Brotli decoders, WO-S1/S2/S3 and wide-audit
-  storage/worker/engine refactors, Dec 2026 CVE refreshes, and CI workflows).
+- **Repository `main`:** `9e5417f` and later (pull request #87 changed one
+  test).
 
 What is installed, and what was seen:
 
@@ -292,6 +285,20 @@ unattended-upgrade reboot at 08:00 UTC, `application` and `edge` say "not
 judged" and the ping stays a success, for 180 s at most; a stop that lasts
 longer fails both checks as `maintenance overdue`. The grace covers runs
 missed while the host reboots.
+
+**No backup was made from 2026-12-18 to 2026-12-22.** A run cancelled on
+2026-12-18 at 00:24 UTC never released its worker: it was waiting for a
+browser call that was never answered. Why the cancellation did not end that
+wait was not established. The nightly backup waits an hour for an idle
+application, so five in a row failed, with nothing stopped. The last one
+before the gap is `scrapeyard-backup-20261217T044026Z`. Restarting
+`scrapeyard.service` on 2026-12-22 at 19:54 UTC freed the worker, and the
+backup at 19:55 completed and uploaded. Since `9e5417f` a browser that does
+not close within 10 s is killed (pull request #86), which should fail such a
+call; that was reproduced with a frozen browser and driver, not with this
+run's exact state. The host check failed from 2026-12-18 05:41 UTC and every
+run sent `/fail` (`HTTP 200`); whether the operator's email arrived was not
+seen.
 
 **The 2026-10-21 outage was not reported.** The application was stopped by a
 backup from 20:35:58 to about 20:41:40 UTC (342.8 s; see
