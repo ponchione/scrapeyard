@@ -62,7 +62,7 @@ class TargetResult:
     pagination_stop_reason: Literal[
         "unknown", "not_configured", "exhausted", "max_pages",
         "repeated_url", "repeated_page", "unsafe_next_url", "invalid_next_link",
-        "domain_guard", "cache_miss",
+        "page_not_found", "domain_guard", "cache_miss",
     ] = "unknown"
     # Earliest recording time of pages served from the page cache (replay only).
     recorded_at: str | None = None

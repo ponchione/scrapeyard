@@ -21,6 +21,9 @@ Bug fixes:
   emptied the grid before refilling it, a promotion tile came first, a script
   address mentioned a login page, or a page named its encoding only in a
   `<meta>` tag. Browser fetches retry reset, refused and dropped connections.
+- **Pagination:** a 404 after the first page keeps the target's records and ends
+  it with the new stop reason `page_not_found` and a note in `errors`. It used
+  to fail the target. The new reason never counts as `exhausted`.
 - **Startup:** runs that a killed process left `running` fail at once instead of
   after up to eleven minutes. A finished run whose webhook cannot be worked out
   no longer stops the service from starting.
