@@ -17,6 +17,7 @@ from scrapeyard.common.yaml import load_yaml_mapping
 from scrapeyard.engine.url_guard import redact_sensitive_config_text
 from scrapeyard.storage.database import get_db
 from scrapeyard.storage.secret_envelope import protect_text
+from tests.factories import job_with_stats
 
 CONFIG = """\
 project: integ
@@ -86,7 +87,7 @@ async def test_exact_run_parses_each_config_once_off_the_event_loop(
     client, queued_only, monkeypatch,
 ):
     body, accepted = await _submit(client, "exact-run-poll")
-    parses = _counting(monkeypatch, "scrapeyard.storage.job_store.load_yaml_mapping", load_yaml_mapping)
+    parses = _counting(monkeypatch, "scrapeyard.storage.job_runs.load_yaml_mapping", load_yaml_mapping)
     path = f"/jobs/{accepted['job_id']}/runs/{accepted['run_id']}"
 
     polls = [await client.get(path) for _ in range(3)]
@@ -155,7 +156,7 @@ async def test_job_detail_body_is_unchanged_and_redacts_once(client, queued_only
     details = [await client.get(f"/jobs/{job_id}") for _ in range(3)]
 
     store = get_job_store()
-    job, run_count, last_run_at = await store.get_job_with_stats(job_id)
+    job, run_count, last_run_at = await job_with_stats(store, job_id)
     # The body the route built before it cached redaction and folded the stats read.
     expected = JobDetailResponse.model_validate(
         serialize_job_detail(
@@ -180,7 +181,7 @@ async def test_job_list_body_is_unchanged_without_decrypting_configs(
 ):
     _body, accepted = await _submit(client, "list-summary")
     store = get_job_store()
-    job, run_count, last_run_at = await store.get_job_with_stats(accepted["job_id"])
+    job, run_count, last_run_at = await job_with_stats(store, accepted["job_id"])
 
     def _no_decrypt(*_args: Any, **_kwargs: Any) -> str:
         raise AssertionError("GET /jobs decrypted a config")

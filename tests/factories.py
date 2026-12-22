@@ -245,3 +245,21 @@ async def claim_job_run(
         queued_at=ts,
     )
     return await store.claim_run(run_id, job_id, trigger, config_hash, ts)
+
+
+async def job_with_stats(store: SQLiteJobStore, job_id: str) -> tuple[Job, int, datetime | None]:
+    """Return a decrypted job with its lifetime run count and last run time."""
+    job, run_count, last_run_at, *_rest = await store.get_job_with_stats_for_project(
+        job_id, allowed_projects=None, redacted_cache_lookup=lambda _hash: None
+    )
+    return job, run_count, last_run_at
+
+
+async def exact_run_state(
+    store: SQLiteJobStore, job_id: str, run_id: str
+) -> dict[str, object] | None:
+    """Return the state GET /jobs/{job_id}/runs/{run_id} shows an unrestricted caller."""
+    _found, state = await store.get_job_run_state_for_project(
+        job_id, run_id, allowed_projects=None
+    )
+    return state

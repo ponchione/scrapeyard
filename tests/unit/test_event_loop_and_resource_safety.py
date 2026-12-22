@@ -44,7 +44,7 @@ from scrapeyard.queue.cancellation import (
 )
 from scrapeyard.runtime.health import ProbeResult
 from scrapeyard.runtime.metrics import LAST_SUCCESS, OUTPUT_RECORDS
-from scrapeyard.storage import job_rows, job_store as job_store_module, secret_envelope
+from scrapeyard.storage import job_rows, job_runs, secret_envelope
 from scrapeyard.storage.database import init_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.result_store import LocalResultStore
@@ -351,8 +351,8 @@ def test_encryption_keyring_from_settings_caches_and_invalidates(monkeypatch):
 
     monkeypatch.setattr(secret_envelope.json, "loads", counting_loads)
 
-    first = EncryptionKeyring.from_settings(required=True)
-    second = EncryptionKeyring.from_settings(required=True)
+    first = EncryptionKeyring.from_settings()
+    second = EncryptionKeyring.from_settings()
     assert first is second
     assert loads_calls == 1
 
@@ -363,8 +363,8 @@ def test_encryption_keyring_from_settings_caches_and_invalidates(monkeypatch):
     monkeypatch.setenv("SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID", "k2")
     get_settings.cache_clear()
 
-    third = EncryptionKeyring.from_settings(required=True)
-    assert third is not None and third.active_key_id == "k2"
+    third = EncryptionKeyring.from_settings()
+    assert third.active_key_id == "k2"
     assert loads_calls == 2
 
 
@@ -488,7 +488,7 @@ async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch)
     monkeypatch.setattr(scheduler, "_pool", worker_pool)
 
     reveal_calls = _install_reveal_counter(
-        monkeypatch, secret_envelope, job_rows, job_store_module
+        monkeypatch, secret_envelope, job_rows, job_runs
     )
 
     main_module.app.dependency_overrides[get_job_store] = lambda: job_store

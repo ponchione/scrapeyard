@@ -199,7 +199,7 @@ async def test_final_deletion_removes_terminal_delivery_run_and_parent(
         delete_results=False,
     )
 
-    assert outcome.action is DeletionFinalizationAction.deleted
+    assert outcome is DeletionFinalizationAction.deleted
     with pytest.raises(KeyError):
         await store.get_job("job-1")
     assert await fetch_webhook_delivery("delivery-1") is None
@@ -223,7 +223,7 @@ async def test_missing_reservation_and_finalization_are_idempotent(store):
         delete_results=False,
     )
     assert reservation.action is DeletionReservationAction.missing
-    assert finalized.action is DeletionFinalizationAction.missing
+    assert finalized is DeletionFinalizationAction.missing
 
 
 async def test_finalization_rechecks_pending_webhook(store):
@@ -240,7 +240,7 @@ async def test_finalization_rechecks_pending_webhook(store):
         delete_results=False,
     )
 
-    assert outcome.action is DeletionFinalizationAction.pending_webhook_conflict
+    assert outcome is DeletionFinalizationAction.pending_webhook_conflict
     assert (await store.get_job("job-1")).status is JobStatus.deleting
 
 

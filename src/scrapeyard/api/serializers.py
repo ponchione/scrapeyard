@@ -85,32 +85,18 @@ def _store_redacted_job_config(config_hash: str, redacted: str) -> None:
             _redacted_configs.popitem(last=False)
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-async def redact_job_config(
-    config_yaml: str,
-    *,
-    config_hash: str | None = None,
-) -> str:
+async def redact_job_config(config_yaml: str, *, config_hash: str) -> str:
     """Return the stored config with secrets redacted, as GET /jobs/{id} shows it.
 
     Redaction parses and re-dumps the whole YAML (about 80 ms at 110 KB), so it
     runs in a thread. Clients poll this route, so small results are cached by
     the config's SHA-256; redaction depends on nothing else.
     """
-    if config_hash:
-        digest = config_hash
-    elif len(config_yaml) >= 4096:
-        digest = await asyncio.to_thread(_sha256_text, config_yaml)
-    else:
-        digest = _sha256_text(config_yaml)
-    cached = lookup_redacted_job_config(digest)
+    cached = lookup_redacted_job_config(config_hash)
     if cached is not None:
         return cached
     redacted = await asyncio.to_thread(redact_sensitive_config_text, config_yaml)
-    _store_redacted_job_config(digest, redacted)
+    _store_redacted_job_config(config_hash, redacted)
     return redacted
 
 

@@ -62,7 +62,6 @@ class IdempotentJobOutcome:
     action: IdempotentJobAction
     job: Job
     run_id: str
-    response_mode: str
 
 
 class ScheduledJobMutationAction(str, Enum):
@@ -90,7 +89,6 @@ class RunOwnershipError(RuntimeError):
     """Raised when a run-scoped mutation no longer owns the active job run."""
 
     def __init__(self, operation: str, job_id: str, run_id: str) -> None:
-        self.operation = operation
         self.job_id = job_id
         self.run_id = run_id
         super().__init__(
@@ -113,7 +111,6 @@ class CancellationOutcome:
     """Authoritative cancellation snapshot returned by the job store."""
 
     action: CancellationAction
-    job_id: str
     run_id: str | None
     prior_status: JobStatus | None
     resulting_status: JobStatus | None
@@ -139,13 +136,11 @@ class DeletionReservationAction(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class DeletionReservationOutcome:
-    """Persisted deletion state and immutable cleanup policy."""
+    """Persisted deletion state and the runs whose results it owns."""
 
     action: DeletionReservationAction
-    job_id: str
-    run_id: str | None
-    prior_status: JobStatus | None
-    delete_results: bool
+    run_id: str | None = None
+    prior_status: JobStatus | None = None
     owned_run_ids: tuple[str, ...] = ()
 
 
@@ -158,14 +153,6 @@ class DeletionFinalizationAction(str, Enum):
     policy_conflict = "policy_conflict"
     pending_webhook_conflict = "pending_webhook_conflict"
     unexpired_idempotency_conflict = "unexpired_idempotency_conflict"
-
-
-@dataclass(frozen=True, slots=True)
-class DeletionFinalizationOutcome:
-    """Typed final-deletion result used by the resumable API workflow."""
-
-    action: DeletionFinalizationAction
-    job_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,8 +182,6 @@ class StaleQueuedJob:
     config_yaml: str
     queued_at: datetime
     trigger: str
-    schedule_cron: str | None
-    schedule_enabled: bool
 
 
 @dataclass(frozen=True, slots=True)

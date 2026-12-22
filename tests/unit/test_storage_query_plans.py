@@ -77,8 +77,7 @@ _OLD_STALE_QUEUED = """SELECT jobs.job_id, jobs.current_run_id,
        jobs.current_trigger,
        jobs.config_yaml AS parent_config_yaml,
        queued_run_snapshots.config_yaml AS queued_config_yaml,
-       jobs.updated_at, jobs.schedule_cron,
-       jobs.schedule_enabled
+       jobs.updated_at, jobs.schedule_cron
 FROM jobs
 LEFT JOIN queued_run_snapshots
   ON queued_run_snapshots.job_id = jobs.job_id

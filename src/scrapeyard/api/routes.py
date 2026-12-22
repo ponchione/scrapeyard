@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import logging
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -121,17 +120,6 @@ _SCHEDULE_MUTATION_ERRORS: dict[ScheduledJobMutationAction, tuple[int, str]] = {
 
 def _raise_duplicate_job(exc: DuplicateJobError) -> NoReturn:
     raise_json_error(409, f"Job name {exc.name!r} already exists in project {exc.project!r}")
-
-
-def _optional_store_method(store: Any, name: str) -> Callable[..., Any] | None:
-    """Return an optional concrete-store fast-path method without triggering mock synthesis."""
-    if name in getattr(store, "__dict__", ()):
-        attr = store.__dict__[name]
-        return attr if callable(attr) else None
-    if hasattr(type(store), name):
-        attr = getattr(store, name)
-        return attr if callable(attr) else None
-    return None
 
 
 def _register_schedule_snapshot(
@@ -343,14 +331,9 @@ async def _render_result(
 ) -> Response:
     pool = get_result_response_thread_pool()
     async with pool.request_capacity() as slot:
-        fast_get_result = (
-            _optional_store_method(result_store, "get_result_for_metadata")
-            if retained_metadata is not None
-            else None
-        )
         try:
-            if fast_get_result is not None and retained_metadata is not None:
-                payload = await fast_get_result(retained_metadata)
+            if retained_metadata is not None:
+                payload = await result_store.get_result_for_metadata(retained_metadata)
             else:
                 payload = await result_store.get_result(job_id, run_id=run_id)
         except (KeyError, FileNotFoundError, ResultArtifactReadError):
@@ -702,45 +685,18 @@ async def get_job(
 ) -> Any:
     """Get a single job by ID."""
     caller = authorize_request(request, AuthScope.read)
-    fast_get = _optional_store_method(job_store, "get_job_with_stats_for_project")
-    if fast_get is not None:
-        try:
-            (
-                job,
-                run_count,
-                last_run_at,
-                runs,
-                cached_redacted,
-                verified_hash,
-            ) = await fast_get(
+    try:
+        job, run_count, last_run_at, runs, redacted_config_yaml, config_hash = (
+            await job_store.get_job_with_stats_for_project(
                 job_id,
                 allowed_projects=caller.projects,
-                runs_limit=10,
                 redacted_cache_lookup=lookup_redacted_job_config,
             )
-        except KeyError:
-            raise_json_error(404, f"Job {job_id!r} not found")
-        redacted_config_yaml = (
-            cached_redacted
-            if cached_redacted is not None
-            else await redact_job_config(job.config_yaml, config_hash=verified_hash or None)
         )
-    else:
-        if caller.projects is not None:
-            get_project = _optional_store_method(job_store, "get_job_project")
-            if get_project is not None:
-                try:
-                    project = await get_project(job_id)
-                except KeyError:
-                    raise_json_error(404, f"Job {job_id!r} not found")
-                _require_job_project(request, project, job_id)
-        try:
-            job, run_count, last_run_at = await job_store.get_job_with_stats(job_id)
-        except KeyError:
-            raise_json_error(404, f"Job {job_id!r} not found")
-        _require_job_project(request, job.project, job_id)
-        runs = await job_store.get_job_runs(job_id, limit=10)
-        redacted_config_yaml = await redact_job_config(job.config_yaml)
+    except KeyError:
+        raise_json_error(404, f"Job {job_id!r} not found")
+    if redacted_config_yaml is None:
+        redacted_config_yaml = await redact_job_config(job.config_yaml, config_hash=config_hash)
 
     next_run_at = scheduler.get_next_run_time(job_id)
     return serialize_job_detail(
@@ -762,25 +718,11 @@ async def get_exact_run(
 ) -> Any:
     """Read one immutable accepted run; unavailable history returns 404."""
     caller = authorize_request(request, AuthScope.read)
-    fast_get = _optional_store_method(job_store, "get_job_run_state_for_project")
-    if fast_get is not None:
-        permitted_job, state = await fast_get(
-            job_id,
-            run_id,
-            allowed_projects=caller.projects,
-        )
-        if not permitted_job:
-            raise_json_error(404, f"Job {job_id!r} not found")
-        if state is None:
-            raise_json_error(404, "Exact run identity is unavailable")
-        return state
-
-    try:
-        project = await job_store.get_job_project(job_id)
-    except KeyError:
+    permitted_job, state = await job_store.get_job_run_state_for_project(
+        job_id, run_id, allowed_projects=caller.projects
+    )
+    if not permitted_job:
         raise_json_error(404, f"Job {job_id!r} not found")
-    _require_job_project(request, project, job_id)
-    state = await job_store.get_job_run_state(job_id, run_id)
     if state is None:
         raise_json_error(404, "Exact run identity is unavailable")
     return state

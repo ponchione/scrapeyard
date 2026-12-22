@@ -430,7 +430,6 @@ class _JobMaintenanceMixin(_JobStoreBase):
                 ),
             )
             if await cursor.fetchone() is None:
-                await db.rollback()
                 return HistoryPruneResult(False)
             tombstones = await db.execute(
                 """DELETE FROM webhook_deliveries
@@ -556,7 +555,6 @@ class _JobMaintenanceMixin(_JobStoreBase):
                 # The config the delivery was built from; each encryption differs.
                 or row["config_ciphertext"] != candidate.config_ciphertext
             ):
-                await db.rollback()
                 return TerminalIntentReconcileResult(TerminalIntentAction.race_noop)
 
             parent_converged = False
@@ -578,7 +576,6 @@ class _JobMaintenanceMixin(_JobStoreBase):
                     ),
                 )
                 if cursor.rowcount != 1:
-                    await db.rollback()
                     return TerminalIntentReconcileResult(TerminalIntentAction.race_noop)
                 parent_converged = True
 

@@ -66,7 +66,7 @@ _READ_CONNECTION_PRAGMAS: tuple[str, ...] = (
     "PRAGMA foreign_keys = ON",
     "PRAGMA query_only = ON",
 )
-_DEFAULT_READ_POOL_SIZE = 4
+_READ_POOL_SIZE = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,30 +258,25 @@ async def db_transaction(
     immediate: bool = False,
     on_commit: Callable[[], None] | None = None,
 ) -> AsyncIterator[None]:
-    """Commit one explicit transaction or roll it back on any cancellation/fault.
-
-    Callers may deliberately roll back a compare-and-set no-op before leaving the
-    context. In that case there is no active transaction left to commit.
-    """
+    """Commit one explicit transaction or roll it back on any cancellation/fault."""
 
     commit_succeeded = False
     try:
         await db.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield
-        if db.in_transaction:
-            commit_task = asyncio.create_task(db.commit())
-            cancelled_during_commit = False
-            while not commit_task.done():
-                try:
-                    await shield(commit_task)
-                except asyncio.CancelledError:
-                    cancelled_during_commit = True
-            commit_task.result()
-            commit_succeeded = True
-            if on_commit is not None:
-                on_commit()
-            if cancelled_during_commit:
-                raise asyncio.CancelledError
+        commit_task = asyncio.create_task(db.commit())
+        cancelled_during_commit = False
+        while not commit_task.done():
+            try:
+                await shield(commit_task)
+            except asyncio.CancelledError:
+                cancelled_during_commit = True
+        commit_task.result()
+        commit_succeeded = True
+        if on_commit is not None:
+            on_commit()
+        if cancelled_during_commit:
+            raise asyncio.CancelledError
     except BaseException:
         if not commit_succeeded:
             # aiosqlite still executes queued SQL after its awaiter is cancelled.
@@ -336,8 +331,8 @@ async def _close_all(connections: list[aiosqlite.Connection]) -> None:
 class _ReadConnectionPool:
     """Bounded pool of lazy read-only WAL connections for one SQLite database."""
 
-    def __init__(self, max_size: int) -> None:
-        self.semaphore = asyncio.Semaphore(max_size)
+    def __init__(self) -> None:
+        self.semaphore = asyncio.Semaphore(_READ_POOL_SIZE)
         self.idle: list[aiosqlite.Connection] = []
         self.all_connections: list[aiosqlite.Connection] = []
 
@@ -350,13 +345,10 @@ class DatabaseManager:
     connections (``PRAGMA query_only = ON``).
     """
 
-    def __init__(self, *, read_pool_size: int = _DEFAULT_READ_POOL_SIZE) -> None:
-        if read_pool_size < 1:
-            raise ValueError("read_pool_size must be positive")
+    def __init__(self) -> None:
         self._db_dir: Path | None = None
         self._connections: dict[str, aiosqlite.Connection] = {}
         self._locks: dict[str, asyncio.Lock] = {}
-        self._read_pool_size = read_pool_size
         self._read_pools: dict[str, _ReadConnectionPool] = {}
         self._active_borrows = 0
         self._drained = asyncio.Event()
@@ -458,7 +450,7 @@ class DatabaseManager:
 
         if readonly:
             pool = self._read_pools.setdefault(
-                db_name, _ReadConnectionPool(self._read_pool_size)
+                db_name, _ReadConnectionPool()
             )
             await pool.semaphore.acquire()
             conn: aiosqlite.Connection | None = None

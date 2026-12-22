@@ -418,19 +418,19 @@ async def _cleanup_durable_history(
             delete_results=False,
             preserve_idempotency_after=observed_at,
         )
-        if finalized.action is DeletionFinalizationAction.unexpired_idempotency_conflict:
+        if finalized is DeletionFinalizationAction.unexpired_idempotency_conflict:
             logger.info(
                 "Ad-hoc history deletion deferred for live idempotency reservation "
                 "job_id=%s recovery_action=retry_after_idempotency_expiry",
                 job_id,
             )
             return False
-        if finalized.action not in {
+        if finalized not in {
             DeletionFinalizationAction.deleted,
             DeletionFinalizationAction.missing,
         }:
-            raise RuntimeError(f"Ad-hoc history finalization returned {finalized.action.value}")
-        if finalized.action is DeletionFinalizationAction.deleted:
+            raise RuntimeError(f"Ad-hoc history finalization returned {finalized.value}")
+        if finalized is DeletionFinalizationAction.deleted:
             CLEANUP_ITEMS.labels("adhoc_jobs").inc()
         return True
 

@@ -312,30 +312,6 @@ async def test_get_job_skips_decryption_for_unauthorized_project_and_on_redactio
         await close_db()
 
 
-@pytest.mark.asyncio
-async def test_get_job_fallback_checks_project_before_get_job_with_stats() -> None:
-    fake_store = SimpleNamespace(
-        get_job_project=AsyncMock(return_value="beta"),
-        get_job_with_stats=AsyncMock(side_effect=AssertionError("must not decrypt unauthorized")),
-        get_job_runs=AsyncMock(return_value=[]),
-    )
-    scheduler = SimpleNamespace(get_next_run_time=MagicMock(return_value=None))
-    app = _build_auth_app(job_store=fake_store, scheduler=scheduler)
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-    ) as client:
-        response = await client.get(
-            "/jobs/beta-only",
-            headers={"X-API-Key": "alpha-read-secret-0000000"},
-        )
-
-    assert response.status_code == 404
-    fake_store.get_job_project.assert_awaited_once_with("beta-only")
-    fake_store.get_job_with_stats.assert_not_awaited()
-
-
 # --- PERF-3: get_exact_run single readonly DB borrow ---
 
 
@@ -492,7 +468,6 @@ async def test_scrape_config_parsing_uses_single_thread_hop_and_reuses_config_ha
             action=IdempotentJobAction.created,
             job=job,
             run_id=job.current_run_id or "run-1",
-            response_mode=kwargs["response_mode"],
         )
 
     fake_job_store = SimpleNamespace(create_idempotent_job=AsyncMock(side_effect=create_idempotent_job))
@@ -685,7 +660,6 @@ async def test_submit_scrape_job_uses_metadata_and_handles_mid_wait_deletion() -
             action=IdempotentJobAction.created,
             job=job,
             run_id=job.current_run_id or "run-1",
-            response_mode=kwargs["response_mode"],
         )
 
     class _InstantHandle:

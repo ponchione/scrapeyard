@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 from collections import OrderedDict
@@ -12,7 +11,7 @@ from typing import cast
 
 import aiosqlite
 
-from scrapeyard.common.dt import fmt_dt, parse_dt
+from scrapeyard.common.dt import fmt_dt
 from scrapeyard.common.settings import get_settings
 from scrapeyard.models.job import Job, JobMetadata, JobRun, JobStatus, JobSummary
 from scrapeyard.queue.memory import memory_headroom_mb
@@ -43,7 +42,6 @@ from scrapeyard.storage.types import (
     CancellationAction,
     CancellationOutcome,
     DeletionFinalizationAction,
-    DeletionFinalizationOutcome,
     DeletionReservationAction,
     DeletionReservationOutcome,
     DuplicateJobError,
@@ -54,20 +52,12 @@ from scrapeyard.storage.types import (
     is_duplicate_job_integrity_error,
 )
 
-OFFLOAD_CRYPTO_THRESHOLD_CHARS = 16 * 1024
-_OFFLOAD_CRYPTO_THRESHOLD_CHARS = OFFLOAD_CRYPTO_THRESHOLD_CHARS
 VERIFIED_JOB_CONFIG_CACHE_ENTRIES = 512
 _SCHEDULE_FAILURE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-async def sha256_text_async(text: str) -> str:
-    if len(text) >= _OFFLOAD_CRYPTO_THRESHOLD_CHARS:
-        return await asyncio.to_thread(sha256_text, text)
-    return sha256_text(text)
 
 
 def prepare_config_crypto(
@@ -82,24 +72,6 @@ def prepare_config_crypto(
         None if snapshot_purpose is None else protect_text(config_yaml, purpose=snapshot_purpose)
     )
     return config_hash, protected_primary, protected_snapshot
-
-
-async def prepare_config_crypto_async(
-    config_yaml: str,
-    *,
-    job_purpose: str,
-    snapshot_purpose: str | None = None,
-) -> tuple[str, str, str | None]:
-    if len(config_yaml) >= _OFFLOAD_CRYPTO_THRESHOLD_CHARS:
-        return await asyncio.to_thread(
-            prepare_config_crypto,
-            config_yaml,
-            job_purpose=job_purpose,
-            snapshot_purpose=snapshot_purpose,
-        )
-    return prepare_config_crypto(
-        config_yaml, job_purpose=job_purpose, snapshot_purpose=snapshot_purpose
-    )
 
 
 async def check_admission(db: aiosqlite.Connection) -> None:
@@ -125,134 +97,6 @@ async def _get_job_in_db(db: aiosqlite.Connection, job_id: str) -> Job | None:
     )
     row = await cursor.fetchone()
     return None if row is None else row_to_job(cast(Mapping[str, object], row))
-
-
-async def row_to_job_async(row: Mapping[str, object]) -> Job:
-    if len(str(row["config_yaml"])) >= OFFLOAD_CRYPTO_THRESHOLD_CHARS:
-        return await asyncio.to_thread(row_to_job, row)
-    return row_to_job(row)
-
-
-async def row_to_job_with_stats_async(
-    row: Mapping[str, object],
-) -> tuple[Job, int, datetime | None]:
-    if len(str(row["config_yaml"])) >= OFFLOAD_CRYPTO_THRESHOLD_CHARS:
-        return await asyncio.to_thread(row_to_job_with_stats, row)
-    return row_to_job_with_stats(row)
-
-
-def _row_to_job_without_decrypt(row: Mapping[str, object], *, config_yaml: str = "") -> Job:
-    created_at = parse_dt(cast(str | None, row["created_at"]))
-    if created_at is None:
-        raise ValueError("Job row is missing created_at")
-    delete_on_delete = row.get("delete_results_on_delete")
-    return Job(
-        job_id=cast(str, row["job_id"]),
-        project=cast(str, row["project"]),
-        name=cast(str, row["name"]),
-        status=JobStatus(cast(str, row["status"])),
-        config_yaml=config_yaml,
-        created_at=created_at,
-        updated_at=parse_dt(cast(str | None, row["updated_at"])),
-        schedule_cron=cast(str | None, row["schedule_cron"]),
-        schedule_timezone=cast(str, row.get("schedule_timezone") or "UTC"),
-        schedule_enabled=bool(row["schedule_enabled"]),
-        current_run_id=cast(str | None, row["current_run_id"]),
-        current_trigger=cast(str | None, row.get("current_trigger")),
-        deletion_requested_at=parse_dt(cast(str | None, row.get("deletion_requested_at"))),
-        delete_results_on_delete=(
-            None if delete_on_delete is None else bool(delete_on_delete)
-        ),
-        schedule_failure_at=parse_dt(cast(str | None, row.get("schedule_failure_at"))),
-        schedule_failure_code=cast(str | None, row.get("schedule_failure_code")),
-        schedule_consecutive_failures=cast(
-            int, row.get("schedule_consecutive_failures") or 0
-        ),
-    )
-
-
-async def fetch_job_with_stats_and_runs_for_project(
-    db: aiosqlite.Connection,
-    job_id: str,
-    *,
-    allowed_projects: frozenset[str] | None,
-    runs_limit: int = 10,
-) -> tuple[dict[str, object], list[JobRun]]:
-    cursor = await db.execute(
-        f"SELECT {select_columns(JOB_COLUMNS)}, "
-        "lifetime_run_count AS run_count, last_run_at "
-        "FROM jobs WHERE job_id = ?",
-        (job_id,),
-    )
-    row = await cursor.fetchone()
-    if row is None or (
-        allowed_projects is not None and str(row["project"]) not in allowed_projects
-    ):
-        raise KeyError(f"Job not found: {job_id!r}")
-    runs_cursor = await db.execute(
-        f"SELECT {select_columns(JOB_RUN_COLUMNS)} FROM job_runs "
-        "WHERE job_id = ? ORDER BY started_at DESC LIMIT ?",
-        (job_id, runs_limit),
-    )
-    run_rows = cast(list[Mapping[str, object]], await runs_cursor.fetchall())
-    return dict(row), [row_to_job_run(run_row) for run_row in run_rows]
-
-
-async def build_job_with_stats_for_project(
-    row: Mapping[str, object],
-    runs: list[JobRun],
-    *,
-    redacted_cache_lookup: Callable[[str], str | None] | None = None,
-    verified_cache: OrderedDict[str, tuple[str, str, str | None]] | None = None,
-) -> tuple[Job, int, datetime | None, list[JobRun], str | None, str]:
-    run_count = cast(int, row["run_count"])
-    last_run_at = parse_dt(cast(str | None, row["last_run_at"]))
-    job_id = cast(str, row["job_id"])
-    stored = str(row["config_yaml"])
-
-    keyring = EncryptionKeyring.from_settings(required=True)
-    assert keyring is not None
-    key_id = envelope_key_id(stored)
-    ciphertext_sha256: str | None = None
-
-    if verified_cache is not None:
-        if key_id is None or key_id in keyring.keys:
-            ciphertext_sha256 = await sha256_text_async(stored)
-            entry = verified_cache.get(job_id)
-            if (
-                entry is not None
-                and entry[0] == ciphertext_sha256
-                and entry[2] == key_id
-            ):
-                verified_cache.move_to_end(job_id)
-                verified_plaintext_sha256 = entry[1]
-                if redacted_cache_lookup is not None:
-                    cached_redacted = redacted_cache_lookup(verified_plaintext_sha256)
-                    if cached_redacted is not None:
-                        job = _row_to_job_without_decrypt(row, config_yaml="")
-                        return (
-                            job,
-                            run_count,
-                            last_run_at,
-                            runs,
-                            cached_redacted,
-                            verified_plaintext_sha256,
-                        )
-            elif entry is not None:
-                verified_cache.pop(job_id, None)
-        else:
-            verified_cache.pop(job_id, None)
-
-    job = await row_to_job_async(row)
-    actual_hash = await sha256_text_async(job.config_yaml)
-    if verified_cache is not None:
-        if ciphertext_sha256 is None:
-            ciphertext_sha256 = await sha256_text_async(stored)
-        verified_cache[job_id] = (ciphertext_sha256, actual_hash, key_id)
-        verified_cache.move_to_end(job_id)
-        while len(verified_cache) > VERIFIED_JOB_CONFIG_CACHE_ENTRIES:
-            verified_cache.popitem(last=False)
-    return job, run_count, last_run_at, runs, None, actual_hash
 
 
 async def _get_job_metadata_in_db(
@@ -374,16 +218,16 @@ def _validate_scheduled_mutation(
 class _JobLifecycleMixin(_JobStoreBase):
     """CRUD, idempotency, scheduled-job management, cancellation, and deletion."""
 
-    _verified_job_configs: OrderedDict[str, tuple[str, str, str | None]]
+    _verified_job_configs: OrderedDict[str, tuple[str, str]]
 
     @staticmethod
-    async def _prepare_job_insert_crypto(job: Job) -> tuple[str, str, str | None]:
+    def _prepare_job_insert_crypto(job: Job) -> tuple[str, str, str | None]:
         snapshot_purpose = (
             f"queued_run_snapshots.config_yaml:{job.current_run_id}"
             if job.status is JobStatus.queued and job.current_run_id is not None
             else None
         )
-        return await prepare_config_crypto_async(
+        return prepare_config_crypto(
             job.config_yaml,
             job_purpose=f"jobs.config_yaml:{job.job_id}",
             snapshot_purpose=snapshot_purpose,
@@ -392,7 +236,7 @@ class _JobLifecycleMixin(_JobStoreBase):
     # --- Core job CRUD & idempotency ---
 
     async def save_job(self, job: Job) -> str:
-        prepared = await self._prepare_job_insert_crypto(job)
+        prepared = self._prepare_job_insert_crypto(job)
         async with self._write_tx(immediate=True) as db:
             await _insert_job(db, job, prepared=prepared)
         return job.job_id
@@ -411,7 +255,7 @@ class _JobLifecycleMixin(_JobStoreBase):
 
         if job.current_run_id is None:
             raise ValueError("Idempotent ad-hoc jobs require current_run_id")
-        prepared = await self._prepare_job_insert_crypto(job)
+        prepared = self._prepare_job_insert_crypto(job)
         existing_row: dict[str, object] | None = None
         async with self._write_tx(immediate=True) as db:
             await db.execute(
@@ -456,9 +300,8 @@ class _JobLifecycleMixin(_JobStoreBase):
                 action=IdempotentJobAction.created,
                 job=job,
                 run_id=job.current_run_id,
-                response_mode=response_mode,
             )
-        existing = await row_to_job_async(existing_row)
+        existing = row_to_job(existing_row)
         action = (
             IdempotentJobAction.matched
             if (
@@ -471,7 +314,6 @@ class _JobLifecycleMixin(_JobStoreBase):
             action=action,
             job=existing,
             run_id=cast(str, existing_row["run_id"]),
-            response_mode=cast(str, existing_row["response_mode"]),
         )
 
     async def get_submission_receipt(
@@ -516,7 +358,7 @@ class _JobLifecycleMixin(_JobStoreBase):
             raw = None if row is None else dict(row)
         if raw is None:
             raise KeyError(f"Job not found: {job_id!r}")
-        return await row_to_job_async(raw)
+        return row_to_job(raw)
 
     async def get_job_metadata(self, job_id: str) -> JobMetadata:
         async with self._read_db() as db:
@@ -525,27 +367,17 @@ class _JobLifecycleMixin(_JobStoreBase):
             raise KeyError(f"Job not found: {job_id!r}")
         return metadata
 
-    async def get_job_project(self, job_id: str) -> str:
-        async with self._read_db() as db:
-            cursor = await db.execute("SELECT project FROM jobs WHERE job_id = ?", (job_id,))
-            row = await cursor.fetchone()
-        if row is None:
-            raise KeyError(f"Job not found: {job_id!r}")
-        return cast(str, row["project"])
+    async def get_job_runs(self, job_id: str, limit: int = 10) -> list[JobRun]:
+        """Return the last N runs for a job, newest first."""
 
-    async def get_job_with_stats(self, job_id: str) -> tuple[Job, int, datetime | None]:
         async with self._read_db() as db:
             cursor = await db.execute(
-                f"SELECT {select_columns(JOB_COLUMNS)}, "
-                "lifetime_run_count AS run_count, last_run_at "
-                "FROM jobs WHERE job_id = ?",
-                (job_id,),
+                f"SELECT {select_columns(JOB_RUN_COLUMNS)} FROM job_runs WHERE job_id = ? "
+                "ORDER BY started_at DESC LIMIT ?",
+                (job_id, limit),
             )
-            row = await cursor.fetchone()
-            raw = None if row is None else dict(row)
-        if raw is None:
-            raise KeyError(f"Job not found: {job_id!r}")
-        return await row_to_job_with_stats_async(raw)
+            rows = cast(list[Mapping[str, object]], await cursor.fetchall())
+        return [row_to_job_run(row) for row in rows]
 
     async def get_job_with_stats_for_project(
         self,
@@ -553,18 +385,46 @@ class _JobLifecycleMixin(_JobStoreBase):
         *,
         allowed_projects: frozenset[str] | None,
         runs_limit: int = 10,
-        redacted_cache_lookup: Callable[[str], str | None] | None = None,
+        redacted_cache_lookup: Callable[[str], str | None],
     ) -> tuple[Job, int, datetime | None, list[JobRun], str | None, str]:
         async with self._read_db() as db:
-            row, runs = await fetch_job_with_stats_and_runs_for_project(
-                db, job_id, allowed_projects=allowed_projects, runs_limit=runs_limit
+            cursor = await db.execute(
+                f"SELECT {select_columns(JOB_COLUMNS)}, "
+                "lifetime_run_count AS run_count, last_run_at "
+                "FROM jobs WHERE job_id = ?",
+                (job_id,),
             )
-        return await build_job_with_stats_for_project(
-            row,
-            runs,
-            redacted_cache_lookup=redacted_cache_lookup,
-            verified_cache=self._verified_job_configs,
-        )
+            row = cast(Mapping[str, object] | None, await cursor.fetchone())
+            if row is None or (
+                allowed_projects is not None and row["project"] not in allowed_projects
+            ):
+                raise KeyError(f"Job not found: {job_id!r}")
+        runs = await self.get_job_runs(job_id, limit=runs_limit)
+
+        stored = cast(str, row["config_yaml"])
+        ciphertext_hash = sha256_text(stored)
+        key_id = envelope_key_id(stored)
+        keys = EncryptionKeyring.from_settings().keys
+        verified = self._verified_job_configs.get(job_id)
+        redacted: str | None = None
+        if (
+            verified is not None
+            and verified[0] == ciphertext_hash
+            and (key_id is None or key_id in keys)
+        ):
+            config_hash = verified[1]
+            redacted = redacted_cache_lookup(config_hash)
+        if redacted is not None:
+            # The caller shows the redacted text, so the config stays encrypted.
+            job, run_count, last_run_at = row_to_job_with_stats(row, config_yaml="")
+        else:
+            job, run_count, last_run_at = row_to_job_with_stats(row)
+            config_hash = sha256_text(job.config_yaml)
+            self._verified_job_configs[job_id] = (ciphertext_hash, config_hash)
+        self._verified_job_configs.move_to_end(job_id)
+        if len(self._verified_job_configs) > VERIFIED_JOB_CONFIG_CACHE_ENTRIES:
+            self._verified_job_configs.popitem(last=False)
+        return job, run_count, last_run_at, runs, redacted, config_hash
 
     async def list_active_run_identities(self) -> set[tuple[str, str, str]]:
         async with self._read_db() as db:
@@ -611,7 +471,7 @@ class _JobLifecycleMixin(_JobStoreBase):
     ) -> ScheduledJobMutationOutcome:
         """Replace future scheduled config while excluding an accepted run."""
 
-        config_hash, protected_config, _ = await prepare_config_crypto_async(
+        config_hash, protected_config, _ = prepare_config_crypto(
             config_yaml, job_purpose=f"jobs.config_yaml:{job_id}"
         )
         async with self._write_tx(immediate=True) as db:
@@ -698,7 +558,7 @@ class _JobLifecycleMixin(_JobStoreBase):
         set_config = ""
         set_params: tuple[object, ...] = ()
         if not isinstance(previous, JobMetadata):
-            previous_hash, previous_ciphertext, _ = await prepare_config_crypto_async(
+            previous_hash, previous_ciphertext, _ = prepare_config_crypto(
                 previous.config_yaml, job_purpose=f"jobs.config_yaml:{previous.job_id}"
             )
             set_config = "config_yaml = ?, config_hash = ?, "
@@ -776,7 +636,6 @@ class _JobLifecycleMixin(_JobStoreBase):
             )
             row = await cursor.fetchone()
             if row is None:
-                await db.rollback()
                 return False
             cursor = await db.execute(
                 """INSERT OR IGNORE INTO job_runs
@@ -803,7 +662,6 @@ class _JobLifecycleMixin(_JobStoreBase):
                     )
                 ).fetchone()
                 if existing is None or existing["status"] != JobStatus.failed.value:
-                    await db.rollback()
                     return False
 
             parent_can_converge = (
@@ -897,29 +755,24 @@ class _JobLifecycleMixin(_JobStoreBase):
             )
             row = await cursor.fetchone()
             if row is None:
-                await db.rollback()
-                return CancellationOutcome(CancellationAction.missing, job_id, None, None, None)
+                return CancellationOutcome(CancellationAction.missing, None, None, None)
 
             prior_status = JobStatus(str(row["status"]))
             run_id = cast(str | None, row["current_run_id"])
             if expected_run_id is not None and run_id != expected_run_id:
-                await db.rollback()
                 return CancellationOutcome(
-                    CancellationAction.run_conflict, job_id, run_id, prior_status, prior_status
+                    CancellationAction.run_conflict, run_id, prior_status, prior_status
                 )
             if prior_status is JobStatus.cancelled:
-                await db.rollback()
                 return CancellationOutcome(
                     CancellationAction.already_cancelled,
-                    job_id,
                     run_id,
                     prior_status,
                     JobStatus.cancelled,
                 )
             if prior_status not in {JobStatus.queued, JobStatus.running}:
-                await db.rollback()
                 return CancellationOutcome(
-                    CancellationAction.conflict, job_id, run_id, prior_status, prior_status
+                    CancellationAction.conflict, run_id, prior_status, prior_status
                 )
 
             if prior_status is JobStatus.running:
@@ -952,7 +805,6 @@ class _JobLifecycleMixin(_JobStoreBase):
                 raise RuntimeError("Job cancellation lost ownership inside its transaction")
             return CancellationOutcome(
                 CancellationAction.cancelled,
-                job_id,
                 run_id,
                 prior_status,
                 JobStatus.cancelled,
@@ -970,32 +822,19 @@ class _JobLifecycleMixin(_JobStoreBase):
             )
             row = await cursor.fetchone()
             if row is None:
-                await db.rollback()
-                return DeletionReservationOutcome(
-                    DeletionReservationAction.missing, job_id, None, None, delete_results
-                )
+                return DeletionReservationOutcome(DeletionReservationAction.missing)
 
             prior_status = JobStatus(str(row["status"]))
             run_id = cast(str | None, row["current_run_id"])
             stored_policy = row["delete_results_on_delete"]
             if prior_status in {JobStatus.queued, JobStatus.running}:
-                await db.rollback()
                 return DeletionReservationOutcome(
-                    DeletionReservationAction.active_conflict,
-                    job_id,
-                    run_id,
-                    prior_status,
-                    delete_results,
+                    DeletionReservationAction.active_conflict, run_id, prior_status
                 )
             if prior_status is JobStatus.deleting:
                 if stored_policy is None or bool(stored_policy) != delete_results:
-                    await db.rollback()
                     return DeletionReservationOutcome(
-                        DeletionReservationAction.policy_conflict,
-                        job_id,
-                        run_id,
-                        prior_status,
-                        delete_results,
+                        DeletionReservationAction.policy_conflict, run_id, prior_status
                     )
                 action = DeletionReservationAction.resumed
             elif prior_status in {
@@ -1009,13 +848,8 @@ class _JobLifecycleMixin(_JobStoreBase):
                 raise RuntimeError(f"Unsupported deletion source status: {prior_status.value}")
 
             if await _has_pending_webhooks(db, job_id):
-                await db.rollback()
                 return DeletionReservationOutcome(
-                    DeletionReservationAction.pending_webhook_conflict,
-                    job_id,
-                    run_id,
-                    prior_status,
-                    delete_results,
+                    DeletionReservationAction.pending_webhook_conflict, run_id, prior_status
                 )
 
             if action is DeletionReservationAction.created:
@@ -1048,12 +882,7 @@ class _JobLifecycleMixin(_JobStoreBase):
             if run_id is not None:
                 owned_run_ids.add(run_id)
             return DeletionReservationOutcome(
-                action,
-                job_id,
-                run_id,
-                prior_status,
-                delete_results,
-                tuple(sorted(owned_run_ids)),
+                action, run_id, prior_status, tuple(sorted(owned_run_ids))
             )
 
     async def finalize_job_deletion(
@@ -1062,7 +891,7 @@ class _JobLifecycleMixin(_JobStoreBase):
         *,
         delete_results: bool,
         preserve_idempotency_after: datetime | None = None,
-    ) -> DeletionFinalizationOutcome:
+    ) -> DeletionFinalizationAction:
         async with self._write_tx(immediate=True) as db:
             cursor = await db.execute(
                 "SELECT status, delete_results_on_delete FROM jobs WHERE job_id = ?",
@@ -1070,24 +899,16 @@ class _JobLifecycleMixin(_JobStoreBase):
             )
             row = await cursor.fetchone()
             if row is None:
-                await db.rollback()
-                return DeletionFinalizationOutcome(DeletionFinalizationAction.missing, job_id)
+                return DeletionFinalizationAction.missing
             if row["status"] != JobStatus.deleting.value:
-                await db.rollback()
-                return DeletionFinalizationOutcome(DeletionFinalizationAction.not_reserved, job_id)
+                return DeletionFinalizationAction.not_reserved
             if (
                 row["delete_results_on_delete"] is None
                 or bool(row["delete_results_on_delete"]) != delete_results
             ):
-                await db.rollback()
-                return DeletionFinalizationOutcome(
-                    DeletionFinalizationAction.policy_conflict, job_id
-                )
+                return DeletionFinalizationAction.policy_conflict
             if await _has_pending_webhooks(db, job_id):
-                await db.rollback()
-                return DeletionFinalizationOutcome(
-                    DeletionFinalizationAction.pending_webhook_conflict, job_id
-                )
+                return DeletionFinalizationAction.pending_webhook_conflict
             if preserve_idempotency_after is not None:
                 cursor = await db.execute(
                     """SELECT 1 FROM scrape_idempotency
@@ -1096,10 +917,7 @@ class _JobLifecycleMixin(_JobStoreBase):
                     (job_id, fmt_dt(preserve_idempotency_after)),
                 )
                 if await cursor.fetchone() is not None:
-                    await db.rollback()
-                    return DeletionFinalizationOutcome(
-                        DeletionFinalizationAction.unexpired_idempotency_conflict, job_id
-                    )
+                    return DeletionFinalizationAction.unexpired_idempotency_conflict
 
             await db.execute("DELETE FROM webhook_deliveries WHERE job_id = ?", (job_id,))
             await db.execute("DELETE FROM scrape_idempotency WHERE job_id = ?", (job_id,))
@@ -1114,4 +932,4 @@ class _JobLifecycleMixin(_JobStoreBase):
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("Final job deletion lost its persisted reservation")
-            return DeletionFinalizationOutcome(DeletionFinalizationAction.deleted, job_id)
+            return DeletionFinalizationAction.deleted

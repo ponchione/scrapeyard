@@ -28,6 +28,7 @@ from scrapeyard.storage.types import (
     DeletionReservationAction,
     ResultReconciliationReport,
 )
+from tests.factories import job_with_stats
 
 NOW = datetime(2026, 7, 14, 12, 0, tzinfo=timezone.utc)
 OLD = NOW - timedelta(days=90)
@@ -274,11 +275,8 @@ async def test_adhoc_finalization_rechecks_live_idempotency_reservation(stores):
         delete_results=False,
     )
 
-    assert (
-        guarded.action
-        is DeletionFinalizationAction.unexpired_idempotency_conflict
-    )
-    assert explicit.action is DeletionFinalizationAction.deleted
+    assert guarded is DeletionFinalizationAction.unexpired_idempotency_conflict
+    assert explicit is DeletionFinalizationAction.deleted
 
 
 async def test_scheduled_pruning_is_atomic_and_preserves_lifetime_stats(stores):
@@ -335,7 +333,7 @@ async def test_scheduled_pruning_is_atomic_and_preserves_lifetime_stats(stores):
     assert second.pruned and second.webhook_tombstones_deleted == 1
     assert await jobs.get_job_run("schedule", "old") is None
     assert await jobs.get_job_run("schedule", "tombstone") is None
-    assert (await jobs.get_job_with_stats("schedule"))[1:] == (6, NOW - timedelta(days=1))
+    assert (await job_with_stats(jobs, "schedule"))[1:] == (6, NOW - timedelta(days=1))
     reconciliation_candidates = await jobs.list_terminal_webhook_candidates()
     assert {candidate.run_id for candidate in reconciliation_candidates}.isdisjoint(
         {"old", "tombstone"}

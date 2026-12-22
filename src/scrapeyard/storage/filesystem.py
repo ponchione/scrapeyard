@@ -36,7 +36,6 @@ class JsonFileSizeLimitExceeded(FileSizeLimitExceeded):
     """Raised while an incremental JSON write crosses its byte ceiling."""
 
     def __init__(self, max_bytes: int, observed_bytes: int) -> None:
-        self.max_bytes = max_bytes
         self.observed_bytes = observed_bytes
         super().__init__(f"JSON artifact exceeds the {max_bytes}-byte write ceiling")
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -78,19 +78,11 @@ def get_result_store() -> ResultStore:
         job = await job_store.get_job_metadata(job_id)
         return job.project, job.name
 
-    active_runs_snapshot: Callable[[], Awaitable[set[tuple[str, str, str]]]] | None = None
-    if isinstance(job_store, SQLiteJobStore):
-        active_runs_snapshot = job_store.list_active_run_identities
-    elif "list_active_run_identities" in getattr(job_store, "__dict__", ()):
-        candidate = job_store.__dict__["list_active_run_identities"]
-        if callable(candidate):
-            active_runs_snapshot = candidate
-
     return LocalResultStore(
         settings.storage_results_dir,
         _lookup,
         job_store.result_run_is_active,
-        active_runs_snapshot=active_runs_snapshot,
+        active_runs_snapshot=job_store.list_active_run_identities,
         max_serialized_result_bytes=settings.run_max_serialized_result_bytes,
         max_artifact_tree_bytes=(
             2

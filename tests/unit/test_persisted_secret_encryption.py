@@ -23,6 +23,7 @@ from scrapeyard.storage.webhook_outbox import (
     WebhookDeliveryCreate,
 )
 from tests.factories import (
+    exact_run_state,
     fetch_webhook_delivery,
     make_delivery_create,
     seed_webhook_delivery,
@@ -566,7 +567,7 @@ async def test_migration_pages_through_legacy_rows_and_restores_secure_delete(
 
     await migrate_persisted_secrets()
 
-    keyring = EncryptionKeyring.from_settings(required=True)
+    keyring = EncryptionKeyring.from_settings()
     assert keyring is not None
     async with get_db("jobs.db") as db:
         assert await _secure_delete(db) == before
@@ -610,7 +611,7 @@ async def test_restart_leaves_a_missed_scheduled_fire_without_a_snapshot(tmp_pat
     assert await store.record_scheduled_trigger_failure(
         "secret-job", "missed-run", failed_at=NOW, failure_code="persisted_config_invalid"
     )
-    assert await store.get_job_run_state("secret-job", "missed-run") is None
+    assert await exact_run_state(store, "secret-job", "missed-run") is None
     await close_db()
 
     await init_db(str(db_dir))
@@ -623,4 +624,4 @@ async def test_restart_leaves_a_missed_scheduled_fire_without_a_snapshot(tmp_pat
             )
         ).fetchone()
     assert row[0] is None
-    assert await SQLiteJobStore().get_job_run_state("secret-job", "missed-run") is None
+    assert await exact_run_state(SQLiteJobStore(), "secret-job", "missed-run") is None

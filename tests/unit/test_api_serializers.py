@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections import OrderedDict
 from datetime import datetime, timezone
 
@@ -119,7 +120,7 @@ target:
     title: h1
 """
 
-    redacted = await redact_job_config(config_yaml)
+    redacted = await _redact(config_yaml)
 
     assert "webhook-secret" not in redacted
     assert "browser-secret" not in redacted
@@ -133,27 +134,32 @@ async def test_redact_job_config_caches_small_configs_by_content(monkeypatch):
     monkeypatch.setattr(serializers, "_redacted_configs", OrderedDict())
     calls: list[str] = []
 
-    def _redact(text: str) -> str:
+    def _counting_redact(text: str) -> str:
         calls.append(text)
         return redact_sensitive_config_text(text)
 
-    monkeypatch.setattr(serializers, "redact_sensitive_config_text", _redact)
+    monkeypatch.setattr(serializers, "redact_sensitive_config_text", _counting_redact)
     small = "project: a\nwebhook:\n  headers:\n    Authorization: secret\n"
     large = small + "".join(f"key{index}: value\n" for index in range(6000))
     assert len(redact_sensitive_config_text(large)) > serializers._REDACTED_CONFIG_CACHE_MAX_CHARS
 
-    assert await redact_job_config(small) == await redact_job_config(small)
-    assert await redact_job_config(small + "name: b\n") != await redact_job_config(small)
-    await redact_job_config(large)
-    await redact_job_config(large)
+    assert await _redact(small) == await _redact(small)
+    assert await _redact(small + "name: b\n") != await _redact(small)
+    await _redact(large)
+    await _redact(large)
 
     assert calls == [small, small + "name: b\n", large, large]
+
+
+async def _redact(config_yaml: str) -> str:
+    config_hash = hashlib.sha256(config_yaml.encode()).hexdigest()
+    return await redact_job_config(config_yaml, config_hash=config_hash)
 
 
 async def test_redact_job_config_cache_is_bounded(monkeypatch):
     monkeypatch.setattr(serializers, "_redacted_configs", OrderedDict())
     for index in range(serializers._REDACTED_CONFIG_CACHE_ENTRIES + 5):
-        await redact_job_config(f"project: p{index}\n")
+        await _redact(f"project: p{index}\n")
 
     assert len(serializers._redacted_configs) == serializers._REDACTED_CONFIG_CACHE_ENTRIES
 

@@ -146,7 +146,6 @@ async def fail_queued_job_and_record(
         params,
     )
     if cursor.rowcount != 1:
-        await db.rollback()
         return False
     await insert_failed_queued_run(
         db,
@@ -168,13 +167,12 @@ def _stale_queued_jobs(rows: list[Mapping[str, object]]) -> list[StaleQueuedJob]
         run_id = cast(str | None, row["current_run_id"])
         if queued_at is None or run_id is None:
             continue
-        schedule_cron = cast(str | None, row["schedule_cron"])
         trigger = cast(str | None, row["current_trigger"])
         if trigger is None:
             # Pre-015 queued rows did not persist provenance. Preserve
             # the historical fallback only for this unresolvable upgrade
             # case; all newly accepted runs store an explicit trigger.
-            trigger = "scheduled" if schedule_cron is not None else "adhoc"
+            trigger = "adhoc" if row["schedule_cron"] is None else "scheduled"
         stale_jobs.append(
             StaleQueuedJob(
                 job_id=cast(str, row["job_id"]),
@@ -192,8 +190,6 @@ def _stale_queued_jobs(rows: list[Mapping[str, object]]) -> list[StaleQueuedJob]
                 ),
                 queued_at=queued_at,
                 trigger=trigger,
-                schedule_cron=schedule_cron,
-                schedule_enabled=bool(row["schedule_enabled"]),
             )
         )
     return stale_jobs
@@ -244,8 +240,7 @@ class _JobRecoveryMixin(_JobStoreBase):
                           jobs.current_trigger,
                           jobs.config_yaml AS parent_config_yaml,
                           queued_run_snapshots.config_yaml AS queued_config_yaml,
-                          jobs.updated_at, jobs.schedule_cron,
-                          jobs.schedule_enabled
+                          jobs.updated_at, jobs.schedule_cron
                    FROM jobs
                    LEFT JOIN queued_run_snapshots
                      ON queued_run_snapshots.job_id = jobs.job_id
@@ -291,10 +286,7 @@ class _JobRecoveryMixin(_JobStoreBase):
                     fmt_dt(stale_before),
                 ),
             )
-            if cursor.rowcount != 1:
-                await db.rollback()
-                return False
-            return True
+            return cursor.rowcount == 1
 
     async def fail_queued_run_recovery(
         self,

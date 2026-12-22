@@ -475,7 +475,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         _ensure_readiness_probe_executor()
         # Validate write capability even when every durable table is empty.
-        EncryptionKeyring.from_settings(required=True)
+        EncryptionKeyring.from_settings()
         await init_db(settings.db_dir)
         await attest_connected_ip_policy(settings)
         await migrate_persisted_secrets()

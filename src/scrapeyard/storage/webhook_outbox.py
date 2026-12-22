@@ -457,7 +457,6 @@ class SQLiteWebhookOutboxStore:
             finally:
                 await cursor.close()
             if row is None:
-                await db.rollback()
                 return None
         decoded = _decode_row(cast(Mapping[str, Any], row), row_to_webhook_delivery)
         if decoded.value is not None:

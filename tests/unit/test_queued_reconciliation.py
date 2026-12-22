@@ -25,7 +25,7 @@ from scrapeyard.storage.database import get_db, init_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.types import StaleQueuedJob
 from scrapeyard.webhook.payload import deterministic_delivery_id
-from tests.factories import fetch_webhook_delivery
+from tests.factories import fetch_webhook_delivery, job_with_stats
 
 NOW = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
 TIMEOUT = 300
@@ -49,8 +49,6 @@ def _stale_job(*, scheduled: bool = False) -> StaleQueuedJob:
         config_yaml=CONFIG_YAML,
         queued_at=NOW - timedelta(seconds=TIMEOUT + 1),
         trigger="scheduled" if scheduled else "adhoc",
-        schedule_cron="*/5 * * * *" if scheduled else None,
-        schedule_enabled=not scheduled,
     )
 
 
@@ -142,7 +140,6 @@ async def test_stale_queued_query_returns_typed_context_in_deterministic_order(
     assert rows[0].trigger == "adhoc"
     assert rows[1].trigger == "scheduled"
     assert rows[1].config_yaml == CONFIG_YAML
-    assert rows[1].schedule_enabled is False
 
     bounded = await store.list_stale_queued_jobs(
         NOW - timedelta(seconds=TIMEOUT),
@@ -513,7 +510,7 @@ webhook:
         event="job.failed",
     )
     delivery = await fetch_webhook_delivery(delivery_id)
-    _job, count, _last_run_at = await store.get_job_with_stats("job-adhoc")
+    _job, count, _last_run_at = await job_with_stats(store, "job-adhoc")
     assert summary.failed == 1
     assert terminal.repaired == 1
     assert delivery is not None

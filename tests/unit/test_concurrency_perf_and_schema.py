@@ -46,7 +46,7 @@ from scrapeyard.webhook.dispatcher import (
     WebhookDispatchResult,
     WebhookDispatchStatus,
 )
-from tests.factories import seed_webhook_delivery
+from tests.factories import exact_run_state, seed_webhook_delivery
 
 
 def _make_job(
@@ -100,7 +100,7 @@ async def test_concurrent_reads_do_not_block_behind_slow_writer_transaction(
                 asyncio.gather(
                     store.get_job_metadata("job-1"),
                     store.run_is_active("job-1", "run-1"),
-                    store.get_job_run_state("job-1", "run-1"),
+                    exact_run_state(store, "job-1", "run-1"),
                     store.list_jobs_with_stats("acme"),
                     outbox.summarize(now=now),
                 ),
