@@ -12,7 +12,6 @@ import os
 import shutil
 import threading
 from collections import OrderedDict
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -26,7 +25,6 @@ import scrapeyard.storage.job_lifecycle as job_crud_module
 import scrapeyard.storage.job_rows as job_rows_module
 import scrapeyard.storage.job_store as job_store_module
 import scrapeyard.storage.result_store as result_store_module
-import scrapeyard.storage.webhook_outbox as webhook_outbox_module
 import scrapeyard.webhook.dispatcher as dispatcher_module
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName
 from scrapeyard.common.settings import get_settings
@@ -52,7 +50,6 @@ from scrapeyard.storage.webhook_outbox import (
     WebhookDeliveryStatus,
     WebhookFailureReason,
 )
-from scrapeyard.webhook.client_pool import WebhookClientPool
 from scrapeyard.webhook.dispatcher import HttpWebhookDispatcher
 from scrapeyard.webhook.http_delivery import send_webhook_request
 from scrapeyard.webhook.outcome import RetryPolicy, persist_attempt_outcome
@@ -381,69 +378,18 @@ async def test_bug5_retention_advances_past_leading_active_row_at_limit(tmp_path
     await close_db()
 
 
-# --- BUG-6: client_pool and http_delivery cancellation safety & evicted_hostname logging ---
-
-
-async def test_bug6_client_pool_eviction_cancel_and_evicted_hostname_logging(caplog):
-    evicted_close_started = asyncio.Event()
-    allow_evicted_close = asyncio.Event()
-
-    first_client = MagicMock(spec=httpx.AsyncClient)
-
-    async def failing_close() -> None:
-        evicted_close_started.set()
-        await allow_evicted_close.wait()
-        raise RuntimeError("evicted close boom")
-
-    first_client.aclose = AsyncMock(side_effect=failing_close)
-    second_client = MagicMock(spec=httpx.AsyncClient)
-    second_client.aclose = AsyncMock()
-    third_client = MagicMock(spec=httpx.AsyncClient)
-    third_client.aclose = AsyncMock()
-
-    clients = iter([first_client, second_client, third_client])
-    pool = WebhookClientPool(client_factory=lambda: next(clients), max_size=1)
-
-    c1 = await pool.acquire("evicted.example.com")
-    await pool.release("evicted.example.com", c1)
-
-    # Cancel acquire while evicted client's aclose() is in flight: leased client must be released.
-    acquire_task = asyncio.create_task(pool.acquire("incoming.example.com"))
-    await asyncio.wait_for(evicted_close_started.wait(), timeout=2)
-    acquire_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await acquire_task
-
-    assert pool._clients["incoming.example.com"].in_flight == 0
-    allow_evicted_close.set()
-    await asyncio.sleep(0.02)
-
-    # Now verify close failure logs evicted_hostname (not incoming logical_hostname).
-    second_client.aclose = AsyncMock(side_effect=RuntimeError("boom"))
-    with caplog.at_level(logging.ERROR):
-        c3 = await pool.acquire("third.example.com")
-    await pool.release("third.example.com", c3)
-    assert "incoming.example.com" in caplog.text
-    assert "third.example.com" not in caplog.text
+# --- BUG-6: http_delivery cancellation safety ---
 
 
 async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
     response_closed = False
-    client_released = False
-    stream_started = asyncio.Event()
     close_started = asyncio.Event()
     allow_close = asyncio.Event()
 
     class _FakeResponse:
-        is_stream_consumed = False
         status_code = 200
         is_success = True
         headers: dict[str, str] = {}
-
-        async def aiter_raw(self):
-            stream_started.set()
-            await asyncio.sleep(10)
-            yield b""
 
         async def aclose(self) -> None:
             nonlocal response_closed
@@ -453,14 +399,6 @@ async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
 
     fake_client = MagicMock(spec=httpx.AsyncClient)
     fake_client.send = AsyncMock(return_value=_FakeResponse())
-
-    async def acquire(_host: str) -> httpx.AsyncClient:
-        return fake_client
-
-    async def release(_host: str, _client: httpx.AsyncClient) -> None:
-        nonlocal client_released
-        await asyncio.sleep(0)
-        client_released = True
 
     resolved = MagicMock(
         sni_hostname="hooks.example.com",
@@ -472,16 +410,15 @@ async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
         send_webhook_request(
             cfg,
             {"delivery_id": "d-1"},
-            acquire_client=acquire,
-            release_client=release,
+            client=fake_client,
             resolve_url=lambda _url: resolved,
             now_fn=lambda: NOW,
         )
     )
-    await asyncio.wait_for(stream_started.wait(), timeout=2)
-    task.cancel()
     await asyncio.wait_for(close_started.wait(), timeout=2)
-    # Second cancellation during response.aclose() must NOT abort cleanup!
+    # Neither cancellation during response.aclose() may abort cleanup.
+    task.cancel()
+    await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
     allow_close.set()
@@ -489,7 +426,6 @@ async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
         await task
 
     assert response_closed is True
-    assert client_released is True
 
 
 # --- ACC-1: reconciliation scan accounting ---
@@ -683,12 +619,9 @@ async def test_perf1_next_pending_wakeup_excludes_inflight_and_avoids_busy_loop(
         now=now,
     )
 
-    assert await store.next_pending_wakeup() == (
-        now - timedelta(seconds=5),
-        now - timedelta(seconds=10),
-    )
-    assert await store.next_pending_wakeup(exclude_ids={"in-flight"}) == (future_due, now)
-    assert await store.next_pending_wakeup(exclude_ids={"in-flight", "later"}) == (None, None)
+    assert await store.next_pending_wakeup() == now - timedelta(seconds=5)
+    assert await store.next_pending_wakeup(exclude_ids={"in-flight"}) == future_due
+    assert await store.next_pending_wakeup(exclude_ids={"in-flight", "later"}) is None
 
     # Verify dispatcher waits without 20Hz busy-loop while 1 delivery is in flight.
     in_flight_started = asyncio.Event()
@@ -1046,11 +979,12 @@ async def test_perf7_outbox_summarize_and_single_update_scrub(tmp_path):
     await seed_webhook_delivery(make_delivery_create("d-fail"), now=NOW)
     await seed_webhook_delivery(make_delivery_create("d-pend"), now=NOW - timedelta(seconds=15))
 
-    await store.mark_delivered("d-del", delivered_at=NOW)
+    await store.mark_delivered("d-del", delivered_at=NOW, expected_attempts=0)
     await store.mark_failed(
         "d-fail",
         failed_at=NOW,
         reason=WebhookFailureReason.permanent_http_response,
+        expected_attempts=0,
         last_error="HTTP 400",
     )
     failed = await fetch_webhook_delivery("d-fail")
@@ -1086,7 +1020,6 @@ def test_dead_code_removals():
     assert not hasattr(HttpWebhookDispatcher, "_drain_response")
     assert not hasattr(HttpWebhookDispatcher, "dispatch_concurrency")
     assert "QueuedWebhookDelivery" not in dispatcher_module.__all__
-    assert "WebhookClientPool" not in dispatcher_module.__all__
     assert not hasattr(storage_pkg, "SaveResultMeta")
     assert hasattr(job_store_module.SQLiteJobStore, "list_active_run_identities")
 
@@ -1323,72 +1256,4 @@ async def test_b2_save_result_restores_previous_payload_on_post_replace_oserror(
     assert exc_info.value.limit_name is BudgetLimitName.serialized_result_bytes
     assert write_bytes_calls == 0
     assert (await store.get_result("job-b2", run_id="run-b2")).data == {"version": 1}
-    await close_db()
-
-
-# --- Adversarial Fix B4: next_pending_wakeup stays under SQLite 999 bind limit ---
-
-
-async def test_b4_next_pending_wakeup_respects_sqlite_bind_variable_limit(
-    tmp_path,
-    monkeypatch,
-):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    base = NOW
-
-    # Seed 252 pending deliveries ordered by both next_attempt_at and created_at.
-    for idx in range(252):
-        ts = base + timedelta(seconds=idx)
-        await seed_webhook_delivery(
-            make_delivery_create(f"d-{idx:03d}", next_attempt_at=ts),
-            now=ts,
-        )
-
-    observed_param_counts: list[int] = []
-    real_get_db = webhook_outbox_module.get_db
-
-    @asynccontextmanager
-    async def spy_get_db(name: str, *, readonly: bool = False):
-        async with real_get_db(name, readonly=readonly) as db:
-            real_execute = db.execute
-
-            async def counting_execute(sql: str, parameters=()):
-                observed_param_counts.append(len(tuple(parameters)))
-                return await real_execute(sql, parameters)
-
-            db.execute = counting_execute  # type: ignore[method-assign]
-            try:
-                yield db
-            finally:
-                db.execute = real_execute  # type: ignore[method-assign]
-
-    monkeypatch.setattr(webhook_outbox_module, "get_db", spy_get_db)
-
-    # 250 excluded IDs -> single SQL query with 2 * 250 == 500 bound parameters.
-    exclude_250 = [f"d-{idx:03d}" for idx in range(250)]
-    observed_param_counts.clear()
-    due_250, created_250 = await store.next_pending_wakeup(exclude_ids=exclude_250)
-    assert due_250 == base + timedelta(seconds=250)
-    assert created_250 == base + timedelta(seconds=250)
-    assert max(observed_param_counts) == 500
-
-    # 251 excluded IDs -> fallback LIMIT path (never binds 2 * 251 == 502).
-    exclude_251 = [f"d-{idx:03d}" for idx in range(251)]
-    observed_param_counts.clear()
-    due_251, created_251 = await store.next_pending_wakeup(exclude_ids=exclude_251)
-    assert due_251 == base + timedelta(seconds=251)
-    assert created_251 == base + timedelta(seconds=251)
-    assert max(observed_param_counts) <= 500
-    assert observed_param_counts == [1, 1]
-
-    # 500 excluded IDs (previously bound 1000 > SQLite's 999 limit!) -> fallback path with 1 param.
-    exclude_500 = exclude_251 + [f"synthetic-{idx:03d}" for idx in range(249)]
-    assert len(exclude_500) == 500
-    observed_param_counts.clear()
-    due_500, created_500 = await store.next_pending_wakeup(exclude_ids=exclude_500)
-    assert due_500 == base + timedelta(seconds=251)
-    assert created_500 == base + timedelta(seconds=251)
-    assert max(observed_param_counts) <= 500
-    assert observed_param_counts == [1, 1]
     await close_db()

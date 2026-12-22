@@ -697,9 +697,8 @@ async def test_shutdown_webhook_backlog_drains_before_database_close(monkeypatch
     )
     outbox = SimpleNamespace(
         summarize=AsyncMock(return_value=summary),
-        list_exhausted_pending_headers=AsyncMock(return_value=[]),
         list_due_pending_headers=AsyncMock(return_value=[]),
-        next_pending_wakeup=AsyncMock(return_value=(None, None)),
+        next_pending_wakeup=AsyncMock(return_value=None),
     )
     dispatcher = HttpWebhookDispatcher(
         outbox_store=outbox,
@@ -718,7 +717,6 @@ async def test_shutdown_webhook_backlog_drains_before_database_close(monkeypatch
 
     dispatcher._process_delivery = process_delivery
     await dispatcher.startup()
-    assert dispatcher._queue is not None
     for index in range(3):
         delivery = SimpleNamespace(delivery_id=f"queued-{index}")
         dispatcher._queue.put_nowait(delivery)

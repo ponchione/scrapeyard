@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from httpx import ASGITransport, AsyncClient
@@ -412,6 +411,7 @@ async def test_migrate_persisted_secrets_skips_aesgcm_decrypt_for_active_key_row
         attempted_at=NOW,
         next_attempt_at=NOW,
         last_error="transient timeout",
+        expected_attempts=0,
     )
 
     decrypt_calls = 0
@@ -633,33 +633,6 @@ async def test_webhook_mark_last_success_only_advances_on_delivered(tmp_path):
     assert delivery is not None
     await dispatcher._process_delivery(delivery)
     assert LAST_SUCCESS.labels("webhook")._value.get() > 0.0
-
-
-async def test_webhook_acquire_client_closes_evicted_client_when_factory_fails():
-    first_client = MagicMock(spec=httpx.AsyncClient)
-    first_client.aclose = AsyncMock()
-    calls = 0
-
-    def flaky_factory() -> httpx.AsyncClient:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return first_client
-        raise RuntimeError("factory boom")
-
-    dispatcher = HttpWebhookDispatcher(
-        client_factory=flaky_factory,
-        client_cache_max_size=1,
-    )
-    client = await dispatcher._client_pool.acquire("host-a.example")
-    assert client is first_client
-    await dispatcher._client_pool.release("host-a.example", client)
-
-    with pytest.raises(RuntimeError, match="factory boom"):
-        await dispatcher._client_pool.acquire("host-b.example")
-
-    first_client.aclose.assert_awaited_once()
-    await dispatcher.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -884,29 +857,6 @@ async def test_result_store_offloads_lstat_exists_unlink_rmdir(tmp_path, monkeyp
 
     assert off_loop_checks
     assert all(off_loop_checks)
-
-
-async def test_webhook_acquire_client_closes_evicted_client_when_uniqueness_fails():
-    first_client = MagicMock(spec=httpx.AsyncClient)
-    first_client.aclose = AsyncMock()
-    second_client = MagicMock(spec=httpx.AsyncClient)
-    second_client.aclose = AsyncMock()
-    returns = iter([first_client, second_client, second_client])
-
-    dispatcher = HttpWebhookDispatcher(
-        client_factory=lambda: next(returns),
-        client_cache_max_size=2,
-    )
-    c1 = await dispatcher._client_pool.acquire("host-a.example")
-    c2 = await dispatcher._client_pool.acquire("host-b.example")
-    await dispatcher._client_pool.release("host-a.example", c1)
-
-    with pytest.raises(RuntimeError, match="distinct client"):
-        await dispatcher._client_pool.acquire("host-c.example")
-
-    first_client.aclose.assert_awaited_once()
-    await dispatcher._client_pool.release("host-b.example", c2)
-    await dispatcher.shutdown()
 
 
 async def test_readiness_probe_executor_shuts_down_and_recreates():

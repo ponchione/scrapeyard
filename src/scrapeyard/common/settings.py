@@ -119,8 +119,6 @@ class ServiceSettings(BaseSettings):
     webhook_max_delivery_age_seconds: int = Field(default=86400, ge=1, le=30 * 86400)
     webhook_dispatch_concurrency: int = Field(default=4, ge=1)
     webhook_dispatch_batch_size: int = Field(default=100, ge=1)
-    webhook_client_cache_max_size: int = Field(default=64, ge=1)
-    webhook_client_cache_idle_ttl_seconds: float = Field(default=300.0, gt=0)
     webhook_delivered_retention_days: int = Field(default=7, ge=1)
     webhook_failed_retention_days: int = Field(default=30, ge=1)
 

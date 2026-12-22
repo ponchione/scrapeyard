@@ -182,6 +182,7 @@ async def test_retry_error_is_encrypted_at_rest_and_decrypts_for_dispatch(tmp_pa
         "secret-delivery",
         attempted_at=NOW,
         next_attempt_at=NOW,
+        expected_attempts=0,
         last_error=retry_error,
     )
 
@@ -221,6 +222,7 @@ async def test_rotation_reencrypts_pending_state_then_old_key_can_be_removed(
         "secret-delivery",
         attempted_at=NOW,
         next_attempt_at=NOW,
+        expected_attempts=0,
         last_error="old-key retry error",
     )
 
@@ -338,6 +340,7 @@ async def test_second_startup_with_active_key_performs_no_row_updates(tmp_path):
         "secret-delivery",
         attempted_at=NOW,
         next_attempt_at=NOW,
+        expected_attempts=0,
         last_error="encrypted retry error",
     )
     async with get_db("jobs.db") as db:

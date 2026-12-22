@@ -904,7 +904,7 @@ async def test_real_arq_worker_finalization_creates_deterministic_intent(
     assert pool.redis is not None
     assert pool._worker is not None
     # Keep this lane focused on real arq finalization rather than external HTTP.
-    get_webhook_dispatcher()._accepting_tasks = False
+    get_webhook_dispatcher()._stopping = True
 
     response = await client.post(
         "/scrape",

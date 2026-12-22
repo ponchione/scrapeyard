@@ -1913,8 +1913,6 @@ Set limits to match host capacity:
 - `SCRAPEYARD_WEBHOOK_MAX_DELIVERY_AGE_SECONDS` (default `86400`, at most 30 days)
 - `SCRAPEYARD_WEBHOOK_DISPATCH_CONCURRENCY` (default `4`)
 - `SCRAPEYARD_WEBHOOK_DISPATCH_BATCH_SIZE` (default `100`, and no smaller than concurrency)
-- `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_MAX_SIZE` (default `64`)
-- `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_IDLE_TTL_SECONDS` (default `300`)
 - `SCRAPEYARD_WEBHOOK_DELIVERED_RETENTION_DAYS` (default `7`)
 - `SCRAPEYARD_WEBHOOK_FAILED_RETENTION_DAYS` (default `30`)
 - `SCRAPEYARD_IDEMPOTENCY_KEY_MAX_BYTES` (default `128`)
@@ -2399,8 +2397,9 @@ but before the request starts can conservatively consume an attempt.
 Delivery age comes only from persisted `created_at`, never process uptime. The
 deadline is `created_at + SCRAPEYARD_WEBHOOK_MAX_DELIVERY_AGE_SECONDS`; the
 exact boundary is closed, so `now >= deadline` becomes `age_exhausted` without
-another request. Age is checked by the coordinator, immediately before attempt
-reservation, after a retryable response, and before saving the next retry.
+another request. Age is checked immediately before attempt reservation, after a
+retryable response, and before saving the next retry. If an operator lowers
+either limit, a row already waiting for a retry fails at its next due time.
 A request that started below the boundary may still record its success or
 permanent response after the boundary, but it cannot schedule another retry.
 A next retry time at or beyond the deadline fails immediately with
@@ -2417,17 +2416,14 @@ exception strings.
 
 Each attempt resolves and validates the destination once, pins the socket URL
 to that public address, and retains the logical hostname for `Host` and TLS
-SNI. HTTP connection pools are isolated by that logical hostname, so hosts
+SNI. Each attempt opens its own connection and closes it afterwards, so hosts
 sharing one address can never reuse each other's authenticated TLS session.
 Resolver availability failures are retryable transport failures; a concrete
 private or otherwise non-public address remains a permanent safety rejection.
-Response handling streams the status and headers, then reads at most 64 KiB of
-the unused body, undecoded and discarded, so the connection can be reused; a
-longer body closes the connection. Destination-controlled response content is
-never buffered. The webhook `timeout` bounds each connect, write and read, and
-also the whole exchange: a receiver that trickles bytes fails the attempt as a
-retryable transport timeout. A status that arrived in time keeps its outcome
-even if the body is still arriving at the deadline.
+Response handling reads the status and headers, then closes the connection
+without reading the body. The webhook `timeout` bounds each connect, write and
+read, and also the whole exchange up to the end of the headers: a receiver that
+trickles bytes fails the attempt as a retryable transport timeout.
 
 For 429 and 503 only, `Retry-After` accepts either non-negative integer delta
 seconds (ASCII digits) or a future timezone-aware HTTP date. Malformed, negative, past, or
@@ -2439,7 +2435,7 @@ Raw `Retry-After` data is not logged.
 The dispatcher owns one coordinator task, exactly
 `SCRAPEYARD_WEBHOOK_DISPATCH_CONCURRENCY` worker tasks, and a queue bounded by
 `SCRAPEYARD_WEBHOOK_DISPATCH_BATCH_SIZE`. The coordinator queries only bounded
-due/exhausted batches and the next pending due/age time. A future row owns no
+due batches and the next pending due time. A future row owns no
 sleeping task. Thus asyncio task count is `concurrency + 1`, independent of
 outbox size, and simultaneous HTTP calls cannot exceed concurrency. A local
 scheduled-ID set and the durable attempt compare-and-set prevent two workers

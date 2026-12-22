@@ -32,7 +32,6 @@ def test_result_retention_settings_reject_zero(field):
         "workers_cancellation_grace_seconds",
         "workers_redis_connect_timeout_seconds",
         "run_max_duration_seconds",
-        "webhook_client_cache_idle_ttl_seconds",
         "storage_cleanup_interval_seconds",
         "storage_cleanup_cycle_max_seconds",
         "storage_cleanup_catchup_delay_seconds",

@@ -215,39 +215,18 @@ class MemoryWebhookOutboxStore:
         )
         return [self._header(d) for d in rows[:limit]]
 
-    async def list_exhausted_pending_headers(
-        self,
-        *,
-        attempts_gte: int,
-        created_at_lte: datetime,
-        limit: int,
-        exclude_ids: Collection[str] = (),
-    ) -> list[WebhookDeliveryHeader]:
-        rows = sorted(
-            (
-                d
-                for d in self._pending(exclude_ids)
-                if d.attempts >= attempts_gte or d.created_at <= created_at_lte
-            ),
-            key=lambda d: (d.created_at, d.delivery_id),
-        )
-        return [self._header(d) for d in rows[:limit]]
-
     async def next_pending_wakeup(
         self,
         *,
         exclude_ids: Collection[str] = (),
-    ) -> tuple[datetime | None, datetime | None]:
-        pending = self._pending(exclude_ids)
-        if not pending:
-            return None, None
-        return min(d.next_attempt_at for d in pending), min(d.created_at for d in pending)
+    ) -> datetime | None:
+        return min((d.next_attempt_at for d in self._pending(exclude_ids)), default=None)
 
     async def summarize(self, *, now: datetime | None = None) -> WebhookOutboxSummary:
         observed_at = now or datetime.now(timezone.utc)
         pending = self._pending()
         attempts = [d.attempts for d in pending]
-        _, oldest = await self.next_pending_wakeup()
+        oldest = min((d.created_at for d in pending), default=None)
         return WebhookOutboxSummary(
             pending=len(pending),
             delivered=sum(d.status is WebhookDeliveryStatus.delivered for d in self.deliveries.values()),
@@ -405,17 +384,30 @@ async def _wait_until(condition) -> None:
 
 
 class TestSendOnce:
-    async def test_default_client_ignores_ambient_proxy_configuration(self, monkeypatch) -> None:
+    async def test_default_client_ignores_proxies_and_sends_any_accepted_header_value(
+        self, monkeypatch
+    ) -> None:
         for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-            monkeypatch.setenv(var, "http://127.0.0.1:9999")
-        dispatcher = HttpWebhookDispatcher()
+            monkeypatch.setenv(var, "http://127.0.0.1:9")
+        received = b""
 
-        client = await dispatcher._client_pool.acquire("example.com")
-        try:
-            assert client.trust_env is False
-        finally:
-            await dispatcher._client_pool.release("example.com", client)
-            await dispatcher.shutdown(timeout=1)
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal received
+            received = await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        config = WebhookConfig(
+            url=cast(Any, "http://hooks.example.com/hook"),
+            headers={"X-Team": "Équipe", "X-Padded": " padded\t"},
+        )
+        async with _loopback_dispatcher(monkeypatch, handler) as dispatcher:
+            result = await dispatcher.send_once(config, _payload())
+
+        assert result.status is WebhookDispatchStatus.delivered
+        assert "X-Team: Équipe\r\n".encode() in received
+        assert b"X-Padded: padded\r\n" in received
 
     async def test_send_once_blocks_non_public_persisted_urls(self) -> None:
         client = _mock_client()
@@ -443,7 +435,7 @@ class TestSendOnce:
         assert request.headers["Host"] == "example.com"
         assert request.extensions["sni_hostname"] == "example.com"
 
-    async def test_send_once_reads_at_most_a_small_response_body(self) -> None:
+    async def test_send_once_does_not_read_the_response_body(self) -> None:
         stream = _EndlessResponseStream()
         response = httpx.Response(
             503,
@@ -457,10 +449,12 @@ class TestSendOnce:
 
         assert result.status is WebhookDispatchStatus.retryable_failed
         assert result.retry_after_seconds == 2
-        assert 0 < stream.bytes_read <= 80 * 1024
+        assert stream.bytes_read == 0
         assert stream.closed is True
 
-    async def test_send_once_reuses_connections_to_the_same_receiver(self, monkeypatch) -> None:
+    async def test_send_once_never_reuses_a_connection(self, monkeypatch) -> None:
+        """Hosts that share an address must not share a verified TLS session."""
+
         connections = 0
 
         async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -483,7 +477,7 @@ class TestSendOnce:
             results = [await dispatcher.send_once(config, _payload()) for _ in range(5)]
 
         assert {result.status for result in results} == {WebhookDispatchStatus.delivered}
-        assert connections == 1
+        assert connections == 5
 
     async def test_send_once_times_out_a_trickling_receiver_at_the_total_timeout(
         self, monkeypatch
@@ -522,97 +516,6 @@ class TestSendOnce:
         assert result.retry_after_seconds == 7
         assert elapsed < 2
 
-    async def test_send_once_isolates_clients_by_logical_tls_hostname(self) -> None:
-        first_client = _mock_client()
-        second_client = _mock_client(side_effect=httpx.ConnectError("certificate mismatch"))
-        clients = iter((first_client, second_client))
-        dispatcher = HttpWebhookDispatcher(client_factory=lambda: next(clients))
-
-        first = await dispatcher.send_once(_webhook_config("https://first.example.com/hook"), {})
-        second = await dispatcher.send_once(_webhook_config("https://second.example.com/hook"), {})
-
-        assert first.status is WebhookDispatchStatus.delivered
-        assert second.status is WebhookDispatchStatus.retryable_failed
-        first_client.send.assert_awaited_once()
-        second_client.send.assert_awaited_once()
-        assert set(dispatcher._client_pool._clients) == {"first.example.com", "second.example.com"}
-
-    async def test_hostname_client_cache_is_bounded_and_closes_lru_entries(self) -> None:
-        clients: list[AsyncMock] = []
-
-        def make_client() -> AsyncMock:
-            client = _mock_client()
-            clients.append(client)
-            return client
-
-        dispatcher = HttpWebhookDispatcher(
-            client_factory=make_client, client_cache_max_size=3, client_cache_idle_ttl_seconds=60
-        )
-
-        for index in range(12):
-            result = await dispatcher.send_once(
-                _webhook_config(f"https://host-{index}.example.com/hook"), {}
-            )
-            assert result.status is WebhookDispatchStatus.delivered
-            assert len(dispatcher._client_pool._clients) <= 3
-
-        assert len(clients) == 12
-        assert all(client.aclose.await_count == 1 for client in clients[:-3])
-        assert all(client.aclose.await_count == 0 for client in clients[-3:])
-        await dispatcher.shutdown()
-        assert all(client.aclose.await_count == 1 for client in clients)
-
-    async def test_capacity_wait_does_not_evict_an_in_flight_client(self) -> None:
-        first_started = asyncio.Event()
-        release_first = asyncio.Event()
-        clients: list[AsyncMock] = []
-
-        async def hold_request(*_args, **_kwargs):
-            first_started.set()
-            await release_first.wait()
-            return _response()
-
-        def make_client() -> AsyncMock:
-            client = _mock_client(side_effect=hold_request) if not clients else _mock_client()
-            clients.append(client)
-            return client
-
-        dispatcher = HttpWebhookDispatcher(
-            client_factory=make_client, client_cache_max_size=1, client_cache_idle_ttl_seconds=60
-        )
-        first = asyncio.create_task(
-            dispatcher.send_once(_webhook_config("https://first.example.com/hook"), {})
-        )
-        await asyncio.wait_for(first_started.wait(), timeout=1)
-        second = asyncio.create_task(
-            dispatcher.send_once(_webhook_config("https://second.example.com/hook"), {})
-        )
-        await asyncio.sleep(0)
-
-        assert len(clients) == 1
-        assert clients[0].aclose.await_count == 0
-        assert not second.done()
-
-        release_first.set()
-        first_result, second_result = await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
-        assert first_result.status is WebhookDispatchStatus.delivered
-        assert second_result.status is WebhookDispatchStatus.delivered
-        assert clients[0].aclose.await_count == 1
-        await dispatcher.shutdown()
-
-    async def test_idle_hostname_client_expires_and_closes_promptly(self) -> None:
-        client = _mock_client()
-        dispatcher = HttpWebhookDispatcher(
-            client_factory=lambda: client,
-            client_cache_max_size=2,
-            client_cache_idle_ttl_seconds=0.01,
-        )
-
-        await dispatcher.send_once(_webhook_config(), {})
-        await _wait_until(lambda: len(dispatcher._client_pool._clients) == 0)
-
-        client.aclose.assert_awaited_once_with()
-
     async def test_send_once_treats_dns_availability_failure_as_retryable(self, monkeypatch) -> None:
         def _temporary_resolution_failure(_url: str) -> ResolvedPublicURL:
             raise URLResolutionError("temporary resolver failure")
@@ -620,15 +523,15 @@ class TestSendOnce:
         monkeypatch.setattr(
             "scrapeyard.webhook.dispatcher.resolve_public_url", _temporary_resolution_failure
         )
-        client_factory = AsyncMock()
-        dispatcher = HttpWebhookDispatcher(client_factory=client_factory)
+        client = _mock_client()
+        dispatcher = HttpWebhookDispatcher(client_factory=lambda: client)
 
         result = await dispatcher.send_once(_webhook_config(), {})
 
         assert result.status is WebhookDispatchStatus.retryable_failed
         assert result.reason_code is not None
         assert result.reason_code.value == "transport_failure"
-        client_factory.assert_not_called()
+        client.send.assert_not_awaited()
 
 
 class TestBackoffDelay:
@@ -1084,37 +987,6 @@ class TestBoundedCoordinator:
         assert len(dispatcher._scheduled_ids) == 0
         await dispatcher.shutdown(timeout=1)
 
-    async def test_coordinator_wakes_at_age_deadline_before_future_due_time(
-        self, monkeypatch
-    ) -> None:
-        clock = [FIXED_NOW]
-        monkeypatch.setattr("scrapeyard.webhook.dispatcher.utc_now", lambda: clock[0])
-        outbox = MemoryWebhookOutboxStore()
-        await _enqueue_memory_delivery(
-            outbox,
-            delivery_id="age-wakeup",
-            created_at=FIXED_NOW,
-            next_attempt_at=FIXED_NOW + timedelta(hours=1),
-        )
-        client = _mock_client()
-        dispatcher = HttpWebhookDispatcher(
-            client_factory=lambda: client,
-            outbox_store=outbox,
-            max_delivery_age_seconds=10,
-            dispatch_concurrency=1,
-            dispatch_batch_size=1,
-        )
-
-        await dispatcher.startup()
-        await asyncio.sleep(0.02)
-        clock[0] = FIXED_NOW + timedelta(seconds=10)
-        dispatcher._wake_event.set()
-        await _wait_until(lambda: outbox.deliveries["age-wakeup"].status is WebhookDeliveryStatus.failed)
-        await dispatcher.shutdown(timeout=1)
-
-        client.send.assert_not_awaited()
-        assert outbox.deliveries["age-wakeup"].failure_reason is WebhookFailureReason.age_exhausted
-
     async def test_startup_due_queries_use_configured_batch_limit(self) -> None:
         class RecordingStore(MemoryWebhookOutboxStore):
             def __init__(self) -> None:
@@ -1146,9 +1018,8 @@ class TestBoundedCoordinator:
     async def test_coordinator_clamps_past_due_idle_wakeup_to_nonzero_delay(self) -> None:
         outbox = MemoryWebhookOutboxStore()
         now = datetime.now(timezone.utc)
-        outbox.list_exhausted_pending_headers = AsyncMock(return_value=[])
         outbox.list_due_pending_headers = AsyncMock(return_value=[])
-        outbox.next_pending_wakeup = AsyncMock(return_value=(now - timedelta(seconds=1), None))
+        outbox.next_pending_wakeup = AsyncMock(return_value=now - timedelta(seconds=1))
         dispatcher = HttpWebhookDispatcher(
             outbox_store=outbox, dispatch_concurrency=1, dispatch_batch_size=1
         )
@@ -1282,16 +1153,14 @@ class TestBoundedCoordinator:
         await _enqueue_memory_delivery(
             outbox, delivery_id="stubborn-shutdown", created_at=datetime.now(timezone.utc)
         )
-        cached_client = AsyncMock()
+        client = _mock_client()
         dispatcher = HttpWebhookDispatcher(
-            client_factory=lambda: cached_client,
+            client_factory=lambda: client,
             outbox_store=outbox,
             dispatch_concurrency=1,
             dispatch_batch_size=1,
-            client_cache_idle_ttl_seconds=3600,
         )
-        leased_client = await dispatcher._client_pool.acquire("hooks.example.com")
-        await dispatcher._client_pool.release("hooks.example.com", leased_client)
+        await dispatcher.send_once(_webhook_config(), {})
         started, release = asyncio.Event(), asyncio.Event()
 
         async def _stubborn_send(*_args, **_kwargs):
@@ -1308,11 +1177,9 @@ class TestBoundedCoordinator:
 
         assert not worker.done()
         assert dispatcher._worker_tasks == [worker]
-        assert worker in dispatcher._tasks
         assert len(dispatcher._scheduled_ids) == 1
         assert dispatcher.shutdown_pending is True
-        assert len(dispatcher._client_pool._clients) == 1
-        cached_client.aclose.assert_not_awaited()
+        client.aclose.assert_not_awaited()
         with pytest.raises(RuntimeError, match="previous shutdown"):
             await dispatcher.startup()
 
@@ -1322,34 +1189,53 @@ class TestBoundedCoordinator:
 
         await dispatcher.startup()
         await dispatcher.shutdown(timeout=1)
-        cached_client.aclose.assert_awaited_once_with()
+        client.aclose.assert_awaited_once_with()
         assert dispatcher.shutdown_pending is False
 
-    async def test_shutdown_tracks_cancellation_resistant_http_client_close(self) -> None:
-        close_started, release = asyncio.Event(), asyncio.Event()
-        async def resistant_close() -> None:
-            await _wait_ignoring_cancellation(close_started, release)
+    async def test_shutdown_with_an_unanswered_webhook_ends_cleanly_within_its_grace(
+        self, monkeypatch
+    ) -> None:
+        """Cancelled attempts need time to close, or shutdown skips closing the stores."""
 
-        client = AsyncMock()
-        client.aclose.side_effect = resistant_close
-        dispatcher = HttpWebhookDispatcher(
-            client_factory=lambda: client, client_cache_idle_ttl_seconds=3600
+        outbox = MemoryWebhookOutboxStore()
+        await _enqueue_memory_delivery(
+            outbox,
+            delivery_id="unanswered",
+            created_at=datetime.now(timezone.utc),
+            url="http://hooks.example.com/hook",
         )
-        leased_client = await dispatcher._client_pool.acquire("hooks.example.com")
-        await dispatcher._client_pool.release("hooks.example.com", leased_client)
+        received = asyncio.Event()
 
-        with pytest.raises(asyncio.TimeoutError, match="http_client"):
-            await dispatcher.shutdown(timeout=0.005)
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await _read_webhook_request(reader)
+            received.set()
+            await reader.read()
+            writer.close()
 
-        assert close_started.is_set()
-        assert dispatcher.shutdown_pending is True
-        close_task = dispatcher._client_pool._close_task
-        assert close_task is not None and not close_task.done()
+        async with _loopback_dispatcher(monkeypatch, handler) as dispatcher:
+            dispatcher._outbox_store = outbox
+            await dispatcher.startup()
+            await asyncio.wait_for(received.wait(), timeout=2)
+            await dispatcher.shutdown(timeout=0.4)
+            assert dispatcher.shutdown_pending is False
 
-        release.set()
-        await _wait_until(close_task.done)
-        await dispatcher.shutdown(timeout=1)
-        assert dispatcher.shutdown_pending is False
+        assert outbox.deliveries["unanswered"].status is WebhookDeliveryStatus.pending
+
+    async def test_delivered_webhook_is_not_resent_in_a_loop_while_the_store_fails(self) -> None:
+        outbox = MemoryWebhookOutboxStore()
+        await _enqueue_memory_delivery(
+            outbox, delivery_id="full-disk", created_at=datetime.now(timezone.utc)
+        )
+        outbox.mark_delivered = AsyncMock(side_effect=OSError("database or disk is full"))
+        client = _mock_client()
+        dispatcher = HttpWebhookDispatcher(client_factory=lambda: client, outbox_store=outbox)
+
+        await dispatcher.startup()
+        await _wait_until(lambda: outbox.mark_delivered.await_count == 1)
+        await asyncio.sleep(0.2)
+        await dispatcher.shutdown(timeout=0.1)
+
+        assert client.send.await_count == 1
 
     async def test_coordinator_store_failure_recovers(self, caplog) -> None:
         class FlakyStore(MemoryWebhookOutboxStore):
@@ -1357,11 +1243,11 @@ class TestBoundedCoordinator:
                 super().__init__()
                 self.failed_once = False
 
-            async def list_exhausted_pending_headers(self, **kwargs):
+            async def list_due_pending_headers(self, **kwargs):
                 if not self.failed_once:
                     self.failed_once = True
                     raise RuntimeError("sensitive database detail")
-                return await super().list_exhausted_pending_headers(**kwargs)
+                return await super().list_due_pending_headers(**kwargs)
 
         outbox = FlakyStore()
         await _enqueue_memory_delivery(outbox, delivery_id="recovery", created_at=datetime.now(timezone.utc))

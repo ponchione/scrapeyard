@@ -170,13 +170,14 @@ async def test_final_deletion_removes_terminal_delivery_run_and_parent(
     outbox = SQLiteWebhookOutboxStore()
     await seed_webhook_delivery(_delivery(), now=NOW)
     if terminal_kind == "delivered":
-        await outbox.mark_delivered("delivery-1", delivered_at=NOW)
+        await outbox.mark_delivered("delivery-1", delivered_at=NOW, expected_attempts=0)
     else:
         await outbox.mark_failed(
             "delivery-1",
             failed_at=NOW,
             reason=WebhookFailureReason.non_retryable_failure,
             last_error="failure",
+            expected_attempts=0,
         )
         if terminal_kind == "scrubbed":
             await outbox.scrub_terminal_deliveries(
