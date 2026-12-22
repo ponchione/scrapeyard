@@ -319,7 +319,7 @@ async def test_access_interstitial_stops_before_following_pagination(monkeypatch
 
     requested = []
 
-    async def fetch(_fetcher, url, *_args, **_kwargs):
+    async def fetch(_context, _session, url, *_args):
         requested.append(url)
         page_number = len(requested)
         text = ('<title>Verify you are human</title><h1>Security check</h1>'

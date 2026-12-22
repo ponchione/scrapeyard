@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import math
 import re
 import ssl
 from collections.abc import Iterator, Mapping
-from contextlib import AsyncExitStack
 from functools import cache
-from http.cookiejar import CookieJar, DefaultCookiePolicy
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any
 
 import httpx
@@ -88,79 +88,19 @@ class BasicSession:
             await client.aclose()
 
 
-def _set_header_case_insensitive(
-    headers: dict[str, str],
-    name: str,
-    value: str,
-) -> None:
-    """Set *name* to *value* while removing any case-variant duplicate keys."""
-    target_lower = name.lower()
-    existing = [key for key in headers if key.lower() == target_lower]
-    if not existing or existing == [name]:
+def _request_headers(url: str, supplied: Mapping[str, str]) -> httpx.Headers:
+    """Return a browser's headers for a top-level visit to *url* from a search."""
+    headers = httpx.Headers(supplied)
+    for name, value in generate_headers(browser_mode=False).items():
         headers[name] = value
-        return
-    updated: dict[str, str] = {}
-    placed = False
-    for key, current_value in headers.items():
-        if key.lower() == target_lower:
-            if not placed:
-                updated[name] = value
-                placed = True
-        else:
-            updated[key] = current_value
-    headers.clear()
-    headers.update(updated)
-
-
-def _normalize_sec_fetch_headers(
-    headers: dict[str, str],
-    *,
-    supplied_names: set[str],
-) -> None:
-    """Replace browserforge's rotated Sec-Fetch-* values unless caller-supplied."""
-    has_referer = any(
-        name.lower() == "referer" and bool(value.strip())
-        for name, value in headers.items()
-    )
-    normalized = {
-        "Sec-Fetch-Site": "cross-site" if has_referer else "none",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-User": "?1",
-        "Sec-Fetch-Dest": "document",
-    }
-    for name, value in normalized.items():
-        if name.lower() not in supplied_names:
-            _set_header_case_insensitive(headers, name, value)
-
-
-def _request_headers(url: str, supplied: object, *, stealthy: bool) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if isinstance(supplied, Mapping):
-        for name, value in supplied.items():
-            _set_header_case_insensitive(headers, str(name), str(value))
-    supplied_names = {name.lower() for name in headers}
-    if stealthy:
-        generated = generate_headers(browser_mode=False)
-        generated_names: set[str] = set()
-        for name, value in generated.items():
-            key = str(name)
-            lower_key = key.lower()
-            if lower_key not in supplied_names and lower_key not in generated_names:
-                headers[key] = str(value)
-                generated_names.add(lower_key)
-        if "referer" not in supplied_names:
-            referer = generate_convincing_referer(url)
-            if referer:
-                headers["referer"] = str(referer)
-        _normalize_sec_fetch_headers(headers, supplied_names=supplied_names)
-    elif "user-agent" not in supplied_names:
-        generated = generate_headers(browser_mode=False)
-        user_agent = next(
-            (value for name, value in generated.items() if str(name).lower() == "user-agent"),
-            None,
-        )
-        if user_agent is not None:
-            headers["User-Agent"] = str(user_agent)
+    referer = generate_convincing_referer(url)
+    if referer:
+        headers["referer"] = referer
+    # browserforge rotates these values among the names.
+    headers["Sec-Fetch-Site"] = "cross-site" if referer else "none"
+    headers["Sec-Fetch-Mode"] = "navigate"
+    headers["Sec-Fetch-User"] = "?1"
+    headers["Sec-Fetch-Dest"] = "document"
     return headers
 
 
@@ -211,123 +151,44 @@ def _parsed_response(body: bytes, encoding: str | None, response_kwargs: dict[st
     return Response(text=text, body=b"", encoding="", **response_kwargs)
 
 
-def _has_strict_cookie_policy(cookie_jar: httpx.Cookies) -> bool:
-    policy = getattr(cookie_jar.jar, "_policy", None)
-    return (
-        isinstance(policy, DefaultCookiePolicy)
-        and (policy.strict_ns_domain & DefaultCookiePolicy.DomainStrict)
-        == DefaultCookiePolicy.DomainStrict
-    )
-
-
-def _apply_cookie_jar(
-    cookie_jar: httpx.Cookies,
-    logical_url: str,
-    headers: dict[str, str],
-) -> httpx.Request:
-    """Apply RFC cookie matching against the logical URL, not a pinned IP."""
-
-    logical_request = httpx.Request("GET", logical_url)
-    if not cookie_jar.jar or any(name.lower() == "cookie" for name in headers):
-        return logical_request
-    if _has_strict_cookie_policy(cookie_jar):
-        target_jar = cookie_jar
-    else:
-        strict_jar = CookieJar(
-            policy=DefaultCookiePolicy(
-                strict_ns_domain=DefaultCookiePolicy.DomainStrict,
-            )
-        )
-        for cookie in cookie_jar.jar:
-            strict_jar.set_cookie(cookie)
-        target_jar = httpx.Cookies(strict_jar)
-    target_jar.set_cookie_header(logical_request)
-    cookie_header = logical_request.headers.get("cookie")
-    if cookie_header is not None:
-        headers["Cookie"] = cookie_header
-    return logical_request
-
-
-def _response_cookie_metadata(cookies: httpx.Cookies) -> dict[str, str]:
-    """Return non-throwing Scrapling metadata for a possibly duplicate jar.
-
-    Cookie routing retains the full domain/path-aware jar.  Scrapling's
-    name-only metadata mapping uses the last value in jar order when response
-    cookies repeat a name at different paths or domains.  Valueless cookies
-    remain in the routing jar and are represented as empty strings in metadata.
-    """
-
-    return {cookie.name: cookie.value or "" for cookie in cookies.jar}
-
-
 async def fetch_streaming_response(
-    fetcher_cls: Any,
+    session: BasicSession,
     url: str,
     call_kwargs: dict[str, Any],
     *,
+    logical_url: str | None = None,
     budget: RunBudget | None,
-) -> Any:
+) -> Response:
     """Stream one response and close it at the byte or monotonic run limit.
 
-    ``timeout`` bounds each connect, write and read as before, and also the
+    *url* may name a pinned address: the headers and cookies are those of
+    *logical_url*. ``timeout`` bounds each connect, write and read, and also the
     whole request through the last body byte, so a server that trickles bytes
     cannot hold the fetch until the run deadline.
     """
 
-    kwargs = dict(call_kwargs)
-    proxy = kwargs.pop("proxy", None)
-    kwargs.pop("retries", None)
-    timeout = kwargs.pop("timeout", 10)
-    total_timeout = float(timeout) if isinstance(timeout, int | float) else None
-    follow_redirects = bool(kwargs.pop("follow_redirects", False))
-    stealthy = bool(kwargs.pop("stealthy_headers", True))
-    custom_config = kwargs.pop("custom_config", None) or {}
-    if not isinstance(custom_config, dict):
-        raise ValueError("Custom parser config must be a mapping")
-    extensions = kwargs.pop("extensions", None)
-    header_url = str(kwargs.pop("header_url", url))
-    headers = _request_headers(
-        header_url,
-        kwargs.pop("headers", None),
-        stealthy=stealthy,
-    )
-    cookie_jar = kwargs.pop("cookie_jar", None)
-    cookie_url = str(kwargs.pop("cookie_url", url))
-    if cookie_jar is not None and not isinstance(cookie_jar, httpx.Cookies):
-        raise TypeError("cookie_jar must be an httpx.Cookies instance")
-    logical_request = (
-        _apply_cookie_jar(cookie_jar, cookie_url, headers)
-        if cookie_jar is not None
-        else None
-    )
-    parser_arguments = {
-        **(Fetcher if isinstance(fetcher_cls, BasicSession) else fetcher_cls)._generate_parser_arguments(),
-        **custom_config,
-    }
+    logical_url = logical_url or url
+    timeout = float(call_kwargs["timeout"])
+    headers = _request_headers(logical_url, call_kwargs.get("headers") or {})
+    # Match cookies against the logical URL, not a pinned IP.
+    logical_request = httpx.Request("GET", logical_url)
+    session.cookies.set_cookie_header(logical_request)
+    if "cookie" in logical_request.headers:
+        headers["Cookie"] = logical_request.headers["cookie"]
 
-    async def _request() -> Any:
-        async with AsyncExitStack() as stack:
-            session = fetcher_cls if isinstance(fetcher_cls, BasicSession) else BasicSession()
-            if session is not fetcher_cls:
-                stack.push_async_callback(session.aclose)
-            client = await session.client(url, header_url, proxy)
-            response = await stack.enter_async_context(client.stream(
-                "GET",
-                url,
-                headers=headers,
-                follow_redirects=follow_redirects,
-                timeout=timeout,
-                extensions=extensions,
-                **kwargs,
+    async def _request() -> tuple[bytes, str | None, dict[str, Any], int]:
+        client = await session.client(url, logical_url, call_kwargs.get("proxy"))
+        async with client.stream(
+            "GET",
+            url,
+            headers=headers,
+            follow_redirects=False,
+            timeout=timeout,
+            extensions=call_kwargs.get("extensions"),
+        ) as response:
+            session.cookies.extract_cookies(httpx.Response(
+                response.status_code, headers=response.headers, request=logical_request,
             ))
-            logical_response: httpx.Response | None = None
-            if cookie_jar is not None and logical_request is not None:
-                logical_response = httpx.Response(
-                    response.status_code,
-                    headers=response.headers,
-                    request=logical_request,
-                )
-                cookie_jar.extract_cookies(logical_response)
             if budget is not None:
                 declared = _declared_content_length(response)
                 if declared is not None:
@@ -350,72 +211,49 @@ async def fetch_streaming_response(
             async for chunk in response.aiter_raw(chunk_size=_STREAM_CHUNK_BYTES):
                 await keep(decoder.decode(chunk))
             await keep(decoder.flush())
-            body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
-            chunks.clear()
-            downloaded = (
-                body,
+            return (
+                b"".join(chunks),
                 response.charset_encoding,
                 {
                     "url": str(response.url),
                     "status": response.status_code,
                     "reason": response.reason_phrase,
-                    "cookies": _response_cookie_metadata(
-                        (logical_response if logical_response is not None else response).cookies
-                    ),
+                    "cookies": {},
                     "headers": dict(response.headers),
                     "request_headers": dict(response.request.headers),
-                    "method": response.request.method,
-                    "history": [],
-                    **parser_arguments,
+                    **Fetcher._generate_parser_arguments(),
+                    **(call_kwargs.get("custom_config") or {}),
                 },
                 response.num_bytes_downloaded,
             )
-            return downloaded
 
-    async def _parse(downloaded: tuple[bytes, str | None, dict[str, Any], int]) -> Any:
-        # Decoding and parsing take about 14 ms per MiB, so they run on the
-        # run's threads: on the event loop a 20 MiB page held every other run,
-        # and the API, for a third of a second. Outside the request's own
-        # timeout, which ends at the last body byte: a page that has arrived
-        # is not refetched because the threads were busy.
-        body_bytes, encoding, response_kwargs, received = downloaded
-        result = await run_thread_work(
-            _parsed_response, body_bytes, encoding, response_kwargs, run_budget=budget,
-        )
-        setattr(result, RECEIVED_BYTES_ATTRIBUTE, received)
-        return result
-
-    if budget is None and total_timeout is None:
-        return await _parse(await _request())
-    task: asyncio.Task[Any] | None = None
-    run_remaining: float | None = None
+    run_remaining = math.inf
+    if budget is not None:
+        budget.check_deadline()
+        run_remaining = budget.remaining_seconds
+    task = asyncio.create_task(_request())
     try:
-        if budget is not None:
-            budget.check_deadline()
-            run_remaining = budget.remaining_seconds
-        # A request limit equal to the run's remaining time (the scraper caps it
-        # there) still ends as the run's duration failure.
-        request_limit_first = total_timeout is not None and (
-            run_remaining is None or total_timeout < run_remaining
-        )
-        task = asyncio.create_task(_request())
-        done, _pending = await asyncio.wait(
-            {task},
-            timeout=total_timeout if request_limit_first else run_remaining,
-        )
-    except BaseException:
-        if task is not None and not task.done():
+        done, _pending = await asyncio.wait({task}, timeout=min(timeout, run_remaining))
+    finally:
+        if not task.done():
             task.cancel()
             await await_cleanup(asyncio.gather(task, return_exceptions=True))
-        raise
-    assert task is not None
-    if task in done:
-        return await _parse(task.result())
-    task.cancel()
-    await await_cleanup(asyncio.gather(task, return_exceptions=True))
-    if not request_limit_first:
-        assert budget is not None
-        budget.exhaust_duration()
-    raise httpx.TimeoutException(
-        f"Basic fetch did not finish within its {total_timeout:g} s total timeout"
+    if not done:
+        # A request limit equal to the run's remaining time (the scraper caps it
+        # there) still ends as the run's duration failure.
+        if budget is not None and timeout >= run_remaining:
+            budget.exhaust_duration()
+        raise httpx.TimeoutException(
+            f"Basic fetch did not finish within its {timeout:g} s total timeout"
+        )
+    body, encoding, response_kwargs, received = task.result()
+    # Decoding and parsing take about 14 ms per MiB, so they run on the run's
+    # threads: on the event loop a 20 MiB page held every other run, and the
+    # API, for a third of a second. Outside the request's own timeout, which
+    # ends at the last body byte: a page that has arrived is not refetched
+    # because the threads were busy.
+    result = await run_thread_work(
+        _parsed_response, body, encoding, response_kwargs, run_budget=budget,
     )
+    setattr(result, RECEIVED_BYTES_ATTRIBUTE, received)
+    return result

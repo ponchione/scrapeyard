@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-import httpx
 from scrapling import Fetcher, PlayWrightFetcher, StealthyFetcher
 from scrapling.engines.toolbelt.custom import StatusText
 
@@ -82,7 +81,6 @@ from scrapeyard.engine.selectors import (
     extract_selector_value_strict,
     extract_selectors_strict,
     is_adaptive_scope,
-    precompute_selector_key_sizes,
     select_items_strict,
 )
 from scrapeyard.engine.url_guard import (
@@ -111,17 +109,50 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ScrapeContext:
-    fetcher_cls: Any
+    """What every page fetch and extraction of one target shares."""
+
+    target: TargetConfig
+    session: BasicSession | BrowserSession
     retry_handler: RetryHandler
     retryable_status: set[int]
-    adaptive_dir: str
+    # Scrapling parser options for adaptive matching; empty when it is off.
+    adaptive_config: dict[str, Any]
+    proxy_url: str | None
+    artifacts_dir: str | None
     budget: RunBudget | None
     cancellation_guard: CancellationCheckpoint | None
-    response_observer: Callable[[], None] | None
+    # Called, possibly more than once, when the site has answered.
+    response_observer: Callable[[], None]
     rate_limiter: DomainRateLimiter | None
     domain_rate_limit: float
     transform_cache: TransformCache = field(default_factory=dict)
     xpath_cache: XPathCache = field(default_factory=dict)
+
+    async def acquire_rate_limit(self, url: str) -> None:
+        """Throttle one top-level network attempt at its actual request boundary."""
+        if self.rate_limiter is None:
+            return
+        await cancellation_checkpoint(self.cancellation_guard, "before_rate_limit_wait")
+        acquire = self.rate_limiter.acquire(url_host_label(url), self.domain_rate_limit)
+        if self.budget is None:
+            await acquire
+        else:
+            await self.budget.wait_for(acquire)
+        await cancellation_checkpoint(self.cancellation_guard, "after_rate_limit_wait")
+
+
+class _RecordBytes:
+    """Reserve one record's result bytes, and count what it has reserved."""
+
+    __slots__ = ("_budget", "reserved")
+
+    def __init__(self, budget: RunBudget) -> None:
+        self._budget = budget
+        self.reserved = 0
+
+    def __call__(self, amount: int) -> None:
+        self._budget.reserve_estimated_result_bytes(amount)
+        self.reserved += amount
 
 
 def _extract_page_data(
@@ -150,107 +181,38 @@ def _extract_page_data(
     if budget is not None:
         budget.reserve_extracted_records(len(items))
 
-    serialized_key_sizes = (
-        precompute_selector_key_sizes(target.selectors)
-        if budget is not None and items
-        else None
-    )
-    if target.item_selector is not None and items and is_adaptive_scope(page):
-        extracted: list[tuple[dict[str, Any], int]] = []
-        unmatched_fields = set(target.selectors)
-        for element in items:
-            reserved_bytes = 0
-
-            def reserve_direct_bytes(amount: int) -> None:
-                nonlocal reserved_bytes
-                if budget is not None:
-                    budget.reserve_estimated_result_bytes(amount)
-                    reserved_bytes += amount
-
-            item_data = extract_selectors_strict(
-                element,
-                target.selectors,
-                reserve_output_bytes=reserve_direct_bytes if budget is not None else None,
-                transform_cache=resolved_transform_cache,
-                xpath_cache=resolved_xpath_cache,
-                serialized_key_sizes=serialized_key_sizes,
-                adaptive_save=True,
-                adaptive_relocate=False,
-            )
-            if unmatched_fields:
-                unmatched_fields = {
-                    name for name in unmatched_fields if item_data.get(name) is None
-                }
-            extracted.append((item_data, reserved_bytes))
-
-        if unmatched_fields:
-            relocate_selectors = {
-                name: selector
-                for name, selector in target.selectors.items()
-                if name in unmatched_fields
-            }
-            for index, (element, (item_data, reserved_bytes)) in enumerate(
-                zip(items, extracted, strict=True)
-            ):
-                relocated_reserved = reserved_bytes
-
-                def reserve_relocated_bytes(amount: int) -> None:
-                    nonlocal relocated_reserved
-                    if budget is not None:
-                        budget.reserve_estimated_result_bytes(amount)
-                        relocated_reserved += amount
-
-                for name, selector in relocate_selectors.items():
-                    item_data[name] = extract_selector_value_strict(
-                        element,
-                        selector,
-                        field_name=name,
-                        reserve_output_bytes=(
-                            reserve_relocated_bytes if budget is not None else None
-                        ),
-                        transform_cache=resolved_transform_cache,
-                        xpath_cache=resolved_xpath_cache,
-                        adaptive_save=False,
-                        adaptive_relocate=True,
-                    )
-                extracted[index] = (item_data, relocated_reserved)
-
-        data: list[dict[str, Any]] = []
-        for element, (item_data, reserved_bytes) in zip(items, extracted, strict=True):
-            enrich_item_detection(
-                item_data,
-                element,
-                target.map_detection,
-                target.stock_detection,
-                budget=budget,
-                xpath_cache=resolved_xpath_cache,
-            )
-            if budget is not None:
-                finalized_size = compact_json_size(item_data)
-                budget.reserve_estimated_result_bytes(
-                    max(0, finalized_size - reserved_bytes) + 1
-                )
-            data.append(item_data)
-        return data
-
-    data = []
+    # Relocating a field takes a page-wide search. With an item selector, a field
+    # some items lack is normal: search only for fields that no item has.
+    relocate_missing = target.item_selector is not None and is_adaptive_scope(page)
+    extracted: list[tuple[Any, dict[str, Any], _RecordBytes | None]] = []
     for element in items:
-        reserved_bytes = 0
-
-        def reserve_output_bytes(amount: int) -> None:
-            nonlocal reserved_bytes
-            if budget is not None:
-                budget.reserve_estimated_result_bytes(amount)
-                reserved_bytes += amount
-
+        record_bytes = None if budget is None else _RecordBytes(budget)
         item_data = extract_selectors_strict(
             element,
             target.selectors,
-            reserve_output_bytes=reserve_output_bytes if budget is not None else None,
+            reserve_output_bytes=record_bytes,
             transform_cache=resolved_transform_cache,
             xpath_cache=resolved_xpath_cache,
-            serialized_key_sizes=serialized_key_sizes,
+            adaptive_relocate=not relocate_missing,
         )
+        extracted.append((element, item_data, record_bytes))
+
+    if relocate_missing:
+        for name, selector in target.selectors.items():
+            if any(item_data[name] is not None for _, item_data, _ in extracted):
+                continue
+            for element, item_data, record_bytes in extracted:
+                item_data[name] = extract_selector_value_strict(
+                    element,
+                    selector,
+                    field_name=name,
+                    reserve_output_bytes=record_bytes,
+                    transform_cache=resolved_transform_cache,
+                    xpath_cache=resolved_xpath_cache,
+                    adaptive_save=False,
+                )
+
+    for element, item_data, record_bytes in extracted:
         enrich_item_detection(
             item_data,
             element,
@@ -259,27 +221,17 @@ def _extract_page_data(
             budget=budget,
             xpath_cache=resolved_xpath_cache,
         )
-        if budget is not None:
-            finalized_size = compact_json_size(item_data)
-            # One conservative byte covers the record's array separator.
-            # Selector extraction already reserved the base dictionary, so
-            # only reserve enrichment growth beyond that representation.
+        if budget is not None and record_bytes is not None:
+            # Selector extraction already reserved the base dictionary, so only
+            # reserve what enrichment added, and the record's array separator.
             budget.reserve_estimated_result_bytes(
-                max(0, finalized_size - reserved_bytes) + 1
+                max(0, compact_json_size(item_data) - record_bytes.reserved) + 1
             )
-        data.append(item_data)
-    return data
+    return [item_data for _, item_data, _ in extracted]
 
 
-def _adaptive_fetch_kwargs(
-    target: TargetConfig,
-    *,
-    adaptive: bool,
-    adaptive_dir: str,
-) -> dict[str, Any]:
-    """Return parser kwargs for Scrapling adaptive matching."""
-    if not adaptive:
-        return {}
+def _adaptive_config(target: TargetConfig, adaptive_dir: str) -> dict[str, Any]:
+    """Return Scrapling parser options for adaptive matching."""
     scheme = urlsplit(target.url).scheme or "https"
     adaptive_domain = (
         target.adaptive_domain.strip().lower()
@@ -287,12 +239,10 @@ def _adaptive_fetch_kwargs(
         else url_host_label(target.url)
     )
     return {
-        "custom_config": {
-            "auto_match": True,
-            "storage_args": {
-                "storage_file": str(Path(adaptive_dir) / "scrapling.db"),
-                "url": f"{scheme}://{adaptive_domain}/",
-            },
+        "auto_match": True,
+        "storage_args": {
+            "storage_file": str(Path(adaptive_dir) / "scrapling.db"),
+            "url": f"{scheme}://{adaptive_domain}/",
         },
     }
 
@@ -311,76 +261,49 @@ def _response_header(response: Any, name: str) -> str | None:
 
 
 async def _fetch_basic_with_safe_redirects(
-    fetcher_cls: Any,
+    context: ScrapeContext,
+    session: BasicSession,
     url: str,
     call_kwargs: dict[str, Any],
     debug: dict[str, Any],
-    *,
-    require_resolved_dns: bool = False,
-    budget: RunBudget | None = None,
-    cancellation_guard: CancellationCheckpoint | None = None,
-    response_observer: Callable[[], None] | None = None,
-    rate_limiter: DomainRateLimiter | None = None,
-    domain_rate_limit: float = 0,
-    site: str | None = None,
 ) -> Any:
     """Follow basic-fetch redirects only after validating each destination."""
+    budget = context.budget
+    site = url_site(context.target.url)
     current_url = url
     redirects: list[str] = []
-    cookie_jar = fetcher_cls.cookies if isinstance(fetcher_cls, BasicSession) else httpx.Cookies()
-    call_kwargs["follow_redirects"] = False
     for _ in range(_MAX_BASIC_REDIRECTS + 1):
         request_url = current_url
         request_kwargs = dict(call_kwargs)
-        if request_kwargs.get("proxy") is None:
+        if context.proxy_url is None:
             resolved = await resolve_public_url_in_run(
                 resolve_public_url,
                 current_url,
                 run_budget=budget,
             )
             request_url = resolved.connect_url
-            headers = dict(request_kwargs.get("headers") or {})
-            headers["Host"] = resolved.host_header
-            request_kwargs["headers"] = headers
-            extensions = dict(request_kwargs.get("extensions") or {})
-            extensions["sni_hostname"] = resolved.sni_hostname
-            request_kwargs["extensions"] = extensions
+            request_kwargs["headers"] = {"Host": resolved.host_header}
+            request_kwargs["extensions"] = {"sni_hostname": resolved.sni_hostname}
         else:
-            await _assert_fetch_url(
-                current_url,
-                require_resolved_dns=require_resolved_dns,
-                budget=budget,
-            )
-        await _acquire_request_rate_limit(
-            current_url,
-            rate_limiter=rate_limiter,
-            min_interval=domain_rate_limit,
-            budget=budget,
-            cancellation_guard=cancellation_guard,
-        )
+            await _assert_fetch_url(current_url, require_resolved_dns=True, budget=budget)
+        await context.acquire_rate_limit(current_url)
         if budget is not None:
             await budget.reserve_requests()
             budget.traffic.request(current_url, site, "document")
-        request_kwargs["cookie_jar"] = cookie_jar
-        request_kwargs["cookie_url"] = current_url
-        request_kwargs["header_url"] = current_url
         response = await fetch_basic_response(
-            fetcher_cls,
+            session,
             request_url,
             request_kwargs,
+            logical_url=current_url,
             budget=budget,
         )
         drop_self_reference(response)
-        if response_observer is not None:
-            response_observer()
+        context.response_observer()
         if request_url != current_url:
             # Parsing, redirect joining, and public diagnostics use the logical
             # URL, never the implementation-only pinned IP URL.
             response.url = current_url
-        await cancellation_checkpoint(
-            cancellation_guard,
-            "after_fetch",
-        )
+        await cancellation_checkpoint(context.cancellation_guard, "after_fetch")
         if budget is not None:
             # The streaming transport has already counted the body against
             # the run's fetched-byte budget.
@@ -431,38 +354,17 @@ async def _assert_connection_endpoint(
     )
 
 
-async def _acquire_request_rate_limit(
-    url: str,
-    *,
-    rate_limiter: DomainRateLimiter | None,
-    min_interval: float,
-    budget: RunBudget | None,
-    cancellation_guard: CancellationCheckpoint | None,
-) -> None:
-    """Throttle one top-level network attempt at its actual request boundary."""
-
-    if rate_limiter is None:
-        return
-    await cancellation_checkpoint(cancellation_guard, "before_rate_limit_wait")
-    acquire = rate_limiter.acquire(url_host_label(url), min_interval)
-    if budget is None:
-        await acquire
-    else:
-        await budget.wait_for(acquire)
-    await cancellation_checkpoint(cancellation_guard, "after_rate_limit_wait")
-
-
-def _requires_verified_dns(target: TargetConfig, fetcher_type: FetcherType, proxy_url: str | None) -> bool:
+def _requires_verified_dns(target: TargetConfig, proxy_url: str | None) -> bool:
     if proxy_url is not None:
         return True
     return bool(
-        fetcher_type == FetcherType.dynamic
+        target.fetcher is FetcherType.dynamic
         and target.browser is not None
         and target.browser.cdp_url is not None
     )
 
 
-def _count_selector_debug(
+def _selector_debug(
     page: Any,
     target: TargetConfig,
     items: list[Any] | None = None,
@@ -502,64 +404,36 @@ def _count_selector_debug(
     }
 
 
-def _selector_debug(page: Any, target: TargetConfig) -> dict[str, Any]:
-    return _count_selector_debug(page, target)
-
-
-_ORIG_SELECTOR_DEBUG = _selector_debug
-_ORIG_EXTRACT_PAGE_DATA = _extract_page_data
-
-
 def _extract_first_page(
+    context: ScrapeContext,
     page: Any,
-    target: TargetConfig,
     *,
-    budget: RunBudget | None,
-    adaptive: bool,
     need_selector_debug: bool,
-    transform_cache: TransformCache,
-    xpath_cache: XPathCache,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    target = context.target
     selector_debug: dict[str, Any] | None = None
-    if (
-        need_selector_debug
-        and _selector_debug is _ORIG_SELECTOR_DEBUG
-        and _extract_page_data is _ORIG_EXTRACT_PAGE_DATA
-    ):
-        items = (
-            select_items_strict(
+    items: list[Any] | None = None
+    if need_selector_debug:
+        if target.item_selector is not None:
+            items = select_items_strict(
                 page,
                 target.item_selector,
-                xpath_cache=xpath_cache,
-                adaptive_save=True,
+                xpath_cache=context.xpath_cache,
                 adaptive_relocate=False,
             )
-            if target.item_selector is not None
-            else None
-        )
-        selector_debug = _count_selector_debug(page, target, items, xpath_cache=xpath_cache)
-        extracted_items = (
-            None if (items is not None and not items and is_adaptive_scope(page)) else items
-        )
-        page_data = _extract_page_data(
-            page,
-            target,
-            budget=budget,
-            transform_cache=transform_cache,
-            xpath_cache=xpath_cache,
-            items=extracted_items,
-        )
-    else:
-        if need_selector_debug:
-            selector_debug = _selector_debug(page, target)
-        page_data = _extract_page_data(
-            page,
-            target,
-            budget=budget,
-            transform_cache=transform_cache,
-            xpath_cache=xpath_cache,
-        )
-    if adaptive:
+        selector_debug = _selector_debug(page, target, items, xpath_cache=context.xpath_cache)
+        if not items and is_adaptive_scope(page):
+            # The counts show what the selectors match as written; extraction relocates.
+            items = None
+    page_data = _extract_page_data(
+        page,
+        target,
+        budget=context.budget,
+        transform_cache=context.transform_cache,
+        xpath_cache=context.xpath_cache,
+        items=items,
+    )
+    if context.adaptive_config:
         log_adaptive_selector_gap(target, page_data)
     return selector_debug, page_data
 
@@ -580,20 +454,6 @@ async def _populate_fetch_debug(
             run_budget=budget,
         )
     return populate_fetch_debug(debug, response, url)
-
-
-def _replay_parser_arguments(
-    target: TargetConfig,
-    *,
-    adaptive: bool,
-    adaptive_dir: str,
-) -> dict[str, Any]:
-    parser_arguments = dict(_FETCHER_CLASSES[target.fetcher]._generate_parser_arguments())
-    custom_config = _adaptive_fetch_kwargs(
-        target, adaptive=adaptive, adaptive_dir=adaptive_dir,
-    ).get("custom_config") or {}
-    parser_arguments.update(custom_config)
-    return parser_arguments
 
 
 def _replayed_response_kwargs(
@@ -653,20 +513,21 @@ def _load_replayed_click_snapshot(
 
 
 async def _replay_cached_page(
+    context: ScrapeContext,
     cache: PageCache,
     url: str,
-    target: TargetConfig,
-    fetcher_type: FetcherType,
-    *,
-    adaptive: bool,
-    adaptive_dir: str,
-    budget: RunBudget | None,
 ) -> FetchOutcome:
     """Serve a recorded page (and click snapshots) without any network access."""
-    cached = await run_thread_work(cache.load, url, fetcher_type.value, run_budget=budget)
+    target = context.target
+    fetcher = target.fetcher.value
+    budget = context.budget
+    cached = await run_thread_work(cache.load, url, fetcher, run_budget=budget)
     if cached is None:
         raise PageCacheMiss(url)
-    parser_arguments = _replay_parser_arguments(target, adaptive=adaptive, adaptive_dir=adaptive_dir)
+    parser_arguments = {
+        **_FETCHER_CLASSES[target.fetcher]._generate_parser_arguments(),
+        **context.adaptive_config,
+    }
     response = await _replayed_response(cached, parser_arguments, budget)
     recorded_at: str | None = cached.recorded_at
     if (
@@ -684,7 +545,7 @@ async def _replay_cached_page(
                 _load_replayed_click_snapshot,
                 cache,
                 url,
-                fetcher_type.value,
+                fetcher,
                 index,
                 parser_arguments,
                 run_budget=budget,
@@ -705,7 +566,7 @@ async def _replay_cached_page(
             CLICK_PAGINATION_ATTRIBUTE,
             ClickPaginationResult(pages=snapshots, stop_reason=stop_reason, stop_detail=stop_detail),
         )
-    debug = default_debug_blob(fetcher_type, target, url)
+    debug = default_debug_blob(target.fetcher, target, url)
     await _populate_fetch_debug(debug, response, url, budget=budget)
     debug["page_cache"] = {"mode": PageCacheMode.replay.value, "recorded_at": recorded_at}
     return FetchOutcome(page=response, debug=debug)
@@ -766,51 +627,22 @@ def _record_fetched_page(
     )
 
 
-async def _fetch_page(
-    fetcher_cls: Any,
-    url: str,
-    target: TargetConfig,
-    fetcher_type: FetcherType,
-    adaptive: bool,
-    retryable_status: set[int],
-    adaptive_dir: str,
-    proxy_url: str | None = None,
-    artifacts_dir: str | None = None,
-    budget: RunBudget | None = None,
-    cancellation_guard: CancellationCheckpoint | None = None,
-    response_observer: Callable[[], None] | None = None,
-    rate_limiter: DomainRateLimiter | None = None,
-    domain_rate_limit: float = 0,
-) -> FetchOutcome:
+async def _fetch_page(context: ScrapeContext, url: str) -> FetchOutcome:
     """Fetch a single page using the appropriate Scrapling method."""
-    response_observed = False
-
-    def observe_response_once() -> None:
-        nonlocal response_observed
-        if response_observed:
-            return
-        response_observed = True
-        if response_observer is not None:
-            response_observer()
-
+    target = context.target
+    fetcher_type = target.fetcher
+    proxy_url = context.proxy_url
+    budget = context.budget
     page_cache = current_page_cache(url)
     if page_cache is not None and page_cache.mode is PageCacheMode.replay:
-        return await _replay_cached_page(
-            page_cache,
-            url,
-            target,
-            fetcher_type,
-            adaptive=adaptive,
-            adaptive_dir=adaptive_dir,
-            budget=budget,
-        )
+        return await _replay_cached_page(context, page_cache, url)
     # Counts every top-level attempt (retries and pagination included) before
     # any request, and refuses hosts over budget or cooling down after a denial.
     await admit_page(url)
 
-    call_kwargs = _adaptive_fetch_kwargs(target, adaptive=adaptive, adaptive_dir=adaptive_dir)
+    call_kwargs: dict[str, Any] = {"custom_config": context.adaptive_config}
     debug = default_debug_blob(fetcher_type, target, url)
-    require_resolved_dns = _requires_verified_dns(target, fetcher_type, proxy_url)
+    require_resolved_dns = _requires_verified_dns(target, proxy_url)
     if proxy_url is not None:
         await _assert_connection_endpoint(
             proxy_url,
@@ -824,26 +656,20 @@ async def _fetch_page(
             budget=budget,
         )
 
-    if fetcher_type == FetcherType.basic:
+    if isinstance(context.session, BasicSession):
         fetch_timeout = get_settings().basic_fetch_timeout_seconds
         if budget is not None:
             budget.check_deadline()
             fetch_timeout = min(fetch_timeout, max(budget.remaining_seconds, 0.001))
-        call_kwargs.setdefault("timeout", fetch_timeout)
+        call_kwargs["timeout"] = fetch_timeout
         if proxy_url is not None:
             call_kwargs["proxy"] = proxy_url
         response = await _fetch_basic_with_safe_redirects(
-            fetcher_cls,
+            context,
+            context.session,
             url,
             call_kwargs,
             debug,
-            require_resolved_dns=require_resolved_dns,
-            budget=budget,
-            cancellation_guard=cancellation_guard,
-            response_observer=observe_response_once,
-            rate_limiter=rate_limiter,
-            domain_rate_limit=domain_rate_limit,
-            site=url_site(target.url),
         )
     else:
         await _assert_fetch_url(
@@ -852,29 +678,20 @@ async def _fetch_page(
             budget=budget,
         )
         call_kwargs.update(browser_fetch_kwargs(target, fetcher_type, proxy_url=proxy_url))
-        await _acquire_request_rate_limit(
-            url,
-            rate_limiter=rate_limiter,
-            min_interval=domain_rate_limit,
-            budget=budget,
-            cancellation_guard=cancellation_guard,
-        )
+        await context.acquire_rate_limit(url)
         response, capture = await fetch_browser_response(
-            fetcher_cls,
+            context.session,
             url,
             target,
             fetcher_type,
             call_kwargs,
-            artifacts_dir,
+            context.artifacts_dir,
             require_resolved_dns=require_resolved_dns,
             budget=budget,
-            response_observer=observe_response_once,
+            response_observer=context.response_observer,
         )
-        observe_response_once()
-        await cancellation_checkpoint(
-            cancellation_guard,
-            "after_fetch",
-        )
+        context.response_observer()
+        await cancellation_checkpoint(context.cancellation_guard, "after_fetch")
         debug.update(capture)
 
     drop_self_reference(response)
@@ -885,17 +702,16 @@ async def _fetch_page(
         budget=budget,
     )
     if response.status and response.status >= 400:
-        if response.status in retryable_status:
+        if response.status in context.retryable_status:
             raise RetryableError(response.status, debug=debug)
         raise FetchError(response.status, debug=debug)
     # Check every fetched page before pagination or empty-result retries. A
     # normal catalogue can contain account/consent text alongside valid cards.
     if classify_page_signals(debug) in ACCESS_DENIAL_TYPES:
         counts = await run_thread_work(_selector_debug, response, target, run_budget=budget)
-        if not page_shows_expected_content(counts):
-            debug.update(counts)
-            raise FetchError(response.status, debug=debug)
         debug.update(counts)
+        if not page_shows_expected_content(counts):
+            raise FetchError(response.status, debug=debug)
         debug["_selector_debug_computed"] = True
     if page_cache is not None and page_cache.mode is PageCacheMode.record:
         debug["page_cache"] = {"mode": PageCacheMode.record.value}
@@ -932,127 +748,31 @@ async def _fetch_page(
     return FetchOutcome(page=response, debug=debug)
 
 
-async def _fetch_target_page(
-    retry_handler: RetryHandler,
-    fetcher_cls: Any,
-    url: str,
-    target: TargetConfig,
-    adaptive: bool,
-    retryable_status: set[int],
-    adaptive_dir: str,
-    proxy_url: str | None,
-    artifacts_dir: str | None,
-    budget: RunBudget | None = None,
-    cancellation_guard: CancellationCheckpoint | None = None,
-    response_observer: Callable[[], None] | None = None,
-    rate_limiter: DomainRateLimiter | None = None,
-    domain_rate_limit: float = 0,
-) -> FetchOutcome:
+async def _fetch_target_page(context: ScrapeContext, url: str) -> FetchOutcome:
+    """Fetch one page under the target's retry policy."""
+
     async def attempt() -> FetchOutcome:
         try:
-            return await _fetch_page(
-                fetcher_cls,
-                url,
-                target,
-                target.fetcher,
-                adaptive,
-                retryable_status,
-                adaptive_dir,
-                proxy_url,
-                artifacts_dir,
-                budget,
-                cancellation_guard,
-                response_observer,
-                rate_limiter,
-                domain_rate_limit,
-            )
+            return await _fetch_page(context, url)
         except BaseException:
-            if isinstance(fetcher_cls, (BasicSession, BrowserSession)):
-                # RetryHandler owns retries. A failed attempt loses its session
-                # state before backoff; the next attempt creates fresh resources.
-                await await_cleanup(fetcher_cls.aclose())
+            # RetryHandler owns retries. A failed attempt loses its session
+            # state before backoff; the next attempt creates fresh resources.
+            await await_cleanup(context.session.aclose())
             raise
 
-    return await retry_handler.execute(attempt)
+    return await context.retry_handler.execute(attempt)
 
 
-def _prepare_scrape_context(
-    target: TargetConfig,
-    retry: RetryConfig,
-    adaptive_dir: str | None,
-    budget: RunBudget | None,
-    cancellation_guard: CancellationCheckpoint | None,
-    response_observer: Callable[[], None] | None,
-    rate_limiter: DomainRateLimiter | None,
-    domain_rate_limit: float,
-    shared_session: BrowserSession | None = None,
-) -> ScrapeContext:
-    resolved_adaptive_dir = adaptive_dir or get_settings().adaptive_dir
-    fetcher = _FETCHER_CLASSES[target.fetcher]
-    if shared_session is not None:
-        fetcher = shared_session
-    elif fetcher is Fetcher:
-        fetcher = BasicSession()
-    elif fetcher in (PlayWrightFetcher, StealthyFetcher):
-        fetcher = BrowserSession(fetcher)
-    return ScrapeContext(
-        fetcher_cls=fetcher,
-        retry_handler=RetryHandler(
-            retry,
-            budget=budget,
-            cancellation_guard=cancellation_guard,
-        ),
-        retryable_status=set(retry.retryable_status),
-        adaptive_dir=resolved_adaptive_dir,
-        budget=budget,
-        cancellation_guard=cancellation_guard,
-        response_observer=response_observer,
-        rate_limiter=rate_limiter,
-        domain_rate_limit=domain_rate_limit,
-    )
-
-
-async def _scrape_first_page(
-    *,
-    context: ScrapeContext,
-    target: TargetConfig,
-    result: TargetResult,
-    adaptive: bool,
-    proxy_url: str | None,
-    artifacts_dir: str | None,
-) -> Any:
-    outcome = await _fetch_target_page(
-        context.retry_handler,
-        context.fetcher_cls,
-        target.url,
-        target,
-        adaptive,
-        context.retryable_status,
-        context.adaptive_dir,
-        proxy_url,
-        artifacts_dir,
-        context.budget,
-        context.cancellation_guard,
-        context.response_observer,
-        context.rate_limiter,
-        context.domain_rate_limit,
-    )
-    await cancellation_checkpoint(
-        context.cancellation_guard,
-        "after_first_page_fetch",
-    )
+async def _scrape_first_page(context: ScrapeContext, result: TargetResult) -> Any:
+    outcome = await _fetch_target_page(context, context.target.url)
+    await cancellation_checkpoint(context.cancellation_guard, "after_first_page_fetch")
     result.debug = outcome.debug
     result.recorded_at = (outcome.debug.get("page_cache") or {}).get("recorded_at")
-    need_selector_debug = not result.debug.pop("_selector_debug_computed", False)
     selector_debug, page_data = await run_thread_work(
         _extract_first_page,
+        context,
         outcome.page,
-        target,
-        budget=context.budget,
-        adaptive=adaptive,
-        need_selector_debug=need_selector_debug,
-        transform_cache=context.transform_cache,
-        xpath_cache=context.xpath_cache,
+        need_selector_debug=not result.debug.pop("_selector_debug_computed", False),
         run_budget=context.budget,
     )
     if selector_debug is not None:
@@ -1120,69 +840,63 @@ async def scrape_target(
 ) -> TargetResult:
     """Fetch a URL, apply selectors, and handle pagination."""
     result = TargetResult(url=target.url)
+    fetcher_cls = _FETCHER_CLASSES[target.fetcher]
     pool = current_browser_pool() if target.fetcher is not FetcherType.basic else None
-    shared_session: BrowserSession | None = None
-    context: ScrapeContext | None = None
+    session: BasicSession | BrowserSession | None = None
 
     try:
-        resolved_adaptive_dir = adaptive_dir or get_settings().adaptive_dir
+        adaptive_config: dict[str, Any] = {}
         if adaptive:
+            resolved_adaptive_dir = adaptive_dir or get_settings().adaptive_dir
             await asyncio.to_thread(
                 Path(resolved_adaptive_dir).mkdir,
                 parents=True,
                 exist_ok=True,
             )
-        shared_session = (
-            await pool.acquire(target, proxy_url, _FETCHER_CLASSES[target.fetcher])
-            if pool is not None
-            else None
-        )
-        context = _prepare_scrape_context(
-            target,
-            retry,
-            resolved_adaptive_dir,
-            budget,
-            cancellation_guard,
-            response_observer,
-            rate_limiter,
-            domain_rate_limit,
-            shared_session,
+            adaptive_config = _adaptive_config(target, resolved_adaptive_dir)
+        if pool is not None:
+            session = await pool.acquire(target, proxy_url, fetcher_cls)
+        elif target.fetcher is FetcherType.basic:
+            session = BasicSession()
+        else:
+            session = BrowserSession(fetcher_cls)
+        context = ScrapeContext(
+            target=target,
+            session=session,
+            retry_handler=RetryHandler(
+                retry,
+                budget=budget,
+                cancellation_guard=cancellation_guard,
+            ),
+            retryable_status=set(retry.retryable_status),
+            adaptive_config=adaptive_config,
+            proxy_url=proxy_url,
+            artifacts_dir=artifacts_dir,
+            budget=budget,
+            cancellation_guard=cancellation_guard,
+            response_observer=response_observer or (lambda: None),
+            rate_limiter=rate_limiter,
+            domain_rate_limit=domain_rate_limit,
         )
         try:
-            first_page = await _scrape_first_page(
-                context=context,
-                target=target,
-                result=result,
-                adaptive=adaptive,
-                proxy_url=proxy_url,
-                artifacts_dir=artifacts_dir,
-            )
+            first_page = await _scrape_first_page(context, result)
             await paginate_target(
                 page=first_page,
                 target=target,
                 result=result,
-                fetch_target_page=_fetch_target_page,
-                extract_page_data=lambda page, target: _extract_page_data(
+                fetch_page=lambda url: _fetch_target_page(context, url),
+                extract_page=lambda page: _extract_page_data(
                     page,
                     target,
-                    budget=context.budget,
+                    budget=budget,
                     transform_cache=context.transform_cache,
                     xpath_cache=context.xpath_cache,
                 ),
-                retry_handler=context.retry_handler,
-                fetcher_cls=context.fetcher_cls,
-                adaptive=adaptive,
-                retryable_status=context.retryable_status,
-                adaptive_dir=context.adaptive_dir,
-                proxy_url=proxy_url,
-                artifacts_dir=artifacts_dir,
-                budget=context.budget,
-                cancellation_guard=context.cancellation_guard,
-                rate_limiter=context.rate_limiter,
-                domain_rate_limit=context.domain_rate_limit,
+                budget=budget,
+                cancellation_guard=cancellation_guard,
             )
-            if context.budget is not None:
-                context.budget.check_deadline()
+            if budget is not None:
+                budget.check_deadline()
             _finalize_target_success(result, target)
         except (BudgetExceeded, RunOwnershipError):
             raise
@@ -1191,12 +905,10 @@ async def scrape_target(
         except Exception as exc:
             _handle_scrape_exception(result, target, exc)
     finally:
-        if pool is not None and shared_session is not None:
+        if pool is not None and isinstance(session, BrowserSession):
             # The run's pool keeps the browser for the next target of this group.
-            await await_cleanup(pool.release(shared_session))
-        elif context is not None and isinstance(
-            context.fetcher_cls, (BasicSession, BrowserSession)
-        ):
-            await await_cleanup(context.fetcher_cls.aclose())
+            await await_cleanup(pool.release(session))
+        elif session is not None:
+            await await_cleanup(session.aclose())
 
     return result

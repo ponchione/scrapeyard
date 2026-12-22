@@ -11,7 +11,8 @@ from scrapling.engines.toolbelt.custom import Response
 
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.time import utc_now
-from scrapeyard.config.schema import FetcherType, TargetConfig
+from scrapeyard.config.schema import FetcherType, MapDetectionConfig, TargetConfig
+from scrapeyard.engine.detection import enrich_item_detection
 from scrapeyard.models.job import Job, JobStatus
 from scrapeyard.storage.database import db_transaction, get_db
 from scrapeyard.storage.job_store import SQLiteJobStore
@@ -264,3 +265,12 @@ async def exact_run_state(
         job_id, run_id, allowed_projects=None
     )
     return state
+
+
+def detect_pricing_visibility(
+    item: dict[str, Any], element: object, config: MapDetectionConfig | None,
+) -> tuple[Any, Any]:
+    """Classify one item's price through the scraper's entry point."""
+    enriched = dict(item)
+    enrich_item_detection(enriched, element, config, None)
+    return enriched["pricing_visibility"], enriched["display_price_text"]

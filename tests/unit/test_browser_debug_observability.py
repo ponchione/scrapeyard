@@ -25,6 +25,7 @@ from scrapeyard.engine.browser_debug import (
     default_debug_blob,
     fetch_browser_response,
     populate_fetch_debug,
+    register_page_capture,
     run_browser_actions,
     truncate_text,
 )
@@ -61,12 +62,9 @@ def _mock_page(
     return page
 
 
-def _swallowing_fetch(page: MagicMock):
+def _page_action_fetch(page: MagicMock):
     async def _fetch(url: str, kwargs, _route_handler):
-        try:
-            await kwargs["page_action"](page)
-        except Exception:
-            pass
+        await kwargs["page_action"](page)
         return SimpleNamespace(status=200, url=url, text="<html>ok</html>")
 
     return _fetch
@@ -82,10 +80,9 @@ def _debug_budget(max_bytes: int) -> RunBudget:
     )
 
 
-async def test_browser_timeout_translation_preserves_cause_and_debug() -> None:
+async def test_browser_timeout_translation_preserves_cause() -> None:
     target = _target()
     upstream = PlaywrightTimeoutError("page.goto timed out")
-    upstream.debug = {"navigation_stage": "goto"}
 
     async def timeout_fetch(_url, _kwargs, _route_handler):
         raise upstream
@@ -101,7 +98,6 @@ async def test_browser_timeout_translation_preserves_cause_and_debug() -> None:
         )
 
     assert exc_info.value.__cause__ is upstream
-    assert exc_info.value.debug == {"navigation_stage": "goto"}
 
 
 class FakeConsoleMessage:
@@ -110,20 +106,12 @@ class FakeConsoleMessage:
         self.text = text
 
 
-class FakeRequestFailure:
-    def __init__(self, error_text: str):
-        self.error_text = error_text
-
-
 class FakeRequest:
     def __init__(self, url: str, method: str, resource_type: str, error_text: str):
         self.url = url
         self.method = method
         self.resource_type = resource_type
-        self._failure = FakeRequestFailure(error_text)
-
-    def failure(self):
-        return self._failure
+        self.failure = error_text
 
 
 class FakeRoute:
@@ -138,7 +126,7 @@ class FakeRoute:
         self.request = SimpleNamespace(
             url=url,
             resource_type=resource_type,
-            headers=headers or {},
+            all_headers=AsyncMock(return_value=headers or {}),
             is_navigation_request=lambda: top_level_navigation,
             frame=SimpleNamespace(parent_frame=None),
         )
@@ -154,26 +142,16 @@ class FakeRoute:
         self.continued_headers = kwargs.get("headers")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fetcher_type", [FetcherType.dynamic, FetcherType.stealthy])
-async def test_capture_browser_state_collects_bounded_console_and_request_failures(
-    fetcher_type: FetcherType,
-) -> None:
-    target = _target(fetcher=fetcher_type)
-    capture = default_debug_blob(fetcher_type, target, target.url)
+def test_page_capture_collects_bounded_console_and_request_failures() -> None:
+    target = _target()
+    capture = default_debug_blob(FetcherType.dynamic, target, target.url)
     page = _mock_page()
     registered_handlers: dict[str, Callable[[object], None]] = {}
     page.on = MagicMock(
         side_effect=lambda event_name, handler: registered_handlers.setdefault(event_name, handler)
     )
 
-    await capture_browser_state(
-        page,
-        browser=target.browser,
-        fetcher_type=FetcherType.dynamic,
-        artifacts_dir=None,
-        capture=capture,
-    )
+    register_page_capture(page, capture)
 
     assert {"console", "requestfailed"} <= set(registered_handlers)
     long_text = "x" * 500
@@ -198,8 +176,7 @@ async def test_capture_browser_state_collects_bounded_console_and_request_failur
     assert len(capture["request_failures"][-1]["error_text"]) < len(f"failure-24-{long_text}")
 
 
-@pytest.mark.asyncio
-async def test_capture_browser_state_redacts_observability_urls() -> None:
+def test_page_capture_redacts_observability_urls() -> None:
     target = _target()
     capture = default_debug_blob(FetcherType.dynamic, target, target.url)
     page = _mock_page()
@@ -208,13 +185,7 @@ async def test_capture_browser_state_redacts_observability_urls() -> None:
         side_effect=lambda event_name, handler: registered_handlers.setdefault(event_name, handler)
     )
 
-    await capture_browser_state(
-        page,
-        browser=target.browser,
-        fetcher_type=FetcherType.dynamic,
-        artifacts_dir=None,
-        capture=capture,
-    )
+    register_page_capture(page, capture)
 
     registered_handlers["console"](
         FakeConsoleMessage("error", "failed https://user:pass@example.com?api_key=secret")
@@ -346,7 +317,7 @@ async def test_optional_repeat_click_stops_without_raising_when_button_disappear
 
 
 @pytest.mark.asyncio
-async def test_fetch_browser_response_raises_and_redacts_swallowed_page_action_failures() -> None:
+async def test_fetch_browser_response_raises_and_redacts_page_action_failures() -> None:
     target = _target(browser={"actions": [{"type": "click", "selector": "#accept"}]})
     page = MagicMock()
     page.locator.return_value.click = AsyncMock(
@@ -355,7 +326,7 @@ async def test_fetch_browser_response_raises_and_redacts_swallowed_page_action_f
 
     with pytest.raises(BrowserPageActionError) as exc_info:
         await fetch_browser_response(
-            ScriptedBrowserSession(_swallowing_fetch(page)),
+            ScriptedBrowserSession(_page_action_fetch(page)),
             target.url,
             target,
             FetcherType.dynamic,
@@ -377,8 +348,7 @@ async def test_fetch_browser_response_blocks_non_public_browser_routes() -> None
     target = _target(browser={"disable_resources": False})
     route = FakeRoute("http://127.0.0.1/private", "document")
 
-    async def route_fetch(url: str, kwargs, route_handler):
-        assert kwargs["disable_resources"] is True
+    async def route_fetch(url: str, _kwargs, route_handler):
         await route_handler(route)
         return SimpleNamespace(status=200, url=url, text="<html>ok</html>")
 
@@ -585,13 +555,13 @@ async def test_fetch_browser_response_applies_configured_resource_blocking(
 
 
 @pytest.mark.asyncio
-async def test_non_public_final_url_rejected_even_when_swallowed_and_before_content_capture() -> None:
+async def test_non_public_final_url_rejected_before_content_capture() -> None:
     target = _target()
     page = _mock_page(url="http://127.0.0.1/private", title="Private", html="<html>private</html>")
 
     with pytest.raises(UnsafeURLError, match="non-public"):
         await fetch_browser_response(
-            ScriptedBrowserSession(_swallowing_fetch(page)),
+            ScriptedBrowserSession(_page_action_fetch(page)),
             target.url,
             target,
             FetcherType.dynamic,

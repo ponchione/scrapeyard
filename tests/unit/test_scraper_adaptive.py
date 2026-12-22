@@ -69,7 +69,7 @@ async def test_adaptive_db_path_creates_missing_dir_and_passes_storage_args(tmp_
 @pytest.mark.asyncio
 async def test_adaptive_false_passes_no_adaptive_kwargs(tmp_path):
     kwargs = await _capture_fetch_kwargs(tmp_path / "adaptive", adaptive=False)
-    assert "custom_config" not in kwargs
+    assert kwargs["custom_config"] == {}
 
 
 @pytest.mark.asyncio
@@ -120,7 +120,7 @@ async def test_browser_override_changes_fetcher_kwargs(tmp_path):
     )
 
     assert kwargs["timeout"] == 90000
-    assert kwargs["disable_resources"] is True
+    assert kwargs["disable_resources"] is False
     assert kwargs["network_idle"] is True
     assert kwargs["wait_selector"] == ".product-card a"
     assert kwargs["wait"] == 1250

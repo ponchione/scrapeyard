@@ -109,7 +109,7 @@ async def test_scrape_target_propagates_run_ownership_error(monkeypatch, tmp_pat
         )
 
 
-async def test_scrape_target_releases_shared_session_when_prepare_context_fails(
+async def test_scrape_target_releases_shared_session_when_preparing_the_scrape_fails(
     monkeypatch, tmp_path
 ):
     released: list[BrowserSession] = []
@@ -123,7 +123,7 @@ async def test_scrape_target_releases_shared_session_when_prepare_context_fails(
     monkeypatch.setattr(pool, "release", track_release)
     monkeypatch.setattr(
         scraper,
-        "_prepare_scrape_context",
+        "RetryHandler",
         MagicMock(side_effect=RuntimeError("setup boom")),
     )
 
@@ -694,8 +694,7 @@ async def test_pagination_records_pre_redirect_next_url_and_offloads_fingerprint
         lambda pg, _sel, **_kw: pg.links,
     )
 
-    async def fake_fetch(*args, **_kwargs):
-        url = args[2]
+    async def fake_fetch(url):
         fetched_urls.append(url)
         return FetchOutcome(
             page=page2,
@@ -718,34 +717,26 @@ async def test_pagination_records_pre_redirect_next_url_and_offloads_fingerprint
         page=page1,
         target=target,
         result=result,
-        fetch_target_page=fake_fetch,
-        extract_page_data=lambda _pg, _t: [{"title": "2"}],
-        retry_handler=object(),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status=set(),
-        adaptive_dir="",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fake_fetch,
+        extract_page=lambda _pg: [{"title": "2"}],
     )
 
     assert fetched_urls == ["https://shop.example/page-2-alias"]
     assert result.pagination_stop_reason == "repeated_url"
 
 
-async def test_page_param_pagination_offloads_fingerprint_via_run_cpu_work(monkeypatch):
+async def test_page_param_pagination_runs_the_fingerprint_on_the_run_threads(monkeypatch):
     monkeypatch.setattr(pagination, "_pagination_url_is_safe", AsyncMock(return_value=True))
     cpu_funcs: list[object] = []
-    real_run_cpu = pagination._run_cpu_work
+    real_run_thread_work = pagination.run_thread_work
 
-    async def spy_run_cpu(fn, *args, **kwargs):
+    async def spy_run_thread_work(fn, *args, **kwargs):
         cpu_funcs.append(fn)
-        return await real_run_cpu(fn, *args, **kwargs)
+        return await real_run_thread_work(fn, *args, **kwargs)
 
-    monkeypatch.setattr(pagination, "_run_cpu_work", spy_run_cpu)
+    monkeypatch.setattr(pagination, "run_thread_work", spy_run_thread_work)
 
-    async def fake_fetch(*args, **_kwargs):
-        url = args[2]
+    async def fake_fetch(url):
         return FetchOutcome(page=object(), debug={"final_url": url})
 
     target = _target(
@@ -764,15 +755,8 @@ async def test_page_param_pagination_offloads_fingerprint_via_run_cpu_work(monke
         page=object(),
         target=target,
         result=result,
-        fetch_target_page=fake_fetch,
-        extract_page_data=lambda _pg, _t: [{"title": "item-2"}],
-        retry_handler=object(),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status=set(),
-        adaptive_dir="",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fake_fetch,
+        extract_page=lambda _pg: [{"title": "item-2"}],
     )
 
     assert pagination.page_data_fingerprint in cpu_funcs

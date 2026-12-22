@@ -66,7 +66,6 @@ class DomainDailyLimitReached(ScrapeStop):
             "no request was made"
         )
         self.host = host
-        self.limit = limit
 
 
 class DomainCooldownActive(ScrapeStop):

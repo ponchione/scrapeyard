@@ -42,7 +42,6 @@ from scrapeyard.engine import (
 )
 from scrapeyard.engine.adaptive_diagnostics import missing_adaptive_selectors
 from scrapeyard.engine.detection import (
-    detect_pricing_visibility,
     detect_stock_status,
     enrich_item_detection,
 )
@@ -62,7 +61,7 @@ from scrapeyard.engine.selectors import (
 )
 from scrapeyard.engine.url_guard import ResolvedPublicURL
 from scrapeyard.models.job import ErrorType
-from tests.factories import make_html_response
+from tests.factories import detect_pricing_visibility, make_html_response
 
 
 def _site_packages_adaptive_db() -> Path:
@@ -522,28 +521,6 @@ def test_perf5_extract_selectors_skips_json_sizing_without_budget(
     assert extract_selectors_strict(page, {"title": "h1"}) == {"title": "Hello"}
     assert calls == 0
 
-    # With a budget and multiple items, each field key is sized once per page (not per item).
-    cards = "".join(f'<div class="card"><h1>Item {i}</h1></div>' for i in range(5))
-    multi_page = make_html_response("https://example.com", f"<html><body>{cards}</body></html>")
-    budget = RunBudget(
-        max_duration_seconds=60,
-        max_fetched_bytes=10_000,
-        max_extracted_records=100,
-        max_serialized_result_bytes=10_000,
-        max_browser_debug_bytes=10_000,
-    )
-    target = TargetConfig.model_validate(
-        {
-            "url": "https://example.com",
-            "item_selector": ".card",
-            "selectors": {"title": "h1", "missing": ".none"},
-        }
-    )
-    rows = scraper_module._extract_page_data(multi_page, target, budget=budget)
-    assert len(rows) == 5
-    # 2 key sizes precomputed once + 5 matched title values = 7 total (instead of 2*5 + 5 = 15).
-    assert calls == 7
-
 
 # --- BUG-8, ACC-2, ACC-3, PERF-2: Detection ---
 
@@ -749,15 +726,8 @@ async def test_acc4_paginate_target_checks_safety_and_repeats_before_max_pages(
         page=page,
         target=target,
         result=result,
-        fetch_target_page=fetch,
-        extract_page_data=MagicMock(),
-        retry_handler=MagicMock(),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status=set(),
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fetch,
+        extract_page=MagicMock(),
     )
     fetch.assert_not_awaited()
     assert result.pagination_stop_reason == expected_reason
@@ -1039,10 +1009,10 @@ async def test_perf7_selector_debug_computed_once_and_transform_cache_shared_acr
     selector_debug_calls = 0
     real_selector_debug = scraper_module._selector_debug
 
-    def spy_selector_debug(page: Any, target: TargetConfig) -> dict[str, Any]:
+    def spy_selector_debug(*args: Any, **kwargs: Any) -> dict[str, Any]:
         nonlocal selector_debug_calls
         selector_debug_calls += 1
-        return real_selector_debug(page, target)
+        return real_selector_debug(*args, **kwargs)
 
     monkeypatch.setattr(scraper_module, "_selector_debug", spy_selector_debug)
 

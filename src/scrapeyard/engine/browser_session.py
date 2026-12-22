@@ -515,66 +515,17 @@ class BrowserSession:
         return cast(str, content)
 
     @staticmethod
-    async def _response_kwargs(
-        page: Any,
-        context: Any,
-        engine: Any,
-        first_response: Any,
-        final_response: Any,
-        *,
-        history: list[Any],
-        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
-    ) -> dict[str, Any]:
-        """Scrapling Response arguments for the current page, other than its HTML."""
-        if cached_headers is None:
-            cookies, headers, request_headers = await asyncio.gather(
-                context.cookies(),
-                first_response.all_headers(),
-                first_response.request.all_headers(),
-            )
-        else:
-            cookies = await context.cookies()
-            headers, request_headers = cached_headers
-            headers = dict(headers)
-            request_headers = dict(request_headers)
-        return {
-            "url": page.url,
-            "status": final_response.status,
-            "reason": final_response.status_text or StatusText.get(final_response.status),
-            "encoding": "",
-            "cookies": {cookie["name"]: cookie["value"] for cookie in cookies},
-            "headers": headers,
-            "request_headers": request_headers,
-            "history": history,
-            **engine.adaptor_arguments,
-        }
-
     async def _capture_snapshot(
-        self,
         builder: Callable[[str, dict[str, Any]], _T],
         page: Any,
-        context: Any,
-        engine: Any,
-        first_response: Any,
-        final_response: Any,
+        response_kwargs: dict[str, Any],
         budget: RunBudget | None,
-        *,
-        history: list[Any],
-        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
     ) -> _T:
-        content = await self._capture_html(page, budget)
-        response_kwargs = await self._response_kwargs(
-            page,
-            context,
-            engine,
-            first_response,
-            final_response,
-            history=history,
-            cached_headers=cached_headers,
-        )
+        """Build a response or snapshot from the page as it is now rendered."""
+        content = await BrowserSession._capture_html(page, budget)
         # Parsing and compression are CPU-bound; keep them off the event loop.
         return await run_thread_work(
-            builder, content, response_kwargs, run_budget=budget,
+            builder, content, {**response_kwargs, "url": page.url}, run_budget=budget,
         )
 
     @staticmethod
@@ -704,15 +655,12 @@ class BrowserSession:
     async def _click_through_pages(
         self,
         page: Any,
-        context: Any,
         engine: Any,
-        first_response: Any,
-        final_response: Any,
+        response_kwargs: dict[str, Any],
         budget: RunBudget | None,
         spec: ClickPaginationSpec,
         *,
         allow_unresolved_dns: bool = True,
-        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
     ) -> ClickPaginationResult:
         # Page requests in flight, so the post-click wait can tell when the
         # rendered page is still loading content.
@@ -731,15 +679,12 @@ class BrowserSession:
         try:
             return await self._click_pages(
                 page,
-                context,
                 engine,
-                first_response,
-                final_response,
+                response_kwargs,
                 budget,
                 spec,
                 in_flight,
                 allow_unresolved_dns=allow_unresolved_dns,
-                cached_headers=cached_headers,
             )
         finally:
             for event, listener in listeners:
@@ -748,16 +693,13 @@ class BrowserSession:
     async def _click_pages(
         self,
         page: Any,
-        context: Any,
         engine: Any,
-        first_response: Any,
-        final_response: Any,
+        response_kwargs: dict[str, Any],
         budget: RunBudget | None,
         spec: ClickPaginationSpec,
         in_flight: set[Any],
         *,
-        allow_unresolved_dns: bool = True,
-        cached_headers: tuple[dict[str, str], dict[str, str]] | None = None,
+        allow_unresolved_dns: bool,
     ) -> ClickPaginationResult:
         pages: list[ClickSnapshot] = []
         previous = await self._item_fingerprint(page, spec)
@@ -818,24 +760,8 @@ class BrowserSession:
                 return ClickPaginationResult(pages=pages, stop_reason="repeated_page")
             seen.add(current)
             previous = current
-            if cached_headers is None:
-                headers, request_headers = await asyncio.gather(
-                    first_response.all_headers(),
-                    first_response.request.all_headers(),
-                )
-                cached_headers = (headers, request_headers)
             pages.append(
-                await self._capture_snapshot(
-                    ClickSnapshot.capture,
-                    page,
-                    context,
-                    engine,
-                    first_response,
-                    final_response,
-                    budget,
-                    history=[],
-                    cached_headers=cached_headers,
-                )
+                await self._capture_snapshot(ClickSnapshot.capture, page, response_kwargs, budget)
             )
         stop_reason = (
             "max_pages" if await self._next_control(page, spec) is not None else "exhausted"
@@ -864,12 +790,9 @@ class BrowserSession:
         async def guard(route: Any) -> None:
             self.routed_requests += 1
             try:
-                wrapped = (
-                    _ReleasedRoute(route, state)
-                    if state.budget is not None or state.assets is not None
-                    else route
+                await state.route_context.run(
+                    asyncio.ensure_future, route_handler(_ReleasedRoute(route, state)),
                 )
-                await state.route_context.run(asyncio.ensure_future, route_handler(wrapped))
             except UnsafeURLError:
                 # The existing guard has aborted and recorded this subrequest.
                 # Preserve its contract: safe content can still be inspected.
@@ -966,27 +889,26 @@ class BrowserSession:
         *,
         allow_unresolved_dns: bool = True,
     ) -> Any:
+        response_kwargs = {
+            "status": final_response.status,
+            "reason": final_response.status_text or StatusText.get(final_response.status),
+            "encoding": "",
+            "cookies": {},
+            "headers": first_response.headers,
+            "request_headers": first_response.request.headers,
+            **engine.adaptor_arguments,
+        }
         response = await self._capture_snapshot(
-            build_html_response,
-            page,
-            state.context,
-            engine,
-            first_response,
-            final_response,
-            state.budget,
-            history=await engine._async_process_response_history(first_response),
+            build_html_response, page, response_kwargs, state.budget,
         )
         if click_spec is not None:
             click_result = await self._click_through_pages(
                 page,
-                state.context,
                 engine,
-                first_response,
-                final_response,
+                response_kwargs,
                 state.budget,
                 click_spec,
                 allow_unresolved_dns=allow_unresolved_dns,
-                cached_headers=(response.headers, response.request_headers),
             )
             if state.route_error is not None:
                 raise state.route_error

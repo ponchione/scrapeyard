@@ -27,7 +27,6 @@ from scrapeyard.engine.page_cache import (
     PageCache,
     PageCacheMiss,
     activate_page_cache,
-    canonical_cache_url,
 )
 from scrapeyard.engine.resilience import RetryableError
 from scrapeyard.engine.scrape_models import (
@@ -134,8 +133,7 @@ def test_cache_entries_are_keyed_by_canonical_url_fetcher_and_click_page(tmp_pat
     cache.store(BASE, "basic", html="<p>3</p>", final_url=BASE, status=200,
                 content_type="text/html", click_index=1)
 
-    assert canonical_cache_url("HTTPS://Shop.Example.test/list#x") == BASE
-    assert cache.load("https://SHOP.example.test/list", "basic").html == "<p>1</p>"
+    assert cache.load("HTTPS://SHOP.example.test/list#x", "basic").html == "<p>1</p>"
     assert cache.load(BASE, "dynamic").html == "<p>2</p>"
     assert cache.load(BASE, "basic", click_index=1).html == "<p>3</p>"
     assert cache.load(BASE, "stealthy") is None

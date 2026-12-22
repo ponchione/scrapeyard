@@ -11,10 +11,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName, RunBudget
-from scrapeyard.config.schema import FetcherType, RetryConfig, ScrapeConfig, TargetConfig
-from scrapeyard.engine.pagination import paginate_target, pagination_url_key, resolve_href
+from scrapeyard.config.schema import FetcherType, ScrapeConfig, TargetConfig
+from scrapeyard.engine.pagination import paginate_target, resolve_href
 from scrapeyard.engine.scraper import FetchOutcome, TargetResult
-from scrapeyard.engine.url_guard import URLResolutionError
+from scrapeyard.engine.url_guard import URLResolutionError, canonical_url_key
 from tests.unit.worker_helpers import run_scrape_task
 
 
@@ -22,10 +22,8 @@ class _Element:
     def __init__(
         self,
         href: str | None = None,
-        attributes: dict[str, str] | None = None,
     ) -> None:
         self.attrib = {}
-        self.attributes = attributes or {}
         if href is not None:
             self.attrib["href"] = href
 
@@ -49,22 +47,20 @@ class _Page:
 
 
 @pytest.mark.parametrize(
-    ("href", "attributes", "base_url", "expected"),
+    ("href", "base_url", "expected"),
     [
-        ("https://example.com/page2", None, "https://example.com/page1", "https://example.com/page2"),
-        ("next", None, "https://example.com/path/page1", "https://example.com/path/next"),
-        (None, {"href": "http://example.org/other"}, "http://example.org/", "http://example.org/other"),
-        (None, None, "http://example.com/", None),
-        ("/search", None, "https://example.com/products/page", "https://example.com/search"),
+        ("https://example.com/page2", "https://example.com/page1", "https://example.com/page2"),
+        ("next", "https://example.com/path/page1", "https://example.com/path/next"),
+        (None, "http://example.com/", None),
+        ("/search", "https://example.com/products/page", "https://example.com/search"),
     ],
 )
 def test_resolve_href(
     href: str | None,
-    attributes: dict[str, str] | None,
     base_url: str,
     expected: str | None,
 ) -> None:
-    assert resolve_href(_Element(href=href, attributes=attributes), base_url) == expected
+    assert resolve_href(_Element(href=href), base_url) == expected
 
 
 @pytest.mark.parametrize(
@@ -79,8 +75,8 @@ def test_resolve_href(
         ("https://[2001:0db8::1]/products", "https://[2001:db8::1]:443/products"),
     ],
 )
-def test_pagination_url_key_uses_canonical_url_identity(first: str, second: str):
-    assert pagination_url_key(first) == pagination_url_key(second)
+def test_canonical_url_key_unifies_spellings_of_one_page(first: str, second: str):
+    assert canonical_url_key(first) == canonical_url_key(second)
 
 
 @pytest.mark.parametrize(
@@ -90,8 +86,8 @@ def test_pagination_url_key_uses_canonical_url_identity(first: str, second: str)
         ("https://example.com/products?page=1", "https://example.com/products?page=2"),
     ],
 )
-def test_pagination_url_key_distinguishes_port_and_query(first: str, second: str):
-    assert pagination_url_key(first) != pagination_url_key(second)
+def test_canonical_url_key_distinguishes_port_and_query(first: str, second: str):
+    assert canonical_url_key(first) != canonical_url_key(second)
 
 
 async def _run_paginate(
@@ -101,10 +97,8 @@ async def _run_paginate(
     pagination_cfg: dict[str, Any] | None = None,
     with_pagination: bool = True,
     fetch_page: Any = None,
-    extract_page_data: Any = None,
+    extract_page: Any = None,
     initial_data: list[dict[str, Any]] | None = None,
-    proxy_url: str | None = None,
-    artifacts_dir: str | None = None,
     budget: RunBudget | None = None,
 ) -> tuple[TargetResult, Any, Any]:
     target_payload: dict[str, Any] = {
@@ -127,24 +121,14 @@ async def _run_paginate(
         debug={"final_url": target.url},
     )
     fetch_mock = AsyncMock() if fetch_page is None else fetch_page
-    extract_mock = MagicMock(return_value=[{"title": "second"}]) if extract_page_data is None else extract_page_data
-    kwargs: dict[str, Any] = {}
-    if budget is not None:
-        kwargs["budget"] = budget
+    extract_mock = MagicMock(return_value=[{"title": "second"}]) if extract_page is None else extract_page
     await paginate_target(
         page=page,
         target=target,
         result=result,
-        fetch_target_page=fetch_mock,
-        extract_page_data=extract_mock,
-        retry_handler=MagicMock(spec=RetryConfig),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status={500},
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=proxy_url,
-        artifacts_dir=artifacts_dir,
-        **kwargs,
+        fetch_page=fetch_mock,
+        extract_page=extract_mock,
+        budget=budget,
     )
     return result, fetch_mock, extract_mock
 
@@ -169,15 +153,13 @@ async def test_paginate_target_fetches_follow_on_pages_and_updates_result(pagina
         page=page,
         pagination_cfg=pagination_cfg,
         fetch_page=fetch_page,
-        proxy_url="http://proxy:8080",
-        artifacts_dir="/tmp/artifacts",
     )
 
     assert result.pages_scraped == 2
     assert result.pagination_stop_reason == "exhausted"
     assert result.data == [{"title": "first"}, {"title": "second"}]
     fetch_mock.assert_awaited_once()
-    assert fetch_mock.await_args.args[2] == "https://example.com/page-2"
+    assert fetch_mock.await_args.args[0] == "https://example.com/page-2"
 
 
 @pytest.mark.asyncio
@@ -295,7 +277,7 @@ async def test_pagination_result_matches_shared_consumer_contract(scenario, monk
     page = _Page([_Element("?page=2")] if scenario == "capped" else [])
     fetch_page = AsyncMock(return_value=FetchOutcome(page=page, debug={}))
     monkeypatch.setattr(scraper, "_fetch_target_page", fetch_page)
-    monkeypatch.setattr(scraper, "_selector_debug", lambda *_: {})
+    monkeypatch.setattr(scraper, "_selector_debug", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(
         scraper, "_extract_page_data",
         lambda *args, **kwargs: [
@@ -327,7 +309,7 @@ async def test_paginate_target_enforces_aggregate_record_budget_across_pages():
         )
     )
 
-    def reserve_page_before_extraction(_page, _target):
+    def reserve_page_before_extraction(_page):
         budget.reserve_extracted_records(2)
         raise AssertionError("over-limit page must not be materialized")
 
@@ -337,13 +319,12 @@ async def test_paginate_target_enforces_aggregate_record_budget_across_pages():
             pagination_cfg={"next": "a.next", "max_pages": 2},
             initial_data=[{"title": "first"}, {"title": "second"}],
             fetch_page=fetch_page,
-            extract_page_data=reserve_page_before_extraction,
+            extract_page=reserve_page_before_extraction,
             budget=budget,
         )
 
     assert exc_info.value.limit_name is BudgetLimitName.extracted_records
     assert exc_info.value.observed_amount == 4
-    assert fetch_page.await_args.args[-1] is budget
 
 
 @pytest.mark.asyncio
@@ -356,9 +337,8 @@ async def test_paginated_fetch_uses_one_overall_deadline():
         max_browser_debug_bytes=1000,
     )
 
-    async def blocked_fetch(*args):
-        passed_budget = args[-1]
-        await passed_budget.wait_for(asyncio.Event().wait())
+    async def blocked_fetch(_url):
+        await budget.wait_for(asyncio.Event().wait())
 
     with pytest.raises(BudgetExceeded) as exc_info:
         await _run_paginate(
@@ -404,7 +384,7 @@ async def test_blocking_pagination_dns_does_not_block_event_loop(monkeypatch):
             page=_Page([_Element("/page-2")]),
             pagination_cfg={"next": "a.next", "max_pages": 2},
             fetch_page=fetch_page,
-            extract_page_data=MagicMock(return_value=[]),
+            extract_page=MagicMock(return_value=[]),
         )
     )
     try:

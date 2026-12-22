@@ -49,8 +49,6 @@ class PageCacheMiss(ScrapeStop):
             reason
             or f"Page cache miss for {location}; replay makes no requests"
         )
-        self.url = url
-        self.click_index = click_index
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +60,6 @@ class CachedPage:
     fetcher: str
     recorded_at: str
     click_pagination: dict[str, Any] | None = None
-
-
-def canonical_cache_url(url: str) -> str:
-    """Scheme/host/path/query identity of a page; fragments never select content."""
-    return canonical_url_key(url)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +74,7 @@ class PageCache:
         return cls(mode=mode, root=Path(cache_dir) / safe_path_part(project, label="project"))
 
     def _paths(self, url: str, fetcher: str, click_index: int) -> tuple[Path, Path]:
-        key = f"{fetcher}\n{canonical_cache_url(url)}\n{click_index}"
+        key = f"{fetcher}\n{canonical_url_key(url)}\n{click_index}"
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         directory = self.root / digest[:2]
         return directory / f"{digest}.html", directory / f"{digest}.json"

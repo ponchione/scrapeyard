@@ -7,7 +7,7 @@ import inspect
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -17,9 +17,6 @@ from rebrowser_playwright.async_api import TimeoutError as RebrowserPlaywrightTi
 from scrapling import PlayWrightFetcher, StealthyFetcher
 from scrapling.engines.constants import DEFAULT_DISABLED_RESOURCES
 from scrapling.engines.toolbelt.custom import ResponseEncoding
-from scrapling.engines.toolbelt.navigation import (
-    async_intercept_route as scrapling_async_intercept_route,
-)
 
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName, RunBudget
 from scrapeyard.common.traffic import url_hostname, url_site
@@ -64,9 +61,6 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _T = TypeVar("_T")
 _DEFAULT_BROWSER_CONFIG = BrowserConfig()
-_DEFAULT_BROWSER_SETTINGS: dict[str, Any] = redact_sensitive_mapping(
-    _DEFAULT_BROWSER_CONFIG.model_dump(mode="json")
-)
 
 
 async def _await_with_budget(awaitable: Awaitable[_T], budget: RunBudget | None) -> _T:
@@ -75,38 +69,8 @@ async def _await_with_budget(awaitable: Awaitable[_T], budget: RunBudget | None)
     return await budget.wait_for(awaitable)
 
 
-_BROWSER_BLOCK_RESOURCES: ContextVar[bool | None] = ContextVar(
-    "scrapeyard_browser_block_resources",
-    default=None,
-)
-_BROWSER_REQUIRE_RESOLVED_DNS: ContextVar[bool] = ContextVar(
-    "scrapeyard_browser_require_resolved_dns",
-    default=False,
-)
-_BROWSER_RUN_BUDGET: ContextVar[RunBudget | None] = ContextVar(
-    "scrapeyard_browser_run_budget",
-    default=None,
-)
-_BROWSER_BLOCKED_REQUESTS: ContextVar[list[dict[str, str]] | None] = ContextVar(
-    "scrapeyard_browser_blocked_requests",
-    default=None,
-)
-_BROWSER_TARGET_ORIGIN: ContextVar[tuple[str, str, int] | None] = ContextVar(
-    "scrapeyard_browser_target_origin",
-    default=None,
-)
-_BROWSER_ORIGIN_SCOPED_HEADERS: ContextVar[frozenset[str]] = ContextVar(
-    "scrapeyard_browser_origin_scoped_headers",
-    default=frozenset(),
-)
-_BROWSER_SUBREQUEST_FILTER: ContextVar[SubrequestFilter | None] = ContextVar(
-    "scrapeyard_browser_subrequest_filter",
-    default=None,
-)
-
-
 class BrowserPageActionError(RuntimeError):
-    """Raised when Scrapling swallowed a configured browser action failure."""
+    """Raised when a configured browser action failed."""
 
     def __init__(self, message: str, *, debug: dict[str, Any]) -> None:
         self.debug = debug
@@ -122,27 +86,6 @@ class BrowserTransportTimeout(TimeoutError):
 
 
 _BROWSER_TIMEOUT_ERRORS = (PlaywrightTimeoutError, RebrowserPlaywrightTimeoutError)
-
-
-async def _request_header_mapping(
-    request: Any,
-    *,
-    excluded: frozenset[str] = frozenset(),
-) -> dict[str, str] | None:
-    all_headers = getattr(request, "all_headers", None)
-    if callable(all_headers):
-        headers = all_headers()
-        if inspect.isawaitable(headers):
-            headers = await headers
-    else:
-        headers = getattr(request, "headers", None)
-    if not hasattr(headers, "items"):
-        return None
-    return {
-        name_str: str(value)
-        for name, value in headers.items()
-        if (name_str := str(name)).lower() not in excluded
-    }
 
 
 def _is_top_level_navigation(request: Any) -> bool:
@@ -163,53 +106,47 @@ def _bounded_append(items: list[dict[str, Any]], entry: dict[str, Any], *, limit
         del items[: len(items) - limit]
 
 
-def _record_blocked_request(request_url: str, kind: str) -> str:
-    """Add a request the guard refused to the fetch's diagnostics; return its safe URL."""
-    safe_request_url = truncate_text(redact_userinfo_in_url(request_url), _EVENT_TEXT_CHARS)
-    blocked_requests = _BROWSER_BLOCKED_REQUESTS.get()
-    if blocked_requests is not None:
-        _bounded_append(
-            blocked_requests,
-            {"kind": kind, "url": safe_request_url},
-            limit=_MAX_BLOCKED_REQUESTS,
-        )
-    return safe_request_url
+@dataclass(frozen=True, slots=True)
+class RouteGuard:
+    """Decide one page fetch's browser requests: release each, strip its headers, or block it."""
 
+    block_resources: bool = False
+    require_resolved_dns: bool = False
+    budget: RunBudget | None = None
+    subrequest_filter: SubrequestFilter | None = None
+    # Lowercase names of headers that only target_origin may receive.
+    scoped_headers: frozenset[str] = frozenset()
+    target_origin: tuple[str, str, int] | None = None
+    # Requests refused so far, for the fetch's diagnostics.
+    blocked_requests: list[dict[str, str]] = field(default_factory=list)
 
-async def _guarded_async_intercept_route(route: Any) -> None:
-    """Scrapling route handler wrapper that blocks unsafe browser requests."""
-    block_resources = _BROWSER_BLOCK_RESOURCES.get()
-    request = route.request
-    request_url = getattr(request, "url", "")
-    resource_type = getattr(request, "resource_type", None)
+    async def __call__(self, route: Any) -> None:
+        request = route.request
+        request_url: str = request.url
+        if self.block_resources and request.resource_type in DEFAULT_DISABLED_RESOURCES:
+            logger.debug(
+                'Blocking background resource "%s" of type "%s"',
+                redact_userinfo_in_url(request_url),
+                request.resource_type,
+            )
+            await route.abort()
+            return
 
-    if block_resources and resource_type in DEFAULT_DISABLED_RESOURCES:
-        logger.debug(
-            'Blocking background resource "%s" of type "%s"',
-            redact_userinfo_in_url(str(request_url)),
-            resource_type,
-        )
-        await route.abort()
-        return
+        if (
+            self.subrequest_filter is not None
+            and self.subrequest_filter.blocks(request_url)
+            and not _is_top_level_navigation(request)
+        ):
+            logger.debug("Blocking configured subrequest to host %s", url_hostname(request_url))
+            await route.abort()
+            return
 
-    subrequest_filter = _BROWSER_SUBREQUEST_FILTER.get()
-    if (
-        subrequest_filter is not None
-        and isinstance(request_url, str)
-        and subrequest_filter.blocks(request_url)
-        and not _is_top_level_navigation(request)
-    ):
-        logger.debug("Blocking configured subrequest to host %s", url_hostname(request_url))
-        await route.abort()
-        return
-
-    if isinstance(request_url, str) and request_url:
         try:
             await assert_public_url_in_run(
                 assert_public_url,
                 request_url,
-                run_budget=_BROWSER_RUN_BUDGET.get(),
-                allow_unresolved=not _BROWSER_REQUIRE_RESOLVED_DNS.get(),
+                run_budget=self.budget,
+                allow_unresolved=not self.require_resolved_dns,
             )
         except URLResolutionError:
             # Never release an unvalidated request. For the document, failing
@@ -219,41 +156,38 @@ async def _guarded_async_intercept_route(route: Any) -> None:
             if _is_top_level_navigation(request):
                 await route.abort()
                 raise
-            safe_request_url = _record_blocked_request(request_url, "unresolved_request")
             logger.warning(
                 "Dropped browser subrequest to an unresolvable host: %s",
-                safe_request_url,
+                self._record_blocked(request_url, "unresolved_request"),
             )
             await route.abort()
             return
         except UnsafeURLError:
-            safe_request_url = _record_blocked_request(request_url, "request")
             logger.warning(
                 "Blocked browser request to non-public URL: %s",
-                safe_request_url,
+                self._record_blocked(request_url, "request"),
             )
             await route.abort()
             raise
 
-    scoped_headers = _BROWSER_ORIGIN_SCOPED_HEADERS.get()
-    if scoped_headers:
-        target_origin = _BROWSER_TARGET_ORIGIN.get()
-        request_origin = canonical_url_origin(request_url) if isinstance(request_url, str) else None
-        if target_origin is None or request_origin != target_origin:
-            filtered = await _request_header_mapping(request, excluded=scoped_headers)
-            if filtered is None:
-                await route.abort()
-                raise UnsafeURLError(
-                    "Browser could not safely remove target-origin headers from a "
-                    "cross-origin request"
-                )
-            await route.continue_(headers=filtered)
+        if self.scoped_headers and (
+            self.target_origin is None or canonical_url_origin(request_url) != self.target_origin
+        ):
+            await route.continue_(headers={
+                name: value
+                for name, value in (await request.all_headers()).items()
+                if name.lower() not in self.scoped_headers
+            })
             return
+        await route.continue_()
 
-    if block_resources is None:
-        await scrapling_async_intercept_route(route)
-        return
-    await route.continue_()
+    def _record_blocked(self, request_url: str, kind: str) -> str:
+        """Add a refused request to the diagnostics; return its safe URL."""
+        safe_url = truncate_text(redact_userinfo_in_url(request_url), _EVENT_TEXT_CHARS)
+        _bounded_append(
+            self.blocked_requests, {"kind": kind, "url": safe_url}, limit=_MAX_BLOCKED_REQUESTS,
+        )
+        return safe_url
 
 
 def _uncache_response_encoding() -> None:
@@ -268,93 +202,33 @@ def _uncache_response_encoding() -> None:
 _uncache_response_encoding()
 
 
-def _safe_text_attr(value: Any, attr: str) -> str | None:
-    try:
-        raw = getattr(value, attr, None)
-    except Exception:
-        return None
-    if raw is None:
-        return None
-    if callable(raw):
-        try:
-            raw = raw()
-        except Exception:
-            return None
-    text = truncate_text(redact_userinfo_in_text(coerce_to_text(raw)), _EVENT_TEXT_CHARS)
-    return text or None
+def _event_text(value: str) -> str:
+    return truncate_text(redact_userinfo_in_text(value), _EVENT_TEXT_CHARS)
 
 
-def _register_page_listener(
-    page: Any,
-    event: str,
-    handler: Callable[[Any], None],
-) -> None:
-    if not hasattr(page, "on"):
-        return
-    try:
-        page.on(event, handler)
-    except Exception as exc:
-        logger.debug(
-            "Failed to register browser %s capture: %s: %s",
-            event,
-            type(exc).__name__,
-            _exception_text(exc),
-        )
+def register_page_capture(page: Any, capture: dict[str, Any]) -> None:
+    """Record *page*'s console messages and failed requests in *capture*."""
+    capture["console_messages"] = []
+    capture["request_failures"] = []
 
-
-def _register_console_capture(page: Any, capture: dict[str, Any]) -> None:
     def _on_console(message: Any) -> None:
-        entry = {
-            "type": _safe_text_attr(message, "type") or "unknown",
-            "text": _safe_text_attr(message, "text") or "",
-        }
+        entry = {"type": message.type, "text": _event_text(message.text)}
         _bounded_append(capture["console_messages"], entry, limit=_MAX_CONSOLE_MESSAGES)
 
-    _register_page_listener(page, "console", _on_console)
-
-
-def _register_request_failure_capture(page: Any, capture: dict[str, Any]) -> None:
     def _on_request_failed(request: Any) -> None:
-        failure: Any = None
-        try:
-            raw = getattr(request, "failure", None)
-            failure = raw() if callable(raw) else raw
-        except Exception:
-            failure = None
-        if isinstance(failure, str):
-            error_text = truncate_text(redact_userinfo_in_text(failure), _EVENT_TEXT_CHARS)
-        else:
-            error_text = _safe_text_attr(failure, "error_text") or ""
         entry = {
-            "url": _safe_text_attr(request, "url") or "",
-            "method": _safe_text_attr(request, "method") or "unknown",
-            "resource_type": _safe_text_attr(request, "resource_type") or "unknown",
-            "error_text": error_text,
+            "url": _event_text(request.url),
+            "method": request.method,
+            "resource_type": request.resource_type,
+            "error_text": _event_text(request.failure or ""),
         }
         _bounded_append(capture["request_failures"], entry, limit=_MAX_REQUEST_FAILURES)
 
-    _register_page_listener(page, "requestfailed", _on_request_failed)
-
-
-def _default_browser_settings() -> dict[str, Any]:
-    return {
-        key: (
-            list(value)
-            if isinstance(value, list)
-            else dict(value)
-            if isinstance(value, dict)
-            else value
-        )
-        for key, value in _DEFAULT_BROWSER_SETTINGS.items()
-    }
+    page.on("console", _on_console)
+    page.on("requestfailed", _on_request_failed)
 
 
 def default_debug_blob(fetcher_type: FetcherType, target: TargetConfig, url: str) -> dict[str, Any]:
-    browser_settings = (
-        _default_browser_settings()
-        if target.browser is None
-        else redact_sensitive_mapping(target.browser.model_dump(mode="json"))
-    )
     return {
         "fetcher": fetcher_type.value,
         "final_url": url,
@@ -366,7 +240,9 @@ def default_debug_blob(fetcher_type: FetcherType, target: TargetConfig, url: str
         "screenshot_path": None,
         "console_messages": [],
         "request_failures": [],
-        "browser_settings": browser_settings,
+        "browser_settings": redact_sensitive_mapping(
+            target_browser_config(target).model_dump(mode="json")
+        ),
     }
 
 
@@ -437,25 +313,7 @@ async def _click_selector(page: Any, selector: str, timeout_ms: int | None) -> N
 
 async def _wait_for_selector(page: Any, selector: str, timeout_ms: int | None) -> None:
     kwargs = {} if timeout_ms is None else {"timeout": timeout_ms}
-    wait_for_selector = getattr(page, "wait_for_selector", None)
-    if callable(wait_for_selector):
-        await wait_for_selector(selector, **kwargs)
-        return
-    locator = page.locator(selector)
-    await locator.wait_for(**kwargs)
-
-
-async def _scroll_once(page: Any, pixels: int) -> None:
-    mouse = getattr(page, "mouse", None)
-    wheel = getattr(mouse, "wheel", None)
-    if callable(wheel):
-        await wheel(0, pixels)
-        return
-    evaluate = getattr(page, "evaluate", None)
-    if callable(evaluate):
-        await evaluate("(distance) => window.scrollBy(0, distance)", pixels)
-        return
-    raise AttributeError("Page does not support mouse wheel or evaluate scrolling")
+    await page.wait_for_selector(selector, **kwargs)
 
 
 async def _run_post_action_waits(page: Any, action: BrowserActionConfig) -> None:
@@ -479,7 +337,7 @@ async def _run_browser_action(page: Any, action: BrowserActionConfig) -> None:
         return
     if action.type == BrowserActionType.scroll:
         for _ in range(action.times):
-            await _scroll_once(page, action.pixels)
+            await page.mouse.wheel(0, action.pixels)
             if action.wait_ms is not None:
                 await page.wait_for_timeout(action.wait_ms)
         return
@@ -683,13 +541,8 @@ async def capture_browser_state(
     artifacts_dir: str | None,
     capture: dict[str, Any],
     budget: RunBudget | None = None,
-    register_listeners: bool = True,
+    require_resolved_dns: bool = False,
 ) -> Any:
-    capture.setdefault("console_messages", [])
-    capture.setdefault("request_failures", [])
-    if register_listeners:
-        _register_console_capture(page, capture)
-        _register_request_failure_capture(page, capture)
     if browser is not None and browser.click_selector:
         try:
             await _await_with_budget(
@@ -716,7 +569,7 @@ async def capture_browser_state(
             assert_public_url,
             capture["final_url"],
             run_budget=budget,
-            allow_unresolved=not _BROWSER_REQUIRE_RESOLVED_DNS.get(),
+            allow_unresolved=not require_resolved_dns,
         )
     try:
         title = await _await_with_budget(page.title(), budget)
@@ -765,18 +618,8 @@ async def capture_browser_state(
     return page
 
 
-def _fetch_accepts_kwarg(fetch_method: Any, name: str) -> bool:
-    try:
-        params = inspect.signature(fetch_method).parameters
-    except (TypeError, ValueError):
-        return False
-    return name in params or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
-
-
 async def fetch_browser_response(
-    fetcher_cls: BrowserSession,
+    session: BrowserSession,
     url: str,
     target: TargetConfig,
     fetcher_type: FetcherType,
@@ -788,20 +631,18 @@ async def fetch_browser_response(
     response_observer: Callable[[], None] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     capture: dict[str, Any] = {}
-    action_exc: BaseException | None = None
-    attached_pages: list[Any] = []
     browser = target_browser_config(target)
-
-    def _on_page(page: Any) -> None:
-        capture.setdefault("console_messages", [])
-        capture.setdefault("request_failures", [])
-        _register_console_capture(page, capture)
-        _register_request_failure_capture(page, capture)
-        attached_pages.append(page)
+    guard = RouteGuard(
+        block_resources=browser.disable_resources,
+        require_resolved_dns=require_resolved_dns,
+        budget=budget,
+        subrequest_filter=SubrequestFilter.for_target(browser, target.url),
+        scoped_headers=frozenset(name.lower() for name in browser.extra_headers),
+        target_origin=canonical_url_origin(target.url),
+    )
 
     async def _page_action(page: Any) -> Any:
-        nonlocal action_exc
-        # Scrapling invokes this only after navigation has produced a page, so
+        # The session calls this only after navigation has produced a page, so
         # availability is known even if local debug capture exhausts the run.
         if response_observer is not None:
             response_observer()
@@ -813,10 +654,9 @@ async def fetch_browser_response(
                 artifacts_dir=artifacts_dir,
                 capture=capture,
                 budget=budget,
-                register_listeners=not any(seen is page for seen in attached_pages),
+                require_resolved_dns=require_resolved_dns,
             )
-        except BudgetExceeded as exc:
-            action_exc = exc
+        except BudgetExceeded:
             raise
         except Exception as exc:
             message = truncate_text(_exception_text(exc), _EVENT_TEXT_CHARS)
@@ -825,85 +665,40 @@ async def fetch_browser_response(
                 "message": message,
             }
             if isinstance(exc, UnsafeURLError):
-                action_exc = exc
                 raise
-            page_action_error = BrowserPageActionError(
+            raise BrowserPageActionError(
                 f"Browser page action failed: {message}",
                 debug=capture,
-            )
-            action_exc = page_action_error
-            raise page_action_error from exc
+            ) from exc
 
     call_kwargs["page_action"] = _page_action
-    call_kwargs["disable_resources"] = True
     click_spec = click_pagination_spec(target)
     if click_spec is not None:
         call_kwargs["click_pagination"] = click_spec
-    blocked_requests: list[dict[str, str]] = []
-    guard_token = _BROWSER_BLOCK_RESOURCES.set(browser.disable_resources)
-    dns_token = _BROWSER_REQUIRE_RESOLVED_DNS.set(require_resolved_dns)
-    budget_token = _BROWSER_RUN_BUDGET.set(budget)
-    blocked_token = _BROWSER_BLOCKED_REQUESTS.set(blocked_requests)
-    origin_token = _BROWSER_TARGET_ORIGIN.set(canonical_url_origin(target.url))
-    headers_token = _BROWSER_ORIGIN_SCOPED_HEADERS.set(
-        frozenset(name.lower() for name in browser.extra_headers)
+    fetch = session.fetch(
+        url,
+        call_kwargs,
+        guard,
+        budget=budget,
+        site=url_site(target.url),
+        on_page=lambda page: register_page_capture(page, capture),
+        allow_unresolved_dns=not require_resolved_dns,
     )
-    filter_token = _BROWSER_SUBREQUEST_FILTER.set(SubrequestFilter.for_target(browser, target.url))
     try:
-        fetch_kwargs: dict[str, Any] = {
-            "budget": budget,
-            "site": url_site(target.url),
-        }
-        if _fetch_accepts_kwarg(fetcher_cls.fetch, "on_page"):
-            fetch_kwargs["on_page"] = _on_page
-        if _fetch_accepts_kwarg(fetcher_cls.fetch, "allow_unresolved_dns"):
-            fetch_kwargs["allow_unresolved_dns"] = not require_resolved_dns
-        fetch = fetcher_cls.fetch(
-            url, call_kwargs, _guarded_async_intercept_route, **fetch_kwargs,
-        )
-        try:
-            response = await fetch if budget is None else await budget.wait_for_owned(fetch)
-        except _BROWSER_TIMEOUT_ERRORS as exc:
-            capture.pop("_html_excerpt_captured", None)
-            capture.pop("_page_title_captured", None)
-            original_debug = getattr(exc, "debug", None)
-            timeout_debug = dict(original_debug) if isinstance(original_debug, dict) else {}
-            timeout_debug.update(capture)
-            if blocked_requests:
-                timeout_debug["blocked_requests"] = blocked_requests
-            raise BrowserTransportTimeout(str(exc), debug=timeout_debug) from exc
-        except Exception as exc:
-            captured_action_exc = action_exc
-            capture.pop("_html_excerpt_captured", None)
-            capture.pop("_page_title_captured", None)
-            if blocked_requests:
-                capture["blocked_requests"] = blocked_requests
-            if blocked_requests or (isinstance(exc, UnsafeURLError) and captured_action_exc is exc):
-                try:
-                    cast(Any, exc).debug = capture
-                except Exception as attach_exc:
-                    logger.debug(
-                        "Could not attach browser diagnostics to %s: %s",
-                        type(exc).__name__,
-                        type(attach_exc).__name__,
-                    )
-            raise
-    finally:
-        _BROWSER_SUBREQUEST_FILTER.reset(filter_token)
-        _BROWSER_RUN_BUDGET.reset(budget_token)
-        _BROWSER_ORIGIN_SCOPED_HEADERS.reset(headers_token)
-        _BROWSER_TARGET_ORIGIN.reset(origin_token)
-        _BROWSER_BLOCKED_REQUESTS.reset(blocked_token)
-        _BROWSER_REQUIRE_RESOLVED_DNS.reset(dns_token)
-        _BROWSER_BLOCK_RESOURCES.reset(guard_token)
-    if blocked_requests:
-        capture["blocked_requests"] = blocked_requests
-    if action_exc is not None:
+        response = await fetch if budget is None else await budget.wait_for_owned(fetch)
+    except Exception as exc:
+        # These two only tell populate_fetch_debug what the page itself reported.
         capture.pop("_html_excerpt_captured", None)
         capture.pop("_page_title_captured", None)
-        if isinstance(action_exc, UnsafeURLError):
-            cast(Any, action_exc).debug = capture
-        raise action_exc
+        if guard.blocked_requests:
+            capture["blocked_requests"] = guard.blocked_requests
+        if isinstance(exc, _BROWSER_TIMEOUT_ERRORS):
+            raise BrowserTransportTimeout(str(exc), debug=capture) from exc
+        if guard.blocked_requests or isinstance(exc, UnsafeURLError):
+            cast(Any, exc).debug = capture
+        raise
+    if guard.blocked_requests:
+        capture["blocked_requests"] = guard.blocked_requests
     return response, capture
 
 

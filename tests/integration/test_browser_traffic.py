@@ -328,7 +328,7 @@ async def test_a_crashed_renderer_is_reported_at_once_where_core_dumps_are_allow
             await session.fetch(
                 "http://www.example.test/catalog",
                 {"headless": True, "page_action": crash},
-                browser_debug._guarded_async_intercept_route,
+                browser_debug.RouteGuard(budget=budget),
                 budget=budget,
             )
     finally:

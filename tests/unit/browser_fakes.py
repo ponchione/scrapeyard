@@ -33,5 +33,7 @@ class ScriptedBrowserSession(BrowserSession):
         *,
         budget: RunBudget | None = None,
         site: str | None = None,
+        on_page: Callable[[Any], None] | None = None,
+        allow_unresolved_dns: bool = True,
     ) -> Any:
         return await self._script(url, call_kwargs, route_handler)
