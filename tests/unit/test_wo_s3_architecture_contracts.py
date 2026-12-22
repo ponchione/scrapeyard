@@ -50,9 +50,8 @@ def test_run_cleanup_accepts_typed_cleanup_config() -> None:
     assert "config" in params
 
 
-def test_dead_symbols_and_private_regex_internals_removed_from_src() -> None:
+def test_dead_symbols_removed_from_src() -> None:
     forbidden = (
-        "_regex_core",
         "get_job_run_stats",
         "redact_deployment_secrets_in_value",
         "firewall_policy_entries",

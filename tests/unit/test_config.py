@@ -828,6 +828,9 @@ class TestParseTransform:
             "(?#[)(?:a{100}){200}(?#])",
             r"(?fi)(?:[\x00-\U0010FFFF]{98}){99}",
             r"(?V1i)(?:[\x00-\U0010FFFF]{98}){99}",
+            "(?x)(?:a{100 }){200 }",
+            "#(?x)(?:a{100}){200}",
+            r"(?fi)(?:[ab\p{L}]{90}){100}",
         ],
     )
     def test_regex_refuses_counted_repeats_that_compile_large(self, pattern):
