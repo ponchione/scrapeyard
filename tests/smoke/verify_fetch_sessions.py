@@ -1,4 +1,4 @@
-"""Real-browser session checks; use the benchmark container/network invocation.
+"""Real-browser session checks, run in the container by run_container_browser_smoke.sh.
 
 Both session.public.test and session-other.public.test must resolve to this container.
 The loopback destination is deliberately forbidden by the production URL guard.

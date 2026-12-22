@@ -34,8 +34,10 @@ pull request and push to `main`, can be dispatched manually, and runs on a
 weekly Monday schedule. The CI workflow does not
 duplicate those audit jobs.
 
-Measured workflow timings, and why the lanes are shaped as they are, are in
-[ci-audit-2026-10-21.md](ci-audit-2026-10-21.md).
+A pull request that touches the runtime builds the production image in several
+lanes. That is deliberate: each lane proves that the image builds from pinned
+inputs on a clean host. Sharing one image would save about two minutes per lane
+and weaken that proof.
 
 The minimum supported interpreter is Python 3.12, which is `python3` on the
 Ubuntu 24.04 production host that runs the deployment and backup scripts. The

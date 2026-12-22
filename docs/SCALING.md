@@ -68,19 +68,12 @@ those paths and migrating existing ledgers, encrypted values, and retained
 records has a concrete implementation cost; the present review establishes no
 benefit sufficient to justify that migration.
 
-### Measurement and reproduction
+### Measurement
 
-Run from the checkout with the locked Poetry environment:
-
-```bash
-poetry run python scripts/benchmark_metadata.py --repeats 5
-```
-
-The benchmark creates and removes only temporary databases and artifact
-directories. It uses the production migrations, encrypted job/run/outbox writes,
+The benchmark used the production migrations, encrypted job/run/outbox writes,
 result-file writer, ownership-checked finalization, and authenticated `/jobs`
-route. It never starts Redis, scraping, a scheduler, or webhook delivery. Its
-scratch consolidation is not a legacy migration and must not be used as one.
+route, on temporary databases. It ran no Redis, scraping, scheduler, or webhook
+delivery.
 
 Each trial seeds 1,000 terminal parent jobs without run history, then executes
 eight batches of 12 new runs and 80 `/jobs?limit=100` reads: 96 runs and 640 reads
@@ -90,13 +83,11 @@ one-record result artifact, and finalizes with a webhook intent. Fetch/browser
 delays are omitted to concentrate storage pressure; this is a storage experiment,
 not the full release workload or an Eyebox operating-envelope qualification.
 API timing uses in-process ASGI requests, excluding the client semaphore wait.
-The benchmark raises its scratch API request limit to admit the measured reads.
 
 Five trials per layout, with rotating layout order, ran against application
 commit `ca4cdac7246abf760b9d3f1690c1a86b41705202`, Python 3.12.3 and SQLite
-3.45.1 on the local Linux host. [Raw observations](benchmarks/metadata-2026-09-07.jsonl)
-include environment details and every trial. Values below are medians across
-trials; API ranges show the minimum and maximum trial p95.
+3.45.1 on the local Linux host. Values below are medians across trials; API
+ranges show the minimum and maximum trial p95.
 
 | Layout | Runs/s | API p95 ms (range) | Writer connection wait p95 ms | Writer connection held p95 ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -118,12 +109,6 @@ exercise rollback of terminal state/webhook intent, cancellation, resumable
 cross-store deletion and retention, recovery, and backup/restore with results
 retained after job deletion. Those contracts remain the acceptance criteria for
 the retained design.
-
-Validation for this decision: `poetry run pytest -W error -q` passed 2,081 tests
-with 16 skipped and 88.50% coverage, including the unit and integration lifecycle
-and backup/restore checks. Ruff (`src tests scripts`), strict mypy (95 source
-files), and `poetry check --lock` also passed. Live Redis/browser and full release
-qualification were not run for this decision.
 
 Reopen the architecture decision when a concrete consistency requirement,
 measured maintenance cost, or representative persistence bottleneck warrants it.

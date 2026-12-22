@@ -220,45 +220,7 @@ def test_deploy_release_end_to_end_activating_backup_skips_recovery_without_syst
 
 
 # ---------------------------------------------------------------------------
-# 2. scripts/benchmark_metadata.py: readonly kwarg & shared_file layout
-# ---------------------------------------------------------------------------
-
-
-def test_benchmark_metadata_runs_all_layouts_and_emits_valid_json() -> None:
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts/benchmark_metadata.py"),
-            "--history",
-            "100",
-            "--batches",
-            "1",
-            "--repeats",
-            "1",
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-
-    assert result.returncode == 0, result.stderr
-    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    assert len(lines) == 4
-    assert lines[0]["history"] == 100
-    assert {entry["layout"] for entry in lines[1:]} == {
-        "separate",
-        "shared_connection",
-        "shared_file",
-    }
-    for entry in lines[1:]:
-        assert entry["jobs"] == 12
-        assert entry["reads"] == 80
-
-
-# ---------------------------------------------------------------------------
-# 3. scripts/run_release_qualification.sh: scan_diagnostics in on_exit
+# 2. scripts/run_release_qualification.sh: scan_diagnostics in on_exit
 # ---------------------------------------------------------------------------
 
 
@@ -376,7 +338,7 @@ def test_release_qualification_scan_failure_on_success_path_does_not_recreate_di
 
 
 # ---------------------------------------------------------------------------
-# 4. Dockerfile: Camoufox pre-warming in same layer before chmod -R a-w
+# 3. Dockerfile: Camoufox pre-warming in same layer before chmod -R a-w
 # ---------------------------------------------------------------------------
 
 
@@ -403,7 +365,7 @@ def test_dockerfile_prewarms_camoufox_before_making_cache_readonly_in_same_layer
 
 
 # ---------------------------------------------------------------------------
-# 5. scripts/deploy_production.sh: dynamic remote $HOME
+# 4. scripts/deploy_production.sh: dynamic remote $HOME
 # ---------------------------------------------------------------------------
 
 
@@ -542,7 +504,7 @@ def test_deploy_production_rejects_empty_or_unsafe_remote_home(
 
 
 # ---------------------------------------------------------------------------
-# 6. scripts/qualification_backup.py & security/backup.sh
+# 5. scripts/qualification_backup.py & security/backup.sh
 # ---------------------------------------------------------------------------
 
 
@@ -708,7 +670,7 @@ def test_backup_script_resume_does_not_disturb_active_locked_backup(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# 7. security/manage-release.sh: describe_outcome avoids SIGPIPE / word splitting
+# 6. security/manage-release.sh: describe_outcome avoids SIGPIPE / word splitting
 # ---------------------------------------------------------------------------
 
 
@@ -757,7 +719,7 @@ def test_manage_release_describe_outcome_handles_multiple_containers_without_sig
 
 
 # ---------------------------------------------------------------------------
-# 8. security/upload-release-r2.sh: creates missing parent directory
+# 7. security/upload-release-r2.sh: creates missing parent directory
 # ---------------------------------------------------------------------------
 
 
@@ -819,7 +781,7 @@ def test_upload_release_r2_creates_missing_work_root_before_mktemp(tmp_path: Pat
 
 
 # ---------------------------------------------------------------------------
-# 9. scripts/audit_dependencies.py: clean error on export-production RuntimeError
+# 8. scripts/audit_dependencies.py: clean error on export-production RuntimeError
 # ---------------------------------------------------------------------------
 
 

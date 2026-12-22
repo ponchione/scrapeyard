@@ -1,8 +1,6 @@
 services:
   redis:
     restart: "no"
-    networks:
-      - backend
 
   fixture:
     image: python:3.12.15-alpine3.24@sha256:1b668429b3511ab407d8e00648891631b0b1a4d7e15e3ca70f38ab5b91ad4ab4
@@ -45,10 +43,6 @@ services:
     ports:
       - "127.0.0.1:${SCRAPEYARD_SMOKE_API_PORT:-18420}:8420"
     depends_on:
-      egress-probe:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
       fixture:
         condition: service_healthy
     environment:
@@ -74,7 +68,6 @@ services:
       SCRAPEYARD_HEALTH_DISK_FREE_MIN_MB: "10"
       SCRAPEYARD_LOG_LEVEL: "INFO"
     networks:
-      backend:
       fixture-public:
         ipv4_address: 203.66.81.243
 

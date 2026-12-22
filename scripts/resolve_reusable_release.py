@@ -58,10 +58,6 @@ def find_reusable_release(
     *,
     repo: str,
     revision: str,
-    workflow: str = WORKFLOW_PATH,
-    branch: str = "main",
-    main_ref: str = "origin/main",
-    per_page: int = 30,
 ) -> dict[str, Any]:
     """Find a verified workflow_dispatch artifact on main matching *revision*.
 
@@ -76,13 +72,12 @@ def find_reusable_release(
         raise ValueError(f"invalid repository: {repo}")
     if not SHA40_RE.fullmatch(revision):
         raise ValueError(f"revision must be a 40-char lowercase commit SHA: {revision}")
-    if not _is_ancestor(revision, main_ref):
-        return {"reusable": False, "reason": f"{revision} is not an ancestor of {main_ref}"}
+    if not _is_ancestor(revision, "origin/main"):
+        return {"reusable": False, "reason": f"{revision} is not an ancestor of origin/main"}
 
-    workflow_file = Path(workflow).name
     runs_endpoint = (
-        f"repos/{repo}/actions/workflows/{workflow_file}/runs"
-        f"?event=workflow_dispatch&branch={branch}&status=success&per_page={per_page}"
+        f"repos/{repo}/actions/workflows/{Path(WORKFLOW_PATH).name}/runs"
+        "?event=workflow_dispatch&branch=main&status=success&per_page=30"
     )
     try:
         runs_payload = _gh_api_json(runs_endpoint)
@@ -94,9 +89,9 @@ def find_reusable_release(
         if not isinstance(run_item, dict):
             continue
         if (
-            run_item.get("path") != workflow
+            run_item.get("path") != WORKFLOW_PATH
             or run_item.get("event") != "workflow_dispatch"
-            or run_item.get("head_branch") != branch
+            or run_item.get("head_branch") != "main"
             or run_item.get("conclusion") != "success"
         ):
             continue
@@ -131,7 +126,7 @@ def find_reusable_release(
             "artifact_id": artifact_id,
             "artifact_name": expected_name,
             "digest": digest,
-            "reason": f"matched workflow_dispatch run {run_id} on {branch}",
+            "reason": f"matched workflow_dispatch run {run_id} on main",
         }
 
     return {
@@ -366,10 +361,6 @@ def main(argv: list[str] | None = None) -> int:
     find_parser = subparsers.add_parser("find", help="Find a reusable main release artifact")
     find_parser.add_argument("--repo", required=True)
     find_parser.add_argument("--revision", required=True)
-    find_parser.add_argument("--workflow", default=WORKFLOW_PATH)
-    find_parser.add_argument("--branch", default="main")
-    find_parser.add_argument("--main-ref", default="origin/main")
-    find_parser.add_argument("--per-page", type=int, default=30)
     find_parser.add_argument("--github-output", type=Path, default=None)
 
     fetch_parser = subparsers.add_parser("fetch", help="Download and verify a release artifact")
@@ -384,14 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "find":
-            result = find_reusable_release(
-                repo=args.repo,
-                revision=args.revision,
-                workflow=args.workflow,
-                branch=args.branch,
-                main_ref=args.main_ref,
-                per_page=args.per_page,
-            )
+            result = find_reusable_release(repo=args.repo, revision=args.revision)
             if args.github_output is not None:
                 _write_github_output(
                     args.github_output,
