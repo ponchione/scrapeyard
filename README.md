@@ -138,7 +138,7 @@ root deployment transaction instead of calling `docker compose up` directly:
 ```bash
 export SCRAPEYARD_PROXY_URL=https://scrape-proxy.example:8443
 export SCRAPEYARD_EGRESS_ALLOW_CIDRS=203.0.113.10/32  # proxy address, if needed
-sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS \
+sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS,SCRAPEYARD_API_CREDENTIALS,SCRAPEYARD_ENCRYPTION_KEYS,SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID \
   security/deploy-secure-compose.sh
 ```
 

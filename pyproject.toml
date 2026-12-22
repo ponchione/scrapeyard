@@ -127,7 +127,6 @@ directory = "htmlcov"
 title = "Scrapeyard coverage report"
 
 [build-system]
-# The image builds the package with pip, which fetches this backend; pin the
-# one Poetry itself uses, so the image and CI build with the same backend.
+# The backend Poetry itself uses, pinned so that every build uses the same one.
 requires = ["poetry-core==2.3.2"]
 build-backend = "poetry.core.masonry.api"

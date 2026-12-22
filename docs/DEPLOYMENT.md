@@ -344,12 +344,13 @@ liveness port, attempts the challenge from its own network namespace, then
 verifies liveness again. A reachable challenge, a merely closed/unroutable
 helper, or helper death during attestation aborts lifespan startup. Export the
 operator proxy (and public proxy CIDR when needed), then run the wrapper as
-root:
+root. `sudo` drops every variable it is not told to keep, so name the
+credentials and keys too unless a root-owned `.env` file holds them:
 
 ```bash
 export SCRAPEYARD_PROXY_URL=https://scrape-proxy.example:8443
 export SCRAPEYARD_EGRESS_ALLOW_CIDRS=203.0.113.10/32
-sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS \
+sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS,SCRAPEYARD_API_CREDENTIALS,SCRAPEYARD_ENCRYPTION_KEYS,SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID \
   security/deploy-secure-compose.sh
 ```
 
@@ -396,8 +397,9 @@ Two things follow from that chain having no exceptions:
 - An operator proxy cannot run on the Docker host itself.
   `SCRAPEYARD_EGRESS_ALLOW_CIDRS` opens only the forwarded policy.
 
-Nothing checks that the `INPUT` jump stays in place between deployments: the
-application's startup check tests forwarded traffic only. The jump is lost,
+Only the policy watch checks that the `INPUT` jump stays in place between
+deployments: the application's startup check tests forwarded traffic only. The
+jump is lost,
 until the policy is installed again, by `iptables -F`, `nft flush ruleset`
 (and so `systemctl restart nftables`, which also empties `DOCKER-USER`),
 `iptables-restore` without `-n` (as `netfilter-persistent` runs it), and
@@ -650,10 +652,10 @@ in isolation, then switch the deployment to the recovered volumes. Never try
 to downgrade by editing the migration ledger or restore over live writers.
 
 The artifact's fixture qualification does not qualify production proxy,
-capacity, ingress, monitoring or off-host backup installation. TD-22 remains
-open until candidate deployment, failed-candidate rejection and compatible
-rollback pass under the intended deployment controls without build-network
-access. Keep this operator evidence separately from automated fixture reports.
+capacity, ingress, monitoring or off-host backup installation. On a new host,
+candidate deployment, failed-candidate rejection and compatible rollback must
+each pass under the intended deployment controls without build-network access.
+Keep this operator evidence separately from automated fixture reports.
 
 ## Boot service and promotion
 
@@ -851,9 +853,8 @@ refusal. What it then does:
 - **Missing:** it installs the policy again with the same installer, checks
   once more, and leaves the application running. The journal gets a warning
   that names what was missing, and `/var/lib/scrapeyard/policy-restored.log`
-  gets a line with the time and the same text. Until an alert reads that
-  file (TD-20), it is the record that the policy was gone, for a minute or
-  so if the watch was running.
+  gets a line with the time and the same text. It is the record that the
+  policy was gone, for a minute or so if the watch was running.
 - **Missing, and it cannot be put back:** it stops the application, writes a
   `NOT PUT BACK` line to the same file, restarts `scrapeyard.service` and
   fails. The boot service installs the policy before it starts the
@@ -1171,8 +1172,9 @@ the promoted release (`scripts/qualification_backup.py`, described in
    stream compressed with zstd and encrypted with `age` to every recipient in
    `/etc/scrapeyard/backup-recipients`. The stream goes from `tar` straight
    into `age`. The unencrypted copy is removed as soon as it is packed.
-8. **Keeps the newest seven archives** on the host, hands the new one to
-   the upload hook if one is installed, and writes
+8. **Hands the new archive to the upload hook** if one is installed, then
+   keeps the newest seven archives on the host and the newest one of each of
+   the last seven UTC days, and writes
    `/var/lib/scrapeyard/backup-status.json`.
 
 The application is down from step 4 to step 6: the stop, the copy and the
@@ -1853,8 +1855,7 @@ idle application, so normally there are none.
 
 - **Off-host copies**, until an upload hook is installed and has been seen to
   work against the chosen store.
-- **Alerts.** Nothing tells the operator that a backup failed or that the
-  last one is old until monitoring reads the unit's state and
+- **Alerts**, until the host check is installed: it reads the unit's state and
   `completed_at` in the status file ([MONITORING.md](MONITORING.md)).
 - **The keyring and credentials**, which are kept by hand as described above.
 - **The store's own retention and access**, which are settings of the store.
@@ -2570,25 +2571,20 @@ kills, volume inode exhaustion, and host/network policy outside the process.
 
 ## Preflight Checks
 
-Run these before promoting a new deployment:
+Run these before promoting a new deployment. Production publishes no host port,
+so from the host use the application's fixed bridge address. If
+`SCRAPEYARD_ALLOWED_HOSTS` is set, it must include that address:
 
 ```bash
-curl -fsS http://127.0.0.1:8420/health
-```
-
-For deployments where Eyebox reaches Scrapeyard through the Docker host
-gateway, verify the same path from a container:
-
-```bash
-docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl \
-  -fsS http://host.docker.internal:8420/health
+SCRAPEYARD=http://172.30.0.250:8420
+curl -fsS "$SCRAPEYARD/health"
 ```
 
 Unauthenticated protected requests should fail when `SCRAPEYARD_API_CREDENTIALS` is
 set:
 
 ```bash
-curl -i http://127.0.0.1:8420/jobs
+curl -i "$SCRAPEYARD/jobs"
 ```
 
 Authenticated requests should work from Eyebox's network path:
@@ -2596,7 +2592,7 @@ Authenticated requests should work from Eyebox's network path:
 ```bash
 curl -fsS \
   -H "X-API-Key: $SCRAPEYARD_API_KEY" \
-  http://127.0.0.1:8420/jobs
+  "$SCRAPEYARD/jobs"
 ```
 
 Detailed monitoring requires its own least-privilege credential:
@@ -2604,7 +2600,7 @@ Detailed monitoring requires its own least-privilege credential:
 ```bash
 curl -fsS \
   -H "X-API-Key: $SCRAPEYARD_MONITOR_API_KEY" \
-  http://127.0.0.1:8420/health/ready
+  "$SCRAPEYARD/health/ready"
 ```
 
 Private target URLs should be rejected by config validation:
@@ -2623,7 +2619,7 @@ curl -i \
   -H "X-API-Key: $SCRAPEYARD_API_KEY" \
   -H "Content-Type: application/x-yaml" \
   --data-binary @/tmp/private-target.yaml \
-  http://127.0.0.1:8420/scrape
+  "$SCRAPEYARD/scrape"
 ```
 
 The expected response is `422` with an unsafe URL validation error.

@@ -34,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Verification scope
+        description: Verification scope ("all" leaves out "full", which takes up to two hours)
         required: true
         default: all
         type: choice
