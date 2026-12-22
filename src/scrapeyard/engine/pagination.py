@@ -12,10 +12,12 @@ from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.run_threads import run_thread_work
 from scrapeyard.config.schema import PaginationMode, TargetConfig
 from scrapeyard.engine.page_cache import earliest_recorded_at, replay_active
+from scrapeyard.engine.resilience import RetryableError
 from scrapeyard.engine.scrape_models import (
     CLICK_PAGINATION_ATTRIBUTE,
     ClickPaginationResult,
     ClickSnapshot,
+    FetchError,
     FetchOutcome,
     ScrapeStop,
     TargetResult,
@@ -228,6 +230,14 @@ async def paginate_target(
             # Keep pages already extracted; report why Scrapeyard stopped paginating.
             result.pagination_stop_reason = cast(Any, stop.pagination_stop_reason)
             result.errors.append(str(stop))
+            break
+        except (FetchError, RetryableError) as exc:
+            if exc.status != 404:
+                raise
+            # Usually the listing ended, but a page missing from its middle
+            # answers the same, so this never counts as exhausted.
+            result.pagination_stop_reason = "page_not_found"
+            result.errors.append(f"Page {page_number + 1} was not found (HTTP 404)")
             break
         await cancellation_checkpoint(
             cancellation_guard,

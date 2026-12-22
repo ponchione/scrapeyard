@@ -21,6 +21,9 @@ Bug fixes:
   emptied the grid before refilling it, a promotion tile came first, a script
   address mentioned a login page, or a page named its encoding only in a
   `<meta>` tag. Browser fetches retry reset, refused and dropped connections.
+- **Pagination:** a 404 after the first page keeps the target's records and ends
+  it with the new stop reason `page_not_found` and a note in `errors`. It used
+  to fail the target. The new reason never counts as `exhausted`.
 - **Startup:** runs that a killed process left `running` fail at once instead of
   after up to eleven minutes. A finished run whose webhook cannot be worked out
   no longer stops the service from starting.
@@ -30,6 +33,8 @@ Bug fixes:
 - **Memory:** a run waiting for browser memory closes its own idle browsers
   first. A regex transform that passed validation could take over 200 MB to
   compile; it is now rejected.
+- **Integrity warning:** the log line for results that are missing, corrupt,
+  unreadable or unsafe now names the first ten as `job_id/run_id:problem`.
 - **Secrets:** `GET /jobs/{id}` withholds a stored config it cannot parse. The
   old redaction could show secrets held in inline mappings.
 - **Operations:** Redis runs with `no-new-privileges`, like the other services.

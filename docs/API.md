@@ -87,6 +87,7 @@ samples. Each target summary (and target-group result) includes `pagination`:
 | `repeated_page` | A page-parameter or click-mode page returned exactly the records of an earlier page, or a click left the items unchanged. |
 | `unsafe_next_url` | Destination validation rejected the next link. |
 | `invalid_next_link` | A selected next-page element has no usable href. |
+| `page_not_found` | A page after the first answered 404. The earlier pages' records are kept, the target succeeds, and the 404 is appended to its `errors`. The listing may have ended there or be missing a page. |
 | `domain_guard` | Scrapeyard stopped before requesting the next page: the host's daily page budget is used or it is cooling down after an access denial. The reason is appended to the target's `errors`. |
 | `cache_miss` | Page-cache replay has no recording for the next page (or click page); no request was made. |
 | `not_configured` | No pagination configuration; coverage is unknown. |

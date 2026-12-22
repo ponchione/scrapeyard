@@ -19,11 +19,13 @@ from scrapeyard.engine import browser_session, pagination, scraper
 from scrapeyard.engine.browser_debug import click_pagination_spec, fetch_browser_response
 from scrapeyard.engine.browser_session import BrowserSession
 from scrapeyard.engine.pagination import paginate_target, with_query_param
+from scrapeyard.engine.resilience import RetryableError
 from scrapeyard.engine.scrape_models import (
     CLICK_PAGINATION_ATTRIBUTE,
     ClickPaginationResult,
     ClickPaginationSpec,
     ClickSnapshot,
+    FetchError,
     FetchOutcome,
     TargetResult,
 )
@@ -147,7 +149,7 @@ class _Page:
 
 async def _run_page_param(
     target: TargetConfig,
-    pages: list[tuple[_Page, list[dict[str, Any]]]],
+    pages: list[tuple[_Page, list[dict[str, Any]]] | Exception],
     monkeypatch: pytest.MonkeyPatch,
     *,
     first_data: list[dict[str, Any]] | None = None,
@@ -165,7 +167,10 @@ async def _run_page_param(
     page_data = {}
 
     async def fetch_page(url: str) -> FetchOutcome:
-        page, data = next(outcomes)
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        page, data = outcome
         page_data[id(page)] = data
         return FetchOutcome(page=page, debug={"final_url": url})
 
@@ -229,6 +234,24 @@ async def test_page_param_stops_when_a_page_repeats_earlier_records(monkeypatch:
     assert result.data == [{"title": "p1"}, {"title": "p2"}]
     assert result.pages_scraped == 2
     assert result.pagination_stop_reason == "repeated_page"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [FetchError, RetryableError])
+async def test_a_404_after_the_first_page_keeps_records_without_claiming_exhaustion(
+    monkeypatch: pytest.MonkeyPatch, error: type[FetchError] | type[RetryableError]
+):
+    target = _target({"page_param": "page", "max_pages": 10})
+
+    result, _ = await _run_page_param(
+        target, [(_Page(), [{"title": "p2"}]), error(404)], monkeypatch
+    )
+
+    assert result.data == [{"title": "p1"}, {"title": "p2"}]
+    assert result.pagination_stop_reason == "page_not_found"
+    assert result.errors == ["Page 3 was not found (HTTP 404)"]
+    with pytest.raises(error):
+        await _run_page_param(target, [error(403)], monkeypatch)
 
 
 @pytest.mark.asyncio
