@@ -138,7 +138,7 @@ root deployment transaction instead of calling `docker compose up` directly:
 ```bash
 export SCRAPEYARD_PROXY_URL=https://scrape-proxy.example:8443
 export SCRAPEYARD_EGRESS_ALLOW_CIDRS=203.0.113.10/32  # proxy address, if needed
-sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS \
+sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS,SCRAPEYARD_API_CREDENTIALS,SCRAPEYARD_ENCRYPTION_KEYS,SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID \
   security/deploy-secure-compose.sh
 ```
 
@@ -709,8 +709,6 @@ profile.
 | `SCRAPEYARD_WEBHOOK_MAX_DELIVERY_AGE_SECONDS` | `86400` | Maximum age from durable intent creation to another attempt (at most 30 days) |
 | `SCRAPEYARD_WEBHOOK_DISPATCH_CONCURRENCY` | `4` | Maximum simultaneous webhook HTTP attempts |
 | `SCRAPEYARD_WEBHOOK_DISPATCH_BATCH_SIZE` | `100` | Maximum due rows loaded into one bounded dispatch batch |
-| `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_MAX_SIZE` | `64` | Maximum hostname-isolated webhook HTTP client pools |
-| `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_IDLE_TTL_SECONDS` | `300` | Idle lifetime for a cached webhook HTTP client pool |
 | `SCRAPEYARD_WEBHOOK_DELIVERED_RETENTION_DAYS` | `7` | Full delivered-row inspection window before secret scrubbing |
 | `SCRAPEYARD_WEBHOOK_FAILED_RETENTION_DAYS` | `30` | Full failed-row inspection window before secret scrubbing |
 | `SCRAPEYARD_MAX_REQUEST_BYTES` | `262144` | Max request body size |

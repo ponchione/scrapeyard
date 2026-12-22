@@ -346,9 +346,8 @@ async def test_stale_sqlite_age_never_supersedes_present_redis_delivery(
     pool = get_worker_pool()
     scheduler = get_scheduler()
     assert pool._worker is not None
-    queued_at = utc_now() - timedelta(
-        seconds=scheduler._queued_claim_timeout_seconds + 1
-    )
+    claim_timeout = get_settings().workers_queued_claim_timeout_seconds
+    queued_at = utc_now() - timedelta(seconds=claim_timeout + 1)
     initial = await store.get_job(job_id)
 
     pool._worker.allow_pick_jobs = False
@@ -360,6 +359,7 @@ async def test_stale_sqlite_age_never_supersedes_present_redis_delivery(
             new_run_id="run-old-present",
             new_trigger="scheduled",
             queued_at=queued_at,
+            expected_config_yaml=initial.config_yaml,
         )
         assert queued is True
         await pool.enqueue(
@@ -374,6 +374,12 @@ async def test_stale_sqlite_age_never_supersedes_present_redis_delivery(
         manual = await client.post(f"/jobs/{job_id}/trigger")
 
         assert manual.status_code == 409
+        summary = await reconcile_stale_queued_jobs(
+            job_store=store,
+            worker_pool=pool,
+            queued_claim_timeout_seconds=claim_timeout,
+        )
+        assert (summary.inspected, summary.queue_present) == (1, 1)
         stored = await store.get_job(job_id)
         assert stored.current_run_id == "run-old-present"
         assert stored.updated_at == queued_at
@@ -381,6 +387,13 @@ async def test_stale_sqlite_age_never_supersedes_present_redis_delivery(
         assert await pool.queue_depths() == {"high": 0, "normal": 1, "low": 0}
     finally:
         pool._worker.allow_pick_jobs = True
+
+
+async def _wait_until_complete(pool: WorkerPool, run_ids: list[str]) -> None:
+    async with asyncio.timeout(10):
+        for run_id in run_ids:
+            while await pool.inspect_delivery(run_id) is not QueueDeliveryState.complete:
+                await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -423,7 +436,7 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
     pool._worker.poll_delay_s = 0.01
     pool._worker.allow_pick_jobs = False
     try:
-        running_handle = await pool.enqueue(
+        await pool.enqueue(
             "normal-running",
             "normal",
             run_id="priority-run-running",
@@ -431,7 +444,6 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
         pool._worker.allow_pick_jobs = True
         await asyncio.wait_for(started.wait(), timeout=2)
 
-        handles = []
         run_ids: dict[str, str] = {}
         # Freeze the enqueue millisecond and reverse the run-id ordering so the
         # assertion proves FIFO scores rather than Redis's lexical tie-break.
@@ -447,14 +459,9 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
                 for index, name in enumerate(names):
                     run_id = f"priority-run-{priority}-{99 - index:02d}"
                     run_ids[name] = run_id
-                    handle = await pool.enqueue(
-                        name,
-                        priority,
-                        run_id=run_id,
-                    )
-                    handles.append(handle)
+                    await pool.enqueue(name, priority, run_id=run_id)
 
-            duplicate = await pool.enqueue(
+            await pool.enqueue(
                 "must-not-run-duplicate",
                 "low",
                 run_id=run_ids["high-0"],
@@ -471,11 +478,7 @@ async def test_real_redis_priority_backlog_is_weighted_fifo_and_non_preemptive(
         assert seen == ["normal-running"]
         release_running.set()
 
-        await asyncio.gather(
-            running_handle.result(timeout=10, poll_delay=0.01),
-            duplicate.result(timeout=10, poll_delay=0.01),
-            *(handle.result(timeout=10, poll_delay=0.01) for handle in handles),
-        )
+        await _wait_until_complete(pool, ["priority-run-running", *run_ids.values()])
 
         assert seen[:7] == [
             "normal-running",
@@ -548,14 +551,9 @@ async def test_real_redis_priority_backlog_refills_each_freed_worker_slot(
     pool._worker.poll_delay_s = 0.01
     pool._worker.allow_pick_jobs = False
     try:
-        handles = [
-            await pool.enqueue(
-                name,
-                "normal",
-                run_id=f"parallel-refill-{name}",
-            )
-            for name in job_names
-        ]
+        run_ids = [f"parallel-refill-{name}" for name in job_names]
+        for name, run_id in zip(job_names, run_ids, strict=True):
+            await pool.enqueue(name, "normal", run_id=run_id)
         pool._worker.allow_pick_jobs = True
 
         await asyncio.gather(
@@ -571,9 +569,7 @@ async def test_real_redis_priority_backlog_refills_each_freed_worker_slot(
 
         for release in releases.values():
             release.set()
-        await asyncio.gather(
-            *(handle.result(timeout=10, poll_delay=0.01) for handle in handles)
-        )
+        await _wait_until_complete(pool, run_ids)
 
         assert max_active == 4
         assert await pool.queue_depths() == {"high": 0, "normal": 0, "low": 0}
@@ -904,7 +900,7 @@ async def test_real_arq_worker_finalization_creates_deterministic_intent(
     assert pool.redis is not None
     assert pool._worker is not None
     # Keep this lane focused on real arq finalization rather than external HTTP.
-    get_webhook_dispatcher()._accepting_tasks = False
+    get_webhook_dispatcher()._stopping = True
 
     response = await client.post(
         "/scrape",

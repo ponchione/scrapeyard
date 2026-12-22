@@ -65,13 +65,18 @@ def test_compact_json_size_rejects_what_the_encoder_rejects() -> None:
 # The persisted artifact options, and the stricter /results response options.
 _OPTION_SETS = [
     pytest.param({}, id="artifact"),
-    pytest.param({"ensure_ascii": False, "allow_nan": False, "default": None}, id="response"),
+    pytest.param({"strict": True}, id="response"),
 ]
 
 
-def _reference_json_bytes(data: Any, **options: Any) -> bytes:
+def _reference_json_bytes(data: Any, *, strict: bool = False) -> bytes:
     """Encode with the pure-Python walk of JSONEncoder.iterencode."""
-    encoder = json.JSONEncoder(separators=(",", ":"), **{"default": str, **options})
+    encoder = json.JSONEncoder(
+        separators=(",", ":"),
+        ensure_ascii=not strict,
+        allow_nan=not strict,
+        default=None if strict else str,
+    )
     return b"".join(chunk.encode("utf-8") for chunk in encoder.iterencode(data))
 
 
@@ -174,4 +179,4 @@ def test_iter_json_bytes_rejects_lone_surrogates_without_ascii_escaping() -> Non
 
     assert b"".join(iter_json_bytes(data)) == _reference_json_bytes(data)
     with pytest.raises(UnicodeEncodeError):
-        b"".join(iter_json_bytes(data, ensure_ascii=False))
+        b"".join(iter_json_bytes(data, strict=True))

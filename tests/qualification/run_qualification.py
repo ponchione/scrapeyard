@@ -290,8 +290,6 @@ class Harness:
             except Exception:
                 pass
             executor.shutdown(wait=False, cancel_futures=True)
-            if point != "after_enqueue_before_claim" and point != "after_terminal_state_before_delivery_ack":
-                time.sleep(7)
             os.environ["SCRAPEYARD_QUALIFICATION_CRASH_POINT"] = ""
             recovery_started = time.monotonic()
             self.compose("up", "-d", "--no-deps", "--force-recreate", "scrapeyard")

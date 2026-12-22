@@ -9,10 +9,10 @@ from scrapling import Adaptor
 
 from scrapeyard.config.schema import MapDetectionConfig, StockDetectionConfig, StockPatternConfig
 from scrapeyard.engine.detection import (
-    detect_pricing_visibility,
     detect_stock_status,
     enrich_item_detection,
 )
+from tests.factories import detect_pricing_visibility
 
 
 def _mock_element(text: str = "", css_results: dict[str, list] | None = None):

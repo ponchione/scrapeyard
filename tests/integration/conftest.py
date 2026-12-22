@@ -32,15 +32,6 @@ from scrapeyard.storage.database import close_db, init_db
 from scrapeyard.storage.types import RunOwnershipError
 
 
-class _FakeQueuedJob:
-    def __init__(self, task: asyncio.Task[None]) -> None:
-        self._task = task
-
-    async def result(self, timeout: float | None = None, *, poll_delay: float = 0.5) -> None:
-        del poll_delay
-        await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
-
-
 async def poll_until_ready(
     fetch: Callable[[], Awaitable[object]],
     is_ready: Callable[[object], bool],
@@ -96,19 +87,16 @@ async def test_app(monkeypatch):
         job_id: str,
         priority: str = "normal",
         *,
-        run_id: str | None = None,
+        run_id: str,
         trigger: str = "adhoc",
-    ) -> _FakeQueuedJob:
+    ) -> None:
         del priority
 
         async def _run() -> None:
-            if run_id is not None:
-                try:
-                    config_yaml = await job_store.get_queued_run_config(job_id, run_id)
-                except RunOwnershipError:
-                    return
-            else:
-                config_yaml = (await job_store.get_job(job_id)).config_yaml
+            try:
+                config_yaml = await job_store.get_queued_run_config(job_id, run_id)
+            except RunOwnershipError:
+                return
             await scrape_task(
                 job_id,
                 config_yaml,
@@ -125,35 +113,18 @@ async def test_app(monkeypatch):
 
         task = asyncio.create_task(_run())
         background_tasks.add(task)
-        if run_id is not None:
-            tasks_by_run_id[run_id] = task
+        tasks_by_run_id[run_id] = task
         task.add_done_callback(background_tasks.discard)
-        return _FakeQueuedJob(task)
 
     async def _fake_cancel_run(run_id: str) -> RunCancellationResult:
         task = tasks_by_run_id.get(run_id)
         if task is None:
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.missing,
-                QueueDeliveryState.missing,
-                QueueDeliveryState.missing,
-            )
+            return RunCancellationResult(run_id, QueueCancellationOutcome.missing)
         if task.done():
-            return RunCancellationResult(
-                run_id,
-                QueueCancellationOutcome.complete,
-                QueueDeliveryState.complete,
-                QueueDeliveryState.complete,
-            )
+            return RunCancellationResult(run_id, QueueCancellationOutcome.complete)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        return RunCancellationResult(
-            run_id,
-            QueueCancellationOutcome.in_progress_cancelled,
-            QueueDeliveryState.in_progress,
-            QueueDeliveryState.complete,
-        )
+        return RunCancellationResult(run_id, QueueCancellationOutcome.in_progress_cancelled)
 
     async def _fake_inspect_delivery(run_id: str) -> QueueDeliveryState:
         task = tasks_by_run_id.get(run_id)

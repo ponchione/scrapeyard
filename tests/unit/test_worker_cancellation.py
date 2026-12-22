@@ -279,15 +279,8 @@ async def test_pagination_checkpoint_stops_before_next_page_fetch():
                 status="success",
                 debug={"final_url": target.url},
             ),
-            fetch_target_page=fetch,
-            extract_page_data=MagicMock(return_value=[]),
-            retry_handler=MagicMock(),
-            fetcher_cls=object(),
-            adaptive=False,
-            retryable_status=set(),
-            adaptive_dir="/tmp/adaptive",
-            proxy_url=None,
-            artifacts_dir=None,
+            fetch_page=fetch,
+            extract_page=MagicMock(return_value=[]),
             cancellation_guard=_cancel,
         )
     fetch.assert_not_awaited()

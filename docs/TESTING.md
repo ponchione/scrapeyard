@@ -19,10 +19,11 @@ The `CI` workflow exposes these checks:
 - `Live Redis / Python 3.14` runs only the `live_redis` tests against an
   isolated Redis 7 service and the real arq queue/worker implementation.
 
-The separate `Container and browser smoke` workflow adds the production-image
-lane. Its `Production image / real browsers` job runs on
-manual dispatch and on pull requests that change the Docker/Compose build,
-lock file, smoke harness, or runtime API/config/browser/queue/storage paths.
+The separate `Container verification` workflow adds the production-image
+lanes. Its `Pinned image / security, SBOM, and browser smoke` and `Quick
+recovery and restore / production runtime` jobs run on manual dispatch and on
+pull requests that change the Docker/Compose build, lock file, smoke or
+qualification harness, or anything under `src/scrapeyard`.
 This intentionally resource-intensive lane does not replace or weaken any of
 the always-on CI, live-Redis, distribution, or dependency-audit gates.
 
@@ -33,8 +34,10 @@ pull request and push to `main`, can be dispatched manually, and runs on a
 weekly Monday schedule. The CI workflow does not
 duplicate those audit jobs.
 
-Measured workflow timings, and why the lanes are shaped as they are, are in
-[ci-audit-2026-10-21.md](ci-audit-2026-10-21.md).
+A pull request that touches the runtime builds the production image in several
+lanes. That is deliberate: each lane proves that the image builds from pinned
+inputs on a clean host. Sharing one image would save about two minutes per lane
+and weaken that proof.
 
 The minimum supported interpreter is Python 3.12, which is `python3` on the
 Ubuntu 24.04 production host that runs the deployment and backup scripts. The
@@ -189,10 +192,10 @@ Recommended branch-protection checks are all of the following:
 - `Dependency audit / Python 3.12`
 - `Dependency audit / Python 3.14`
 
-For pull requests matched by its path filter, also require `Container and
-browser smoke / Production image / real browsers`. Dispatch that workflow as a
-pre-release check when a release candidate did not naturally match those
-paths.
+`Container verification` runs only for pull requests its path filter matches,
+so do not make its jobs required checks: on other pull requests they never
+report. Wait for them where they run, and dispatch the workflow as a
+pre-release check for a release candidate that did not match those paths.
 
 The workflows use read-only repository permissions, cancel superseded runs for
 the same pull request or ref, continue independent matrix entries after one
@@ -425,13 +428,13 @@ Run the longer pre-release profile, normally on the intended host class:
 ```
 
 Use `--no-build` only after the Compose project image already exists. For
-focused diagnosis, `--phase recovery`, `redis_restart`, `load`, `soak`, or
-`backup_restore` runs one phase with the same traps and cleanup. The full
+focused diagnosis, `--phase recovery`, `redis_restart`, `admission`, `load`,
+`soak`, or `backup_restore` runs one phase with the same traps and cleanup. The full
 profile repeats every phase; it is not a substitute for a successful complete
 quick run. `./scripts/run_release_qualification.sh --help` lists every port,
 duration, resource, and threshold override.
 
-The `Recovery, restore, load, and soak qualification` workflow has two jobs:
+The `Container verification` workflow runs it in two jobs:
 
 - `Quick recovery and restore / production runtime` runs the complete quick
   profile with a no-cache image build on relevant pull-request paths or a
@@ -452,7 +455,7 @@ The destructive coordination hook is disabled by default. It has no HTTP or
 Redis trigger. A checkpoint is active only when the container has both
 `SCRAPEYARD_QUALIFICATION_MODE=true`, an exact
 `SCRAPEYARD_QUALIFICATION_CRASH_POINT`, and the runner-created sentinel in a
-UID-1000-only tmpfs. Misconfiguration without qualification mode is rejected
+tmpfs that only UID 10001 can read. Misconfiguration without qualification mode is rejected
 during settings validation; a missing or invalid sentinel raises rather than
 silently enabling a crash. At the marker, the process blocks and the host
 runner delivers SIGKILL, so termination is externally observable.
@@ -466,7 +469,7 @@ asserts convergence before removing only that scenario's Compose volumes.
 | Crash point | Persisted boundary | Required result after restart/reconciliation |
 | --- | --- | --- |
 | `after_enqueue_before_claim` | SQLite queued job and Redis priority payload exist; no claim | The same run is redelivered once and completes with its result. |
-| `after_claim_run_creation` | Parent and `job_runs` row are running | After the six-second qualification lease expires, startup fails the stale run and reconciles its failed webhook intent. |
+| `after_claim_run_creation` | Parent and `job_runs` row are running | Startup fails the interrupted run and reconciles its failed webhook intent. |
 | `during_target_execution` | Run owns execution but no terminal state | Startup fails the stale run; no second run row or concurrent owner appears. |
 | `after_result_artifact_write` | Atomic result file replacement completed; metadata insert has not | Startup fails the stale run; cleanup removes the unindexed orphan run directory after its one-second qualification grace; `/results` returns 404. |
 | `during_run_finalization` | Result file/metadata exist; terminal transaction has not started | Startup fails the stale run. The indexed result remains recoverable and queryable while job/run truth is terminal failed. |
@@ -841,8 +844,9 @@ bridge netfilter module and setting back as they were before the run (a
 module the kernel will not unload stays loaded). It leaves the loaded images.
 
 The `Release artifact and deployment rehearsal` workflow builds, scans and
-qualifies both releases with `scripts/release_artifact.py create`, each on
-its own runner at the same time, and packs each with root as the owner of
+qualifies the candidate, and the previous release unless an earlier run's
+artifact of that revision can be reused, with `scripts/release_artifact.py
+create`, each on its own runner at the same time, and packs each with root as the owner of
 every file. A third runner, which built neither, receives both archives,
 checks their SHA-256, unpacks and verifies them, installs `age` from the
 distribution's package, and then runs the rehearsal with `--boot-service`, so
@@ -853,8 +857,8 @@ owns or can write to. On a pull request that touches the deployment files it use
 pull request's head and base. A manual dispatch takes `revision` and
 `previous_revision` (default: the branch head and its parent) and also uploads
 the candidate as `scrapeyard-release-<revision>` with its SHA-256, kept for 30
-days. It has read-only repository permission, SHA-pinned actions, no caches
-and a 120-minute timeout.
+days. It has read-only repository permission, SHA-pinned actions and a
+120-minute timeout, and caches only the container runtime's packages.
 
 The rehearsal does not cover a successful scrape through an operator proxy,
 the reverse proxy, a host reboot, a backup's upload to a store, a backup that
@@ -908,8 +912,7 @@ byte-for-byte stable and are the exact input to the production `pip-audit`
 lane.
 
 Both audits fail on every known vulnerability unless its exact advisory ID is
-listed in `security/dependency-audit-exceptions.json`. The checked-in list is
-empty. An exception must be reviewed and contain all of the following fields:
+listed in `security/dependency-audit-exceptions.json`. An exception must be reviewed and contain all of the following fields:
 
 ```json
 {

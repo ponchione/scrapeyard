@@ -265,14 +265,14 @@ async def delete_reserved_job(
             "retry with the same delete_results policy.",
         ) from exc
 
-    if (conflict_message := _FINALIZATION_CONFLICT_MESSAGES.get(finalized.action)) is not None:
+    if (conflict_message := _FINALIZATION_CONFLICT_MESSAGES.get(finalized)) is not None:
         raise JobLifecycleRequestError(409, conflict_message)
     logger.info(
         "Job deletion completed job_id=%s delete_results=%s "
         "deletion_phase=complete deletion_action=%s",
         job_id,
         delete_results,
-        finalized.action.value,
+        finalized.value,
     )
 
 

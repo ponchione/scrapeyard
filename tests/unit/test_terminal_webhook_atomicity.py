@@ -14,7 +14,7 @@ from scrapeyard.storage.database import get_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.types import RunOwnershipError, TerminalIntentAction
 from scrapeyard.webhook.payload import build_terminal_webhook_delivery
-from tests.factories import fetch_webhook_delivery, list_pending_webhook_deliveries
+from tests.factories import fetch_webhook_delivery, job_with_stats, list_pending_webhook_deliveries
 
 NOW = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
 
@@ -112,7 +112,7 @@ async def test_preclaim_failure_creates_run_history_and_failed_webhook_intent(
         "job-1", "run-1", NOW + timedelta(minutes=1), error_count=1, webhook_delivery=delivery
     )
 
-    job, count, last_run_at = await store.get_job_with_stats("job-1")
+    job, count, last_run_at = await job_with_stats(store, "job-1")
     run = await store.get_job_run("job-1", "run-1")
     persisted = await fetch_webhook_delivery(delivery.delivery_id)
     async with get_db("jobs.db") as db:

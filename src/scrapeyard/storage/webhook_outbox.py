@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -135,7 +135,6 @@ WEBHOOK_HEADER_COLUMNS = (
     "next_attempt_at",
     "created_at",
 )
-_MAX_SQL_EXCLUDE_IDS = 500
 
 
 WEBHOOK_DELIVERY_COLUMNS = (
@@ -333,104 +332,55 @@ class SQLiteWebhookOutboxStore:
         limit: int,
         exclude_ids: Collection[str] = (),
     ) -> list[WebhookDeliveryHeader]:
-        """Return lightweight due scheduling headers without decrypting payloads."""
+        """Return lightweight due scheduling headers without decrypting payloads.
+
+        Rows that cannot be decoded are dead-lettered and left out, so a batch
+        can hold fewer than *limit* while more rows are due.
+        """
 
         _validate_limit(limit)
-        return await self._fetch_headers(
-            where_clause="status = 'pending' AND next_attempt_at <= ?",
-            order_by="next_attempt_at ASC, created_at ASC, delivery_id ASC",
-            params=(fmt_dt(now),),
-            limit=limit,
-            exclude_ids=exclude_ids,
-        )
-
-    async def list_exhausted_pending_headers(
-        self,
-        *,
-        attempts_gte: int,
-        created_at_lte: datetime,
-        limit: int,
-        exclude_ids: Collection[str] = (),
-    ) -> list[WebhookDeliveryHeader]:
-        """Return lightweight exhausted scheduling headers without decrypting payloads."""
-
-        _validate_limit(limit)
-        return await self._fetch_headers(
-            where_clause="status = 'pending' AND (attempts >= ? OR created_at <= ?)",
-            order_by="created_at ASC, delivery_id ASC",
-            params=(attempts_gte, fmt_dt(created_at_lte)),
-            limit=limit,
-            exclude_ids=exclude_ids,
-        )
+        async with get_db("jobs.db", readonly=True) as db:
+            cursor = await db.execute(
+                f"""SELECT {', '.join(WEBHOOK_HEADER_COLUMNS)}
+                    FROM webhook_deliveries
+                    WHERE status = 'pending' AND next_attempt_at <= ?
+                      AND delivery_id NOT IN (SELECT value FROM json_each(?))
+                    ORDER BY next_attempt_at ASC, created_at ASC, delivery_id ASC
+                    LIMIT ?""",
+                (fmt_dt(now), json.dumps(list(exclude_ids)), limit),
+            )
+            rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
+        decoded = [_decode_row(row, row_to_webhook_delivery_header) for row in rows]
+        malformed = [result for result in decoded if result.value is None]
+        if malformed:
+            failed_at = utc_now()
+            async with get_db("jobs.db") as db, db_transaction(db):
+                for bad in malformed:
+                    await self._quarantine_malformed_row(
+                        db,
+                        bad.delivery_id,
+                        bad.error_type,
+                        failed_at=failed_at,
+                    )
+        return [result.value for result in decoded if result.value is not None]
 
     async def next_pending_wakeup(
         self,
         *,
         exclude_ids: Collection[str] = (),
-    ) -> tuple[datetime | None, datetime | None]:
-        """Return earliest pending (due, created) timestamps excluding in-flight IDs."""
+    ) -> datetime | None:
+        """Return the earliest pending due time, leaving out *exclude_ids*."""
 
-        excluded_list = sorted(set(exclude_ids)) if exclude_ids else []
         async with get_db("jobs.db", readonly=True) as db:
-            if not excluded_list:
-                cursor = await db.execute(
-                    "SELECT "
-                    "(SELECT MIN(next_attempt_at) FROM webhook_deliveries WHERE status = 'pending'), "
-                    "(SELECT MIN(created_at) FROM webhook_deliveries WHERE status = 'pending')"
-                )
-                row = await cursor.fetchone()
-                if row is None:
-                    return None, None
-                return (
-                    parse_dt(cast(str | None, row[0])),
-                    parse_dt(cast(str | None, row[1])),
-                )
-            if len(excluded_list) <= _MAX_SQL_EXCLUDE_IDS // 2:
-                placeholders = ",".join("?" for _ in excluded_list)
-                cursor = await db.execute(
-                    f"""SELECT
-                            (SELECT next_attempt_at FROM webhook_deliveries
-                             WHERE status = 'pending'
-                               AND delivery_id NOT IN ({placeholders})
-                             ORDER BY next_attempt_at ASC LIMIT 1),
-                            (SELECT created_at FROM webhook_deliveries
-                             WHERE status = 'pending'
-                               AND delivery_id NOT IN ({placeholders})
-                             ORDER BY created_at ASC LIMIT 1)""",
-                    (*excluded_list, *excluded_list),
-                )
-                row = await cursor.fetchone()
-                if row is None:
-                    return None, None
-                return (
-                    parse_dt(cast(str | None, row[0])),
-                    parse_dt(cast(str | None, row[1])),
-                )
-            excluded_set = set(excluded_list)
-            fetch_limit = len(excluded_set) + 1
-            due_cursor = await db.execute(
-                """SELECT delivery_id, next_attempt_at FROM webhook_deliveries
+            cursor = await db.execute(
+                """SELECT next_attempt_at FROM webhook_deliveries
                    WHERE status = 'pending'
-                   ORDER BY next_attempt_at ASC LIMIT ?""",
-                (fetch_limit,),
+                     AND delivery_id NOT IN (SELECT value FROM json_each(?))
+                   ORDER BY next_attempt_at ASC LIMIT 1""",
+                (json.dumps(list(exclude_ids)),),
             )
-            earliest_due: datetime | None = None
-            for due_row in await due_cursor.fetchall():
-                if str(due_row[0]) not in excluded_set:
-                    earliest_due = parse_dt(cast(str | None, due_row[1]))
-                    break
-            created_cursor = await db.execute(
-                """SELECT delivery_id, created_at FROM webhook_deliveries
-                   WHERE status = 'pending'
-                   ORDER BY created_at ASC LIMIT ?""",
-                (fetch_limit,),
-            )
-            earliest_created: datetime | None = None
-            for created_row in await created_cursor.fetchall():
-                if str(created_row[0]) not in excluded_set:
-                    earliest_created = parse_dt(cast(str | None, created_row[1]))
-                    break
-            return earliest_due, earliest_created
+            row = await cursor.fetchone()
+        return None if row is None else parse_dt(cast(str | None, row[0]))
 
     async def summarize(self, *, now: datetime | None = None) -> WebhookOutboxSummary:
         """Return status counts, oldest pending age, and pending attempt range."""
@@ -507,7 +457,6 @@ class SQLiteWebhookOutboxStore:
             finally:
                 await cursor.close()
             if row is None:
-                await db.rollback()
                 return None
         decoded = _decode_row(cast(Mapping[str, Any], row), row_to_webhook_delivery)
         if decoded.value is not None:
@@ -541,8 +490,7 @@ class SQLiteWebhookOutboxStore:
         delivery_id: str,
         *,
         delivered_at: datetime,
-        expected_attempts: int | None = None,
-        attempts: int = 1,
+        expected_attempts: int,
     ) -> bool:
         """Transition a pending row to delivered; terminal rows never reset."""
 
@@ -555,9 +503,6 @@ class SQLiteWebhookOutboxStore:
             "updated_at = ?",
         ]
         params: list[object] = [fmt_dt(delivered_at), fmt_dt(delivered_at)]
-        if expected_attempts is None:
-            assignments.extend(["attempts = attempts + ?", "last_attempt_at = ?"])
-            params.extend([attempts, fmt_dt(delivered_at)])
         return await self._pending_update(
             delivery_id,
             assignments=assignments,
@@ -572,8 +517,7 @@ class SQLiteWebhookOutboxStore:
         attempted_at: datetime,
         next_attempt_at: datetime,
         last_error: str,
-        expected_attempts: int | None = None,
-        attempts: int = 1,
+        expected_attempts: int,
     ) -> bool:
         """Keep a pending row scheduled after a transient failure."""
 
@@ -590,9 +534,6 @@ class SQLiteWebhookOutboxStore:
             ),
             fmt_dt(attempted_at),
         ]
-        if expected_attempts is None:
-            assignments.extend(["attempts = attempts + ?", "last_attempt_at = ?"])
-            params.extend([attempts, fmt_dt(attempted_at)])
         return await self._pending_update(
             delivery_id,
             assignments=assignments,
@@ -607,8 +548,7 @@ class SQLiteWebhookOutboxStore:
         failed_at: datetime,
         reason: WebhookFailureReason,
         last_error: str | None,
-        expected_attempts: int | None = None,
-        attempts: int = 0,
+        expected_attempts: int,
     ) -> bool:
         """Dead-letter a pending row with a stable machine-readable reason."""
 
@@ -633,9 +573,6 @@ class SQLiteWebhookOutboxStore:
             ),
             fmt_dt(failed_at),
         ]
-        if expected_attempts is None and attempts:
-            assignments.extend(["attempts = attempts + ?", "last_attempt_at = ?"])
-            params.extend([attempts, fmt_dt(failed_at)])
         return await self._pending_update(
             delivery_id,
             assignments=assignments,
@@ -674,37 +611,29 @@ class SQLiteWebhookOutboxStore:
                    LIMIT ?""",
                 (fmt_dt(delivered_before), fmt_dt(failed_before), limit),
             )
-            rows = await cursor.fetchall()
-            delivered_scrubbed = 0
-            failed_scrubbed = 0
-            all_ids: list[str] = []
-            for row in rows:
-                all_ids.append(str(row["delivery_id"]))
-                if row["status"] == WebhookDeliveryStatus.delivered.value:
-                    delivered_scrubbed += 1
-                elif row["status"] == WebhookDeliveryStatus.failed.value:
-                    failed_scrubbed += 1
-            scrubbed_text = fmt_dt(scrubbed_at)
-            for start in range(0, len(all_ids), _MAX_SQL_EXCLUDE_IDS):
-                batch = all_ids[start : start + _MAX_SQL_EXCLUDE_IDS]
-                placeholders = ",".join("?" for _ in batch)
+            rows = list(await cursor.fetchall())
+            if rows:
+                scrubbed_text = fmt_dt(scrubbed_at)
                 await db.execute(
-                    f"""UPDATE webhook_deliveries
-                        SET url = '',
-                            headers_json = '{{}}',
-                            timeout_seconds = 0,
-                            payload_json = '{{}}',
-                            last_error = NULL,
-                            scrubbed_at = ?,
-                            updated_at = ?
-                        WHERE delivery_id IN ({placeholders})
-                          AND status IN ('delivered', 'failed')
-                          AND scrubbed_at IS NULL""",
-                    (scrubbed_text, scrubbed_text, *batch),
+                    """UPDATE webhook_deliveries
+                       SET url = '',
+                           headers_json = '{}',
+                           timeout_seconds = 0,
+                           payload_json = '{}',
+                           last_error = NULL,
+                           scrubbed_at = ?,
+                           updated_at = ?
+                       WHERE delivery_id IN (SELECT value FROM json_each(?))""",
+                    (
+                        scrubbed_text,
+                        scrubbed_text,
+                        json.dumps([row["delivery_id"] for row in rows]),
+                    ),
                 )
+        delivered = sum(row["status"] == WebhookDeliveryStatus.delivered.value for row in rows)
         return WebhookRetentionSummary(
-            delivered_scrubbed=delivered_scrubbed,
-            failed_scrubbed=failed_scrubbed,
+            delivered_scrubbed=delivered,
+            failed_scrubbed=len(rows) - delivered,
         )
 
     async def summarize_cleanup_backlog(
@@ -739,75 +668,6 @@ class SQLiteWebhookOutboxStore:
                 parse_dt(row["oldest_eligible_at"]),
             )
         }
-
-    async def _fetch_headers(
-        self,
-        *,
-        where_clause: str,
-        order_by: str,
-        params: Sequence[object],
-        limit: int,
-        exclude_ids: Collection[str],
-    ) -> list[WebhookDeliveryHeader]:
-        excluded_list = sorted(set(exclude_ids)) if exclude_ids else []
-        excluded_set: set[str] = set()
-        sql_where = where_clause
-        base_params: tuple[object, ...] = tuple(params)
-        if excluded_list and len(excluded_list) <= _MAX_SQL_EXCLUDE_IDS:
-            placeholders = ",".join("?" for _ in excluded_list)
-            sql_where = f"{where_clause} AND delivery_id NOT IN ({placeholders})"
-            base_params = (*base_params, *excluded_list)
-        elif excluded_list:
-            excluded_set = set(excluded_list)
-
-        sql = (
-            f"SELECT {', '.join(WEBHOOK_HEADER_COLUMNS)} "
-            f"FROM webhook_deliveries WHERE {sql_where} ORDER BY {order_by} "
-            "LIMIT ? OFFSET ?"
-        )
-        headers: list[WebhookDeliveryHeader] = []
-        inspected = 0
-        inspection_limit = limit * 2
-        offset = 0
-        while len(headers) < limit:
-            remaining_inspections = inspection_limit - inspected
-            if remaining_inspections <= 0:
-                break
-            fetch_limit = min(limit - len(headers), remaining_inspections)
-            if excluded_set:
-                fetch_limit += len(excluded_set)
-            async with get_db("jobs.db", readonly=True) as db:
-                cursor = await db.execute(sql, (*base_params, fetch_limit, offset))
-                rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
-            if not rows:
-                break
-            malformed: list[_RowDecodeResult[WebhookDeliveryHeader]] = []
-            for row in rows:
-                raw_id = _row_value(row, "delivery_id")
-                if excluded_set and raw_id is not None and str(raw_id) in excluded_set:
-                    offset += 1
-                    continue
-                inspected += 1
-                decoded = _decode_row(row, row_to_webhook_delivery_header)
-                if decoded.value is not None:
-                    headers.append(decoded.value)
-                    offset += 1
-                    if len(headers) >= limit:
-                        break
-                else:
-                    malformed.append(decoded)
-            if not malformed:
-                break
-            failed_at = utc_now()
-            async with get_db("jobs.db") as db, db_transaction(db):
-                for bad in malformed:
-                    await self._quarantine_malformed_row(
-                        db,
-                        bad.delivery_id,
-                        bad.error_type,
-                        failed_at=failed_at,
-                    )
-        return headers
 
     @staticmethod
     async def _quarantine_malformed_row(
@@ -868,14 +728,12 @@ class SQLiteWebhookOutboxStore:
         *,
         assignments: list[str],
         params: list[object],
-        expected_attempts: int | None,
+        expected_attempts: int,
     ) -> bool:
-        where = "delivery_id = ? AND status = 'pending'"
-        params.append(delivery_id)
-        if expected_attempts is not None:
-            where += " AND attempts = ?"
-            params.append(expected_attempts)
-        sql = f"UPDATE webhook_deliveries SET {', '.join(assignments)} WHERE {where}"
         async with get_db("jobs.db") as db, db_transaction(db):
-            cursor = await db.execute(sql, params)
+            cursor = await db.execute(
+                f"UPDATE webhook_deliveries SET {', '.join(assignments)} "
+                "WHERE delivery_id = ? AND status = 'pending' AND attempts = ?",
+                (*params, delivery_id, expected_attempts),
+            )
         return cursor.rowcount == 1

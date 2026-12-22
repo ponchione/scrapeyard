@@ -16,7 +16,7 @@ from lxml import etree, html as lxml_html  # type: ignore[import-untyped]
 from scrapling.engines.toolbelt.custom import Response
 
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName, RunBudget
-from scrapeyard.config import loader as loader_module, schema as schema_module
+from scrapeyard.config import loader as loader_module
 from scrapeyard.config.loader import load_config
 from scrapeyard.config.schema import (
     MapDetectionConfig,
@@ -42,7 +42,6 @@ from scrapeyard.engine import (
 )
 from scrapeyard.engine.adaptive_diagnostics import missing_adaptive_selectors
 from scrapeyard.engine.detection import (
-    detect_pricing_visibility,
     detect_stock_status,
     enrich_item_detection,
 )
@@ -62,7 +61,7 @@ from scrapeyard.engine.selectors import (
 )
 from scrapeyard.engine.url_guard import ResolvedPublicURL
 from scrapeyard.models.job import ErrorType
-from tests.factories import make_html_response
+from tests.factories import detect_pricing_visibility, make_html_response
 
 
 def _site_packages_adaptive_db() -> Path:
@@ -91,7 +90,7 @@ def test_bug1_oscillating_inline_flags_terminate(pattern: str) -> None:
         fn = parse_transform(f'extract("{pattern}")')
     except ValueError:
         return
-    assert isinstance(fn("sample"), str)
+    assert isinstance(apply_transforms("sample", [fn]), str)
 
 
 def test_bug2_split_transform_pipeline_handles_quotes_in_colon_regex() -> None:
@@ -120,11 +119,11 @@ def test_bug2_split_transform_pipeline_handles_quotes_in_colon_regex() -> None:
 def test_bug3_regex_reverse_flag_replacement_order_and_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert parse_transform(r'regex("(?r)\d+", "<\g<0>>")')("foo 12 bar 345 baz") == (
+    assert apply_transforms("foo 12 bar 345 baz", [parse_transform(r'regex("(?r)\d+", "<\g<0>>")')]) == (
         "foo <12> bar <345> baz"
     )
-    assert parse_transform('regex("(?r)a", "XY")')("abaca") == "XYbXYcXY"
-    assert parse_transform('regex("(?r)", "-")')("ab") == "-a-b-"
+    assert apply_transforms("abaca", [parse_transform('regex("(?r)a", "XY")')]) == "XYbXYcXY"
+    assert apply_transforms("ab", [parse_transform('regex("(?r)", "-")')]) == "-a-b-"
 
     monkeypatch.setattr(
         "scrapeyard.config.transforms.get_settings",
@@ -136,12 +135,12 @@ def test_bug3_regex_reverse_flag_replacement_order_and_limit(
     )
     fn = parse_transform('regex("(?r)a", "' + ("x" * 300) + '")')
     with pytest.raises(TransformOutputLimitError, match="exceeds 1024 UTF-8 bytes"):
-        fn("aaaa")
+        apply_transforms("aaaa", [fn])
 
 
 def test_bug4_function_syntax_supports_multiline_arguments() -> None:
-    assert parse_transform('replace("\n", " ")')("line1\nline2") == "line1 line2"
-    assert parse_transform('extract("(?x)\n  (\\d+\\.\\d+)\n")')("price 12.34") == "12.34"
+    assert apply_transforms("line1\nline2", [parse_transform('replace("\n", " ")')]) == "line1 line2"
+    assert apply_transforms("price 12.34", [parse_transform('extract("(?x)\n  (\\d+\\.\\d+)\n")')]) == "12.34"
     pipeline = parse_transform_pipeline('replace("\n", "-") | uppercase')
     assert apply_transforms("a\nb", pipeline) == "A-B"
 
@@ -165,12 +164,6 @@ def test_perf5_transforms_ascii_fast_path_and_single_pipeline_check(
             transform_regex_timeout_seconds=0.1,
         ),
     )
-
-    # Direct remove call still enforces input size limit.
-    remove_fn = parse_transform("remove:$")
-    with pytest.raises(TransformOutputLimitError):
-        remove_fn("x" * 1025)
-    assert remove_fn("$12.99") == "12.99"
 
     # Non-growing ASCII pipeline checks input size once on entry, not per step.
     from scrapeyard.config import transforms as transforms_module
@@ -196,53 +189,10 @@ def test_perf5_transforms_ascii_fast_path_and_single_pipeline_check(
     upper = parse_transform("uppercase")
     # "ΐ" is 2 UTF-8 bytes lowercased, 6 UTF-8 bytes uppercased ("Ϊ́").
     with pytest.raises(TransformOutputLimitError):
-        upper("ΐ" * 200)
-    with pytest.raises(TransformOutputLimitError):
         apply_transforms("ΐ" * 200, [upper])
 
 
 # --- PERF-6: Config schema & loader ---
-
-
-def test_perf6_schema_caches_boolean_numeric_reflection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    real_get_args = schema_module.get_args
-
-    def counting_get_args(annotation: object) -> tuple[object, ...]:
-        nonlocal calls
-        calls += 1
-        return real_get_args(annotation)
-
-    monkeypatch.setattr(schema_module, "get_args", counting_get_args)
-
-    # Non-bool/non-list fields should not invoke get_args at all.
-    for index in range(10):
-        TargetConfig(
-            url=f"https://example.com/{index}",
-            selectors={"title": "h1"},
-        )
-    assert calls == 0
-
-    # Boolean/list fields cache their reflection per (model_cls, field_name).
-    TargetConfig.model_validate(
-        {
-            "url": "https://example.com/a",
-            "selectors": {"title": "h1"},
-            "map_detection": {"text_patterns": ["see price"]},
-        }
-    )
-    first_count = calls
-    for _ in range(10):
-        TargetConfig.model_validate(
-            {
-                "url": "https://example.com/b",
-                "selectors": {"title": "h1"},
-                "map_detection": {"text_patterns": ["see price"]},
-            }
-        )
-    assert calls == first_count
 
 
 def test_perf6_loader_skips_secret_deep_copy_without_secrets(
@@ -571,28 +521,6 @@ def test_perf5_extract_selectors_skips_json_sizing_without_budget(
     assert extract_selectors_strict(page, {"title": "h1"}) == {"title": "Hello"}
     assert calls == 0
 
-    # With a budget and multiple items, each field key is sized once per page (not per item).
-    cards = "".join(f'<div class="card"><h1>Item {i}</h1></div>' for i in range(5))
-    multi_page = make_html_response("https://example.com", f"<html><body>{cards}</body></html>")
-    budget = RunBudget(
-        max_duration_seconds=60,
-        max_fetched_bytes=10_000,
-        max_extracted_records=100,
-        max_serialized_result_bytes=10_000,
-        max_browser_debug_bytes=10_000,
-    )
-    target = TargetConfig.model_validate(
-        {
-            "url": "https://example.com",
-            "item_selector": ".card",
-            "selectors": {"title": "h1", "missing": ".none"},
-        }
-    )
-    rows = scraper_module._extract_page_data(multi_page, target, budget=budget)
-    assert len(rows) == 5
-    # 2 key sizes precomputed once + 5 matched title values = 7 total (instead of 2*5 + 5 = 15).
-    assert calls == 7
-
 
 # --- BUG-8, ACC-2, ACC-3, PERF-2: Detection ---
 
@@ -798,15 +726,8 @@ async def test_acc4_paginate_target_checks_safety_and_repeats_before_max_pages(
         page=page,
         target=target,
         result=result,
-        fetch_target_page=fetch,
-        extract_page_data=MagicMock(),
-        retry_handler=MagicMock(),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status=set(),
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fetch,
+        extract_page=MagicMock(),
     )
     fetch.assert_not_awaited()
     assert result.pagination_stop_reason == expected_reason
@@ -1059,6 +980,7 @@ async def test_perf7_selector_debug_computed_once_and_transform_cache_shared_acr
         "https://shop.example.test/p1",
         "<html><head><title>Catalog</title></head><body>"
         "<nav>My account</nav>"
+        '<div class="card">Summer sale</div>'
         '<div class="card"><h2>  First  </h2></div>'
         '<a class="next" href="/p2">Next</a>'
         "</body></html>",
@@ -1087,10 +1009,10 @@ async def test_perf7_selector_debug_computed_once_and_transform_cache_shared_acr
     selector_debug_calls = 0
     real_selector_debug = scraper_module._selector_debug
 
-    def spy_selector_debug(page: Any, target: TargetConfig) -> dict[str, Any]:
+    def spy_selector_debug(*args: Any, **kwargs: Any) -> dict[str, Any]:
         nonlocal selector_debug_calls
         selector_debug_calls += 1
-        return real_selector_debug(page, target)
+        return real_selector_debug(*args, **kwargs)
 
     monkeypatch.setattr(scraper_module, "_selector_debug", spy_selector_debug)
 
@@ -1121,12 +1043,13 @@ async def test_perf7_selector_debug_computed_once_and_transform_cache_shared_acr
     )
 
     assert result.is_success
-    assert [row["name"] for row in result.data] == ["FIRST", "SECOND"]
-    # Page 1 has "My account" (access-denial signal) with valid cards -> _selector_debug ran in
+    assert [row["name"] for row in result.data] == [None, "FIRST", "SECOND"]
+    # Page 1 has "My account" (access-denial signal), a card without fields and then a valid
+    # card, so it shows its expected content -> _selector_debug ran in
     # _fetch_page and was reused in _scrape_first_page without running a second time.
     assert selector_debug_calls == 1
     assert result.debug is not None
-    assert result.debug["item_selector_count"] == 1
+    assert result.debug["item_selector_count"] == 2
     assert result.debug["selector_counts"] == {"name": 1}
     assert "_selector_debug_computed" not in result.debug
     # Transform pipeline was parsed once and reused across both paginated pages.

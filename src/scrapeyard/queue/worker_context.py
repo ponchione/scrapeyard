@@ -59,7 +59,7 @@ class PersistedJobResult:
 class TargetProcessingContext:
     config: ScrapeConfig
     job_id: str
-    run_id: str | None
+    run_id: str
     settings: ServiceSettings
     adaptive_dir: str
     run_artifacts_dir: str | None

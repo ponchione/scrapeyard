@@ -11,7 +11,8 @@ from scrapling.engines.toolbelt.custom import Response
 
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.time import utc_now
-from scrapeyard.config.schema import FetcherType, TargetConfig
+from scrapeyard.config.schema import FetcherType, MapDetectionConfig, TargetConfig
+from scrapeyard.engine.detection import enrich_item_detection
 from scrapeyard.models.job import Job, JobStatus
 from scrapeyard.storage.database import db_transaction, get_db
 from scrapeyard.storage.job_store import SQLiteJobStore
@@ -243,5 +244,33 @@ async def claim_job_run(
         new_run_id=run_id,
         new_trigger=trigger,
         queued_at=ts,
+        expected_config_yaml=(await store.get_job(job_id)).config_yaml,
     )
     return await store.claim_run(run_id, job_id, trigger, config_hash, ts)
+
+
+async def job_with_stats(store: SQLiteJobStore, job_id: str) -> tuple[Job, int, datetime | None]:
+    """Return a decrypted job with its lifetime run count and last run time."""
+    job, run_count, last_run_at, *_rest = await store.get_job_with_stats_for_project(
+        job_id, allowed_projects=None, redacted_cache_lookup=lambda _hash: None
+    )
+    return job, run_count, last_run_at
+
+
+async def exact_run_state(
+    store: SQLiteJobStore, job_id: str, run_id: str
+) -> dict[str, object] | None:
+    """Return the state GET /jobs/{job_id}/runs/{run_id} shows an unrestricted caller."""
+    _found, state = await store.get_job_run_state_for_project(
+        job_id, run_id, allowed_projects=None
+    )
+    return state
+
+
+def detect_pricing_visibility(
+    item: dict[str, Any], element: object, config: MapDetectionConfig | None,
+) -> tuple[Any, Any]:
+    """Classify one item's price through the scraper's entry point."""
+    enriched = dict(item)
+    enrich_item_detection(enriched, element, config, None)
+    return enriched["pricing_visibility"], enriched["display_price_text"]

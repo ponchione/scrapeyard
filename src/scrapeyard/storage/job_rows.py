@@ -88,7 +88,7 @@ def select_columns(columns: tuple[str, ...], *, table_alias: str | None = None) 
 
 
 class _JobStoreBase(ABC):
-    """Shared mixin base declaring connection and crypto hooks on SQLiteJobStore."""
+    """Shared mixin base declaring the connection hooks on SQLiteJobStore."""
 
     @abstractmethod
     def _read_db(self) -> AbstractAsyncContextManager[aiosqlite.Connection]: ...
@@ -97,28 +97,6 @@ class _JobStoreBase(ABC):
     def _write_tx(
         self, *, immediate: bool = False
     ) -> AbstractAsyncContextManager[aiosqlite.Connection]: ...
-
-    @staticmethod
-    @abstractmethod
-    def _reveal_verified(value: str, *, purpose: str, expected_hash: str) -> str | None: ...
-
-    @staticmethod
-    @abstractmethod
-    def _reveal_verified_identity(
-        value: str,
-        *,
-        purpose: str,
-        expected_hash: str,
-        cached_identity: tuple[object, object] | None,
-    ) -> tuple[object, object] | None: ...
-
-
-def _optional_row_value(row: RowMapping, key: str) -> object | None:
-    try:
-        return row[key]
-    except (KeyError, IndexError):
-        return None
-
 
 def _job_summary_fields(row: RowMapping) -> dict[str, Any]:
     created_at = parse_dt(cast(str | None, row["created_at"]))
@@ -132,46 +110,30 @@ def _job_summary_fields(row: RowMapping) -> dict[str, Any]:
         "created_at": created_at,
         "updated_at": parse_dt(cast(str | None, row["updated_at"])),
         "schedule_cron": cast(str | None, row["schedule_cron"]),
-        "schedule_timezone": cast(
-            str,
-            _optional_row_value(row, "schedule_timezone") or "UTC",
-        ),
+        "schedule_timezone": cast(str, row["schedule_timezone"]),
         "schedule_enabled": bool(row["schedule_enabled"]),
-        "schedule_failure_at": parse_dt(
-            cast(str | None, _optional_row_value(row, "schedule_failure_at"))
-        ),
-        "schedule_failure_code": cast(
-            str | None,
-            _optional_row_value(row, "schedule_failure_code"),
-        ),
-        "schedule_consecutive_failures": cast(
-            int,
-            _optional_row_value(row, "schedule_consecutive_failures") or 0,
-        ),
+        "schedule_failure_at": parse_dt(cast(str | None, row["schedule_failure_at"])),
+        "schedule_failure_code": cast(str | None, row["schedule_failure_code"]),
+        "schedule_consecutive_failures": cast(int, row["schedule_consecutive_failures"]),
     }
 
 
-def row_to_job(row: RowMapping) -> Job:
+def row_to_job(row: RowMapping, *, config_yaml: str | None = None) -> Job:
+    """Map a full job row, decrypting its config unless *config_yaml* is given."""
     fields = _job_summary_fields(row)
-    return Job(
-        **fields,
-        config_yaml=reveal_text(
+    if config_yaml is None:
+        config_yaml = reveal_text(
             cast(str, row["config_yaml"]),
             purpose=f"jobs.config_yaml:{fields['job_id']}",
-        ),
+        )
+    delete_results = row["delete_results_on_delete"]
+    return Job(
+        **fields,
+        config_yaml=config_yaml,
         current_run_id=cast(str | None, row["current_run_id"]),
-        current_trigger=cast(
-            str | None,
-            _optional_row_value(row, "current_trigger"),
-        ),
-        deletion_requested_at=parse_dt(
-            cast(str | None, _optional_row_value(row, "deletion_requested_at"))
-        ),
-        delete_results_on_delete=(
-            None
-            if _optional_row_value(row, "delete_results_on_delete") is None
-            else bool(_optional_row_value(row, "delete_results_on_delete"))
-        ),
+        current_trigger=cast(str | None, row["current_trigger"]),
+        deletion_requested_at=parse_dt(cast(str | None, row["deletion_requested_at"])),
+        delete_results_on_delete=None if delete_results is None else bool(delete_results),
     )
 
 
@@ -183,17 +145,11 @@ def row_to_job_metadata(row: RowMapping) -> JobMetadata:
         status=JobStatus(cast(str, row["status"])),
         current_run_id=cast(str | None, row["current_run_id"]),
         schedule_cron=cast(str | None, row["schedule_cron"]),
-        schedule_timezone=cast(
-            str,
-            _optional_row_value(row, "schedule_timezone") or "UTC",
-        ),
+        schedule_timezone=cast(str, row["schedule_timezone"]),
         schedule_enabled=bool(row["schedule_enabled"]),
-        schedule_failure_code=cast(
-            str | None,
-            _optional_row_value(row, "schedule_failure_code"),
-        ),
+        schedule_failure_code=cast(str | None, row["schedule_failure_code"]),
         updated_at=parse_dt(cast(str | None, row["updated_at"])),
-        config_hash=cast(str, _optional_row_value(row, "config_hash") or ""),
+        config_hash=cast(str, row["config_hash"]),
     )
 
 
@@ -215,14 +171,14 @@ def row_to_job_run(row: RowMapping) -> JobRun:
         completed_at=parse_dt(cast(str | None, row["completed_at"])),
         record_count=cast(int | None, row["record_count"]),
         error_count=cast(int, row["error_count"]),
-        failure_code=cast(str | None, _optional_row_value(row, "failure_code")),
+        failure_code=cast(str | None, row["failure_code"]),
     )
 
 
 def row_to_job_with_stats(
-    row: RowMapping,
+    row: RowMapping, *, config_yaml: str | None = None
 ) -> tuple[Job, int, datetime | None]:
-    job = row_to_job(row)
+    job = row_to_job(row, config_yaml=config_yaml)
     run_count = cast(int, row["run_count"])
     last_run_at = parse_dt(cast(str | None, row["last_run_at"]))
     return job, run_count, last_run_at

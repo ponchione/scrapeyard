@@ -170,13 +170,14 @@ async def test_final_deletion_removes_terminal_delivery_run_and_parent(
     outbox = SQLiteWebhookOutboxStore()
     await seed_webhook_delivery(_delivery(), now=NOW)
     if terminal_kind == "delivered":
-        await outbox.mark_delivered("delivery-1", delivered_at=NOW)
+        await outbox.mark_delivered("delivery-1", delivered_at=NOW, expected_attempts=0)
     else:
         await outbox.mark_failed(
             "delivery-1",
             failed_at=NOW,
             reason=WebhookFailureReason.non_retryable_failure,
             last_error="failure",
+            expected_attempts=0,
         )
         if terminal_kind == "scrubbed":
             await outbox.scrub_terminal_deliveries(
@@ -198,7 +199,7 @@ async def test_final_deletion_removes_terminal_delivery_run_and_parent(
         delete_results=False,
     )
 
-    assert outcome.action is DeletionFinalizationAction.deleted
+    assert outcome is DeletionFinalizationAction.deleted
     with pytest.raises(KeyError):
         await store.get_job("job-1")
     assert await fetch_webhook_delivery("delivery-1") is None
@@ -222,7 +223,7 @@ async def test_missing_reservation_and_finalization_are_idempotent(store):
         delete_results=False,
     )
     assert reservation.action is DeletionReservationAction.missing
-    assert finalized.action is DeletionFinalizationAction.missing
+    assert finalized is DeletionFinalizationAction.missing
 
 
 async def test_finalization_rechecks_pending_webhook(store):
@@ -239,7 +240,7 @@ async def test_finalization_rechecks_pending_webhook(store):
         delete_results=False,
     )
 
-    assert outcome.action is DeletionFinalizationAction.pending_webhook_conflict
+    assert outcome is DeletionFinalizationAction.pending_webhook_conflict
     assert (await store.get_job("job-1")).status is JobStatus.deleting
 
 
@@ -258,4 +259,5 @@ async def test_deleting_parent_is_not_terminal_reconciliation_candidate(store):
         new_run_id="run-2",
         new_trigger="adhoc",
         queued_at=NOW + timedelta(seconds=1),
+        expected_config_yaml=(await store.get_job("job-1")).config_yaml,
     )

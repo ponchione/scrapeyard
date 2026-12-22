@@ -18,7 +18,7 @@ from scrapeyard.engine.browser_session import generate_convincing_referer
 from scrapling.core.storage_adaptors import SQLiteStorageSystem
 
 url = 'https://shop.example.co.uk/products'
-assert _request_headers(url, {}, stealthy=True)['referer'] == 'https://www.google.com/search?q=example'
+assert _request_headers(url, {})['referer'] == 'https://www.google.com/search?q=example'
 assert generate_convincing_referer(url) == 'https://www.google.com/search?q=example'
 storage = SQLiteStorageSystem(':memory:', url=url)
 assert storage._get_base_url() == 'example.co.uk'

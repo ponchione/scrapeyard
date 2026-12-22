@@ -25,7 +25,7 @@ from scrapeyard.storage.database import get_db, init_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.types import StaleQueuedJob
 from scrapeyard.webhook.payload import deterministic_delivery_id
-from tests.factories import fetch_webhook_delivery
+from tests.factories import fetch_webhook_delivery, job_with_stats
 
 NOW = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
 TIMEOUT = 300
@@ -49,8 +49,6 @@ def _stale_job(*, scheduled: bool = False) -> StaleQueuedJob:
         config_yaml=CONFIG_YAML,
         queued_at=NOW - timedelta(seconds=TIMEOUT + 1),
         trigger="scheduled" if scheduled else "adhoc",
-        schedule_cron="*/5 * * * *" if scheduled else None,
-        schedule_enabled=not scheduled,
     )
 
 
@@ -142,7 +140,6 @@ async def test_stale_queued_query_returns_typed_context_in_deterministic_order(
     assert rows[0].trigger == "adhoc"
     assert rows[1].trigger == "scheduled"
     assert rows[1].config_yaml == CONFIG_YAML
-    assert rows[1].schedule_enabled is False
 
     bounded = await store.list_stale_queued_jobs(
         NOW - timedelta(seconds=TIMEOUT),
@@ -211,7 +208,7 @@ async def test_periodic_reconciliation_eventually_drains_backlog_after_bounded_s
 
     async def reconcile_one(job, **_kwargs):
         remaining.remove(job)
-        return QueuedReconciliationSummary(inspected=1, recovered=1)
+        return "recovered"
 
     store = MagicMock()
     store.list_stale_queued_jobs = AsyncMock(side_effect=list_stale)
@@ -266,9 +263,9 @@ async def test_periodic_reconciliation_pages_past_only_rows_that_stay_stale(
         if len(set(inspected)) == 5:
             all_inspected.set()
         if job.job_id in still_queued:
-            return QueuedReconciliationSummary(inspected=1, queue_present=1)
+            return "queue_present"
         stale.remove(job)
-        return QueuedReconciliationSummary(inspected=1, recovered=1)
+        return "recovered"
 
     store = MagicMock()
     store.list_stale_queued_jobs = AsyncMock(side_effect=list_stale)
@@ -513,7 +510,7 @@ webhook:
         event="job.failed",
     )
     delivery = await fetch_webhook_delivery(delivery_id)
-    _job, count, _last_run_at = await store.get_job_with_stats("job-adhoc")
+    _job, count, _last_run_at = await job_with_stats(store, "job-adhoc")
     assert summary.failed == 1
     assert terminal.repaired == 1
     assert delivery is not None
@@ -591,6 +588,7 @@ async def test_current_run_replacement_racing_reconciliation_is_a_noop(
             new_run_id="run-new",
             new_trigger="adhoc",
             queued_at=NOW,
+            expected_config_yaml=CONFIG_YAML,
         )
         assert replaced is True
         return QueueDeliveryState.missing

@@ -88,12 +88,10 @@ class EncryptionKeyring:
         )
 
     @classmethod
-    def from_settings(cls, *, required: bool = True) -> EncryptionKeyring | None:
+    def from_settings(cls) -> EncryptionKeyring:
         settings = get_settings()
         raw = settings.encryption_keys.strip()
         active_key_id = settings.encryption_active_key_id.strip()
-        if not raw and not active_key_id and not required:
-            return None
         if not raw or not active_key_id:
             raise SecretKeyConfigurationError(
                 "SCRAPEYARD_ENCRYPTION_KEYS and "
@@ -155,15 +153,11 @@ def envelope_key_id(value: str) -> str | None:
 
 
 def protect_text(plaintext: str, *, purpose: str) -> str:
-    keyring = EncryptionKeyring.from_settings(required=True)
-    assert keyring is not None
-    return keyring.protect(plaintext, purpose=purpose)
+    return EncryptionKeyring.from_settings().protect(plaintext, purpose=purpose)
 
 
 def reveal_text(value: str, *, purpose: str) -> str:
-    keyring = EncryptionKeyring.from_settings(required=True)
-    assert keyring is not None
-    return keyring.reveal(value, purpose=purpose)
+    return EncryptionKeyring.from_settings().reveal(value, purpose=purpose)
 
 
 # Rows per page while migrating, so startup memory does not grow with history.
@@ -198,7 +192,7 @@ async def _paged_rows(
 async def migrate_persisted_secrets() -> None:
     """Atomically encrypt legacy plaintext and rotate envelopes to the active key."""
 
-    keyring = EncryptionKeyring.from_settings(required=False)
+    keyring = EncryptionKeyring.from_settings()
     rewrote_any = False
     secure_delete_before: int | None = None
     async with get_db("jobs.db") as db:
@@ -217,22 +211,6 @@ async def migrate_persisted_secrets() -> None:
 
         try:
             async with db_transaction(db):
-                if keyring is None:
-                    async with db.execute(
-                        """SELECT EXISTS (SELECT 1 FROM jobs)
-                               OR EXISTS (SELECT 1 FROM webhook_deliveries
-                                          WHERE scrubbed_at IS NULL)
-                               OR EXISTS (SELECT 1 FROM job_runs
-                                          WHERE config_yaml IS NOT NULL)
-                               OR EXISTS (SELECT 1 FROM queued_run_snapshots)"""
-                    ) as cursor:
-                        protected_state = await cursor.fetchone()
-                    if protected_state is not None and protected_state[0]:
-                        raise SecretKeyConfigurationError(
-                            "Persisted jobs or webhook requests require deployment encryption keys"
-                        )
-                    return
-
                 active_prefix = f"{_PREFIX}{keyring.active_key_id}:"
                 prefix_len = len(active_prefix)
                 prefix_params = (prefix_len, active_prefix, prefix_len + 1)

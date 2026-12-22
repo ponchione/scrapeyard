@@ -91,6 +91,14 @@ _NETWORK_ERROR_MARKERS = (
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+")
 
 
+# What a page shows is its markup without scripts, styles, comments and tags. An
+# excerpt can end inside any of them.
+_UNSEEN_MARKUP = re.compile(
+    r"<(script|style)\b.*?(?:</\1\s*>|$)|<!--.*?(?:-->|$)|<[^>]*(?:>|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def _token_match(text: str, tokens: tuple[str, ...]) -> bool:
     return any(token in text for token in tokens)
 
@@ -117,15 +125,23 @@ def _debug_signal_blob(debug: dict[str, Any]) -> str:
     return "\n".join(part.lower() for part in parts if part)
 
 
+def _shown_text(debug: dict[str, Any]) -> str:
+    excerpt = _UNSEEN_MARKUP.sub(" ", str(debug.get("html_excerpt") or ""))
+    return f"{debug.get('page_title') or ''}\n{excerpt}".lower()
+
+
 def classify_page_signals(debug: dict[str, Any]) -> ErrorType | None:
     blob = _debug_signal_blob(debug)
     if not blob:
         return None
     if _token_match(blob, _CHALLENGE_MARKERS):
         return ErrorType.challenge_page
-    if _token_match(blob, _CONSENT_MARKERS):
+    # Ordinary shops load consent scripts, so these two count only where a
+    # visitor would read them.
+    shown = _shown_text(debug)
+    if _token_match(shown, _CONSENT_MARKERS):
         return ErrorType.consent_gate
-    if _token_match(blob, _LOGIN_MARKERS):
+    if _token_match(shown, _LOGIN_MARKERS):
         return ErrorType.login_gate
     if _token_match(blob, _BLOCK_MARKERS):
         return ErrorType.blocked_response

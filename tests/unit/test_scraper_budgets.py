@@ -120,8 +120,8 @@ async def test_retry_response_bodies_are_counted_aggregate(monkeypatch):
 async def test_request_cap_stops_redirects_before_another_transport_call(monkeypatch):
     calls = []
 
-    async def fetch(_fetcher_cls, url, call_kwargs, **_options):
-        calls.append(call_kwargs["header_url"])
+    async def fetch(_session, url, _call_kwargs, *, logical_url, **_options):
+        calls.append(logical_url)
         return SimpleNamespace(
             status=302 if len(calls) < 3 else 200,
             headers={"location": f"/hop-{len(calls)}"},

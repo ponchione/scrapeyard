@@ -12,6 +12,7 @@ from scrapeyard.models.job import Job, JobStatus
 from scrapeyard.storage.database import get_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.types import CancellationAction, RunOwnershipError
+from tests.factories import exact_run_state
 
 NOW = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
 YAML = "project: test\nname: cancel\ntarget:\n  url: https://example.com\n  selectors:\n    title: h1\n"
@@ -196,6 +197,7 @@ async def test_cancelled_state_cannot_be_requeued_or_reconciled(store):
         new_run_id="run-2",
         new_trigger="adhoc",
         queued_at=NOW + timedelta(seconds=1),
+        expected_config_yaml=(await store.get_job("job-1")).config_yaml,
     )
     assert await store.list_stale_queued_jobs(NOW + timedelta(days=1)) == []
     assert await store.recover_stale_running_jobs(
@@ -218,17 +220,17 @@ async def test_expected_run_guard_preserves_newer_delivery_and_schedule(store, c
 
 async def test_exact_queued_cancel_keeps_accepted_hash_without_fake_execution(store):
     await _save_queued(store)
-    before = await store.get_job_run_state("job-1", "run-1")
+    before = await exact_run_state(store, "job-1", "run-1")
     assert before["status"] == "queued"
     assert before["config_hash"] == hashlib.sha256(YAML.encode()).hexdigest()
     assert before["started_at"] is None
     await store.cancel_job("job-1", NOW, expected_run_id="run-1")
-    after = await store.get_job_run_state("job-1", "run-1")
+    after = await exact_run_state(store, "job-1", "run-1")
     assert after["status"] == "cancelled"
     assert after["config_hash"] == before["config_hash"]
     assert after["started_at"] is None
     assert await store.get_job_run("job-1", "run-1") is None
-    assert await store.get_job_run_state("job-1", "wrong-run") is None
+    assert await exact_run_state(store, "job-1", "wrong-run") is None
 
 
 async def test_exact_run_of_a_missed_fire_reads_its_queued_snapshot(store):
@@ -239,7 +241,7 @@ async def test_exact_run_of_a_missed_fire_reads_its_queued_snapshot(store):
     assert await store.record_scheduled_trigger_failure(
         "job-1", "run-1", failed_at=NOW, failure_code="scheduled_callback_failed"
     )
-    state = await store.get_job_run_state("job-1", "run-1")
+    state = await exact_run_state(store, "job-1", "run-1")
     assert state is not None
     assert state["status"] == "failed"
     assert state["config_hash"] == hashlib.sha256(YAML.encode()).hexdigest()

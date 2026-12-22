@@ -6,7 +6,8 @@ import math
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Annotated, Any, ClassVar, Optional, TypeVar, Union, get_args, get_origin
+from functools import partial
+from typing import Annotated, Any, Optional, TypeVar, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.triggers.cron import CronTrigger
@@ -14,11 +15,11 @@ from pydantic import (
     AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
     PrivateAttr,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -247,67 +248,20 @@ class StockStatus(str, Enum):
 # --- Detection Config Models ---
 
 
-def _annotation_contains(annotation: object, expected: type[object]) -> bool:
-    if annotation is expected:
-        return True
-    if get_origin(annotation) is Annotated:
-        return _annotation_contains(get_args(annotation)[0], expected)
-    return any(_annotation_contains(arg, expected) for arg in get_args(annotation))
+def _reject_boolean(value: object) -> object:
+    """Keep YAML booleans from silently becoming numeric controls."""
+    if isinstance(value, bool):
+        raise ValueError("numeric configuration values must not be booleans")
+    return value
 
 
-def _is_int_list(annotation: object) -> bool:
-    if get_origin(annotation) is Annotated:
-        return _is_int_list(get_args(annotation)[0])
-    origin = get_origin(annotation)
-    args = get_args(annotation)
-    return origin is list and bool(args) and _annotation_contains(args[0], int)
+ConfigInt = Annotated[int, BeforeValidator(_reject_boolean)]
 
 
 class StrictConfigModel(BaseModel):
     """Base for user-facing YAML config models; unknown keys are errors."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    _non_bool_numeric_fields: ClassVar[frozenset[str]] = frozenset()
-    _int_list_fields: ClassVar[frozenset[str]] = frozenset()
-
-    @classmethod
-    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
-        super().__pydantic_init_subclass__(**kwargs)
-        non_bool_numeric: set[str] = set()
-        int_lists: set[str] = set()
-        for name, field in cls.model_fields.items():
-            annotation = field.annotation
-            accepts_bool = _annotation_contains(annotation, bool)
-            numeric = _annotation_contains(annotation, int) or _annotation_contains(
-                annotation, float
-            )
-            if numeric and not accepts_bool:
-                non_bool_numeric.add(name)
-            if _is_int_list(annotation):
-                int_lists.add(name)
-        cls._non_bool_numeric_fields = frozenset(non_bool_numeric)
-        cls._int_list_fields = frozenset(int_lists)
-
-    @field_validator("*", mode="before")
-    @classmethod
-    def _reject_boolean_numeric_values(
-        cls,
-        value: object,
-        info: ValidationInfo,
-    ) -> object:
-        """Keep YAML booleans from silently becoming numeric controls."""
-        if not isinstance(value, (bool, list)):
-            return value
-        field_name = info.field_name
-        if field_name is None:
-            return value
-        if isinstance(value, bool):
-            if field_name in cls._non_bool_numeric_fields:
-                raise ValueError("numeric configuration values must not be booleans")
-            return value
-        if field_name in cls._int_list_fields and any(isinstance(item, bool) for item in value):
-            raise ValueError("numeric configuration values must not be booleans")
-        return value
 
 
 def _validate_pattern_list(
@@ -344,23 +298,8 @@ def _validate_pattern_list(
     return normalized
 
 
-def _pattern_validator(
-    *,
-    label: str,
-    max_item_chars: int,
-    case_insensitive: bool,
-    allow_explicit_empty: bool = False,
-) -> AfterValidator:
-    def _validate(values: list[str]) -> list[str]:
-        return _validate_pattern_list(
-            values,
-            label=label,
-            max_item_chars=max_item_chars,
-            case_insensitive=case_insensitive,
-            allow_explicit_empty=allow_explicit_empty,
-        )
-
-    return AfterValidator(_validate)
+def _pattern_validator(**options: Any) -> AfterValidator:
+    return AfterValidator(partial(_validate_pattern_list, **options))
 
 
 class MapDetectionConfig(StrictConfigModel):
@@ -589,19 +528,19 @@ class PaginationConfig(StrictConfigModel):
             "the first page URL with this parameter set to page_first + (k-1) * page_step"
         ),
     )
-    page_first: int = Field(
+    page_first: ConfigInt = Field(
         default=1,
         ge=0,
         le=MAX_PAGE_PARAM_VALUE,
         description="page_param value of the first page",
     )
-    page_step: int = Field(
+    page_step: ConfigInt = Field(
         default=1,
         ge=1,
         le=MAX_PAGE_PARAM_VALUE,
         description="Increment of page_param between pages (for example, a page size for offsets)",
     )
-    max_pages: int = Field(
+    max_pages: ConfigInt = Field(
         default=10,
         ge=1,
         le=MAX_PAGINATION_PAGES,
@@ -640,26 +579,26 @@ class BrowserActionConfig(StrictConfigModel):
         default=False,
         description="Continue when this action cannot be completed",
     )
-    timeout_ms: int | None = Field(
+    timeout_ms: ConfigInt | None = Field(
         default=None,
         ge=1,
         le=MAX_BROWSER_TIMEOUT_MS,
         description="Optional timeout in milliseconds for selector-based actions",
     )
-    wait_ms: int | None = Field(
+    wait_ms: ConfigInt | None = Field(
         default=None,
         ge=0,
         le=MAX_BROWSER_WAIT_MS,
         description="Optional wait in milliseconds after this action",
     )
-    times: int = Field(
+    times: ConfigInt = Field(
         default=1,
         ge=1,
         le=MAX_BROWSER_ACTION_REPEAT,
         description="Number of scroll iterations",
     )
-    pixels: int = Field(default=1200, description="Vertical pixels per scroll action")
-    max_times: int = Field(
+    pixels: ConfigInt = Field(default=1200, description="Vertical pixels per scroll action")
+    max_times: ConfigInt = Field(
         default=1,
         ge=1,
         le=MAX_BROWSER_ACTION_REPEAT,
@@ -696,7 +635,7 @@ class BrowserActionConfig(StrictConfigModel):
 class BrowserConfig(StrictConfigModel):
     """Browser-backed fetcher tuning."""
 
-    timeout_ms: int = Field(
+    timeout_ms: ConfigInt = Field(
         default=60000,
         gt=0,
         le=MAX_BROWSER_TIMEOUT_MS,
@@ -794,13 +733,13 @@ class BrowserConfig(StrictConfigModel):
         default=None,
         description="Optional CSS selector to click before extracting data (for consent/age gates)",
     )
-    click_timeout_ms: int | None = Field(
+    click_timeout_ms: ConfigInt | None = Field(
         default=3000,
         ge=1,
         le=MAX_BROWSER_TIMEOUT_MS,
         description="Optional timeout in milliseconds for click_selector before falling through",
     )
-    click_wait_ms: int | None = Field(
+    click_wait_ms: ConfigInt | None = Field(
         default=None,
         ge=0,
         le=MAX_BROWSER_WAIT_MS,
@@ -810,7 +749,7 @@ class BrowserConfig(StrictConfigModel):
         default=None,
         description="Optional CSS selector to wait for before extracting data",
     )
-    wait_ms: int | None = Field(
+    wait_ms: ConfigInt | None = Field(
         default=None,
         ge=0,
         le=MAX_BROWSER_WAIT_MS,
@@ -1067,7 +1006,7 @@ class TargetConfig(StrictConfigModel):
 class RetryConfig(StrictConfigModel):
     """Retry policy configuration."""
 
-    max_attempts: int = Field(
+    max_attempts: ConfigInt = Field(
         default=3,
         ge=1,
         le=MAX_RETRY_ATTEMPTS,
@@ -1076,13 +1015,13 @@ class RetryConfig(StrictConfigModel):
     backoff: BackoffStrategy = Field(
         default=BackoffStrategy.exponential, description="Backoff strategy"
     )
-    backoff_max: int = Field(
+    backoff_max: ConfigInt = Field(
         default=30,
         ge=0,
         le=MAX_RETRY_BACKOFF_SECONDS,
         description="Maximum backoff delay in seconds",
     )
-    retryable_status: list[int] = Field(
+    retryable_status: list[ConfigInt] = Field(
         default_factory=lambda: [429, 500, 502, 503, 504],
         max_length=MAX_RETRYABLE_STATUSES,
         description="HTTP status codes that trigger a retry",
@@ -1111,7 +1050,7 @@ class ValidationConfig(StrictConfigModel):
         max_length=MAX_REQUIRED_FIELDS,
         description="Fields that must be non-empty",
     )
-    min_results: int = Field(default=0, ge=0, description="Minimum number of results expected")
+    min_results: ConfigInt = Field(default=0, ge=0, description="Minimum number of results expected")
     on_empty: OnEmptyAction = Field(
         default=OnEmptyAction.warn, description="Action when selectors return empty"
     )
@@ -1120,34 +1059,34 @@ class ValidationConfig(StrictConfigModel):
 class ExecutionConfig(StrictConfigModel):
     """Concurrency and orchestration settings."""
 
-    max_requests: int | None = Field(default=None, ge=1, strict=True)
-    max_fetched_bytes: int | None = Field(default=None, ge=1, strict=True)
-    max_extracted_records: int | None = Field(default=None, ge=1, strict=True)
-    max_serialized_result_bytes: int | None = Field(default=None, ge=4096, strict=True)
+    max_requests: ConfigInt | None = Field(default=None, ge=1, strict=True)
+    max_fetched_bytes: ConfigInt | None = Field(default=None, ge=1, strict=True)
+    max_extracted_records: ConfigInt | None = Field(default=None, ge=1, strict=True)
+    max_serialized_result_bytes: ConfigInt | None = Field(default=None, ge=4096, strict=True)
 
     deadline_at: AwareDatetime | None = Field(
         default=None,
         description="Absolute submission deadline, including queue wait; can only shorten the service run budget",
     )
-    concurrency: int = Field(
+    concurrency: ConfigInt = Field(
         default=2,
         ge=1,
         le=MAX_EXECUTION_CONCURRENCY,
         description="Max simultaneous targets within this job",
     )
-    delay_between: int = Field(
+    delay_between: ConfigInt = Field(
         default=2,
         ge=0,
         le=MAX_EXECUTION_DELAY_SECONDS,
         description="Seconds between starting concurrent targets",
     )
-    post_target_delay: int = Field(
+    post_target_delay: ConfigInt = Field(
         default=0,
         ge=0,
         le=MAX_EXECUTION_DELAY_SECONDS,
         description="Seconds after a sequential target finishes before starting the next target",
     )
-    domain_rate_limit: int = Field(
+    domain_rate_limit: ConfigInt = Field(
         default=3,
         ge=0,
         le=MAX_DOMAIN_RATE_LIMIT_SECONDS,
@@ -1178,7 +1117,7 @@ class ExecutionConfig(StrictConfigModel):
             "Requires SCRAPEYARD_PAGE_CACHE_DIR"
         ),
     )
-    domain_daily_page_limit: int | None = Field(
+    domain_daily_page_limit: ConfigInt | None = Field(
         default=None,
         ge=1,
         strict=True,
@@ -1246,7 +1185,7 @@ class WebhookConfig(StrictConfigModel):
         description="Job statuses that trigger the webhook",
     )
     headers: HttpHeaders = Field(default_factory=dict, description="Custom HTTP headers")
-    timeout: int = Field(
+    timeout: ConfigInt = Field(
         default=10,
         gt=0,
         le=MAX_WEBHOOK_TIMEOUT_SECONDS,

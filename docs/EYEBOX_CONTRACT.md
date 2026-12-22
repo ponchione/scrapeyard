@@ -164,7 +164,7 @@ validate every committed Eyebox config against this checkout's schema:
   tests/test_scrapeyard_identity.py \
   tests/test_scrapeyard_source.py \
   tests/test_scheduled_scrapeyard.py \
-  tests/test_scrapejob_diagnostics.py \
+  ../scripts/tests/test_scrapejob_diagnostics.py \
   tests/test_price_check.py \
   tests/test_webhook.py \
   tests/test_integration.py)

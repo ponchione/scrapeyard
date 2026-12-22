@@ -647,7 +647,7 @@ async def test_delete_result_removes_unindexed_browser_artifacts_idempotently(st
 
 
 async def test_delete_results_removes_indexed_and_unindexed_owned_runs(store):
-    indexed = await store.save_result("j-1", [{"price": 9.99}], run_id="run-indexed")
+    await store.save_result("j-1", [{"price": 9.99}], run_id="run-indexed")
     unindexed = store._results_dir / "acme" / "scrape-prices" / "run-unindexed"
     (unindexed / "artifacts").mkdir(parents=True)
 
@@ -656,8 +656,8 @@ async def test_delete_results_removes_indexed_and_unindexed_owned_runs(store):
         owned_run_ids=("run-indexed", "run-unindexed"),
     )
 
-    assert not Path(indexed.file_path).exists()
-    assert not unindexed.exists()
+    # The job's and project's directories go with their last run.
+    assert list(store._results_dir.iterdir()) == []
     assert await store.get_result_metadata("j-1", "run-indexed") is None
 
 

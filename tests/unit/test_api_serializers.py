@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections import OrderedDict
 from datetime import datetime, timezone
 
@@ -51,8 +52,8 @@ def test_serialize_job_summary_includes_run_stats_and_schedule_fields():
         "project": "integ",
         "name": "job-name",
         "status": "partial",
-        "created_at": created_at.isoformat(),
-        "updated_at": updated_at.isoformat(),
+        "created_at": created_at,
+        "updated_at": updated_at,
         "schedule_cron": "*/5 * * * *",
         "schedule_timezone": "UTC",
         "schedule_enabled": False,
@@ -60,7 +61,7 @@ def test_serialize_job_summary_includes_run_stats_and_schedule_fields():
         "schedule_failure_code": None,
         "schedule_consecutive_failures": 0,
         "run_count": 7,
-        "last_run_at": last_run_at.isoformat(),
+        "last_run_at": last_run_at,
     }
 
 
@@ -94,9 +95,9 @@ def test_serialize_job_detail_embeds_serialized_runs():
     assert payload["job_id"] == "job-1"
     assert payload["config_yaml"] == "project: integ\n"
     assert payload["runs"] == [serialize_job_run(run)]
-    assert payload["runs"][0]["heartbeat_at"] == started_at.isoformat()
-    assert payload["next_run_at"] == next_run_at.isoformat()
-    assert payload["last_run_at"] == completed_at.isoformat()
+    assert payload["runs"][0]["heartbeat_at"] == started_at
+    assert payload["next_run_at"] == next_run_at
+    assert payload["last_run_at"] == completed_at
 
 
 async def test_redact_job_config_redacts_config_secrets(monkeypatch):
@@ -119,7 +120,7 @@ target:
     title: h1
 """
 
-    redacted = await redact_job_config(config_yaml)
+    redacted = await _redact(config_yaml)
 
     assert "webhook-secret" not in redacted
     assert "browser-secret" not in redacted
@@ -133,27 +134,32 @@ async def test_redact_job_config_caches_small_configs_by_content(monkeypatch):
     monkeypatch.setattr(serializers, "_redacted_configs", OrderedDict())
     calls: list[str] = []
 
-    def _redact(text: str) -> str:
+    def _counting_redact(text: str) -> str:
         calls.append(text)
         return redact_sensitive_config_text(text)
 
-    monkeypatch.setattr(serializers, "redact_sensitive_config_text", _redact)
+    monkeypatch.setattr(serializers, "redact_sensitive_config_text", _counting_redact)
     small = "project: a\nwebhook:\n  headers:\n    Authorization: secret\n"
     large = small + "".join(f"key{index}: value\n" for index in range(6000))
     assert len(redact_sensitive_config_text(large)) > serializers._REDACTED_CONFIG_CACHE_MAX_CHARS
 
-    assert await redact_job_config(small) == await redact_job_config(small)
-    assert await redact_job_config(small + "name: b\n") != await redact_job_config(small)
-    await redact_job_config(large)
-    await redact_job_config(large)
+    assert await _redact(small) == await _redact(small)
+    assert await _redact(small + "name: b\n") != await _redact(small)
+    await _redact(large)
+    await _redact(large)
 
     assert calls == [small, small + "name: b\n", large, large]
+
+
+async def _redact(config_yaml: str) -> str:
+    config_hash = hashlib.sha256(config_yaml.encode()).hexdigest()
+    return await redact_job_config(config_yaml, config_hash=config_hash)
 
 
 async def test_redact_job_config_cache_is_bounded(monkeypatch):
     monkeypatch.setattr(serializers, "_redacted_configs", OrderedDict())
     for index in range(serializers._REDACTED_CONFIG_CACHE_ENTRIES + 5):
-        await redact_job_config(f"project: p{index}\n")
+        await _redact(f"project: p{index}\n")
 
     assert len(serializers._redacted_configs) == serializers._REDACTED_CONFIG_CACHE_ENTRIES
 
@@ -177,7 +183,7 @@ def test_serialize_error_record_formats_enum_and_datetime_fields():
     payload = serialize_error_record(error)
 
     assert payload["target_url"] == "https://example.com"
-    assert payload["timestamp"] == error.timestamp.isoformat()
+    assert payload["timestamp"] == error.timestamp
     assert payload["error_type"] == "http_error"
     assert payload["error_message"] == "boom at https://example.com/private"
     assert payload["action_taken"] == "retry"

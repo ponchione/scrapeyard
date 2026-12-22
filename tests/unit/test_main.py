@@ -29,6 +29,7 @@ from scrapeyard.queue.reconciliation import (
     QueuedReconciliationError,
     QueuedReconciliationSummary,
 )
+from scrapeyard.queue.terminal_reconciliation import TerminalIntentReconciliationError
 from scrapeyard.runtime.health import ProbeResult
 from scrapeyard.runtime.instance_guard import SingleInstanceError
 from scrapeyard.storage.types import RunRecovery
@@ -106,7 +107,6 @@ def _patch_health_probes(
     *,
     pool: SimpleNamespace,
     settings: SimpleNamespace | None = None,
-    redis_probe: Any = None,
     sqlite_probe: Any = None,
     storage_probe: Any = None,
     disk_probe: Any = None,
@@ -121,7 +121,6 @@ def _patch_health_probes(
     if settings is not None:
         monkeypatch.setattr(main_module, "get_settings", lambda: settings)
     monkeypatch.setattr(main_module, "get_worker_pool", lambda: pool)
-    monkeypatch.setattr(main_module, "probe_redis", redis_probe or _ok_async)
     monkeypatch.setattr(main_module, "probe_sqlite", sqlite_probe or _ok_async)
     monkeypatch.setattr(main_module, "probe_result_storage", storage_probe or _ok_sync)
     monkeypatch.setattr(main_module, "probe_disk", disk_probe or _ok_sync)
@@ -259,8 +258,8 @@ async def test_health_cache_uses_cached_summary_until_ttl_expires():
 
     cache = main_module.HealthCache(_CountingStore, cache_ttl_seconds=60)
 
-    first = await cache.project_summary()
-    second = await cache.project_summary()
+    first = await cache.project_summary(timeout=1.0)
+    second = await cache.project_summary(timeout=1.0)
 
     assert first == second
     assert calls == 1
@@ -334,7 +333,6 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
         assert not hasattr(app.state, "error_store")
         assert not hasattr(app.state, "result_store")
         assert app.state.webhook_dispatcher is hooks.webhook_dispatcher
-        assert app.state.webhook_outbox_store == "webhook-outbox-store"
         assert app.state.worker_pool is hooks.pool
         assert app.state.scheduler is hooks.scheduler
         assert app.state.cleanup_task is cleanup_task
@@ -355,8 +353,9 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
     main_module.setup_logging.assert_called_once_with("/tmp/logs", "DEBUG")
     main_module.init_db.assert_awaited_once_with(str(tmp_path / "db"))
     main_module.migrate_persisted_secrets.assert_awaited_once_with()
+    # No timeout: whatever a previous process left running has no owner now.
     job_store.recover_stale_running_jobs.assert_awaited_once_with(
-        now - timedelta(seconds=600),
+        now,
         now,
         limit=100,
     )
@@ -697,9 +696,8 @@ async def test_shutdown_webhook_backlog_drains_before_database_close(monkeypatch
     )
     outbox = SimpleNamespace(
         summarize=AsyncMock(return_value=summary),
-        list_exhausted_pending_headers=AsyncMock(return_value=[]),
         list_due_pending_headers=AsyncMock(return_value=[]),
-        next_pending_wakeup=AsyncMock(return_value=(None, None)),
+        next_pending_wakeup=AsyncMock(return_value=None),
     )
     dispatcher = HttpWebhookDispatcher(
         outbox_store=outbox,
@@ -718,7 +716,6 @@ async def test_shutdown_webhook_backlog_drains_before_database_close(monkeypatch
 
     dispatcher._process_delivery = process_delivery
     await dispatcher.startup()
-    assert dispatcher._queue is not None
     for index in range(3):
         delivery = SimpleNamespace(delivery_id=f"queued-{index}")
         dispatcher._queue.put_nowait(delivery)
@@ -967,6 +964,23 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_unresolved_terminal_webhook_does_not_stop_the_service_starting(monkeypatch):
+    app = FastAPI()
+    hooks = _patch_startup_services(
+        monkeypatch,
+        reconcile_terminal=AsyncMock(
+            side_effect=TerminalIntentReconciliationError("webhook secret is gone")
+        ),
+    )
+
+    await main_module._startup_runtime_services(app)
+
+    hooks.webhook_dispatcher.startup.assert_awaited_once()
+    hooks.scheduler.start.assert_awaited_once()
+    assert app.state.running_reconciliation_monitor.consecutive_failures == 1
+
+
+@pytest.mark.asyncio
 async def test_redis_inspection_failure_prevents_scheduler_start(monkeypatch):
     app = FastAPI()
     hooks = _patch_startup_services(
@@ -1108,7 +1122,6 @@ async def test_readiness_runs_independent_stalled_probes_under_one_timeout(monke
         monkeypatch,
         pool=_health_pool(queue_depths=stalled_async_probe),
         settings=settings,
-        redis_probe=stalled_async_probe,
         sqlite_probe=stalled_async_probe,
         storage_probe=slow_sync_probe,
         disk_probe=slow_sync_probe,
@@ -1121,7 +1134,7 @@ async def test_readiness_runs_independent_stalled_probes_under_one_timeout(monke
 
     assert all(response.status_code == 503 for response in responses)
     assert elapsed < 0.1
-    assert cancelled_async_probes == 15
+    assert cancelled_async_probes == 12
     assert started_sync_probes == 2
     dependencies = json.loads(responses[0].body)["dependencies"]
     assert dependencies["redis"]["detail"] == (

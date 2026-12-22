@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -314,7 +315,7 @@ def test_selector_value_limit_applies_with_and_without_transform(
 ) -> None:
     monkeypatch.setattr(
         "scrapeyard.config.transforms.get_settings",
-        lambda: type("Settings", (), {"transform_max_value_bytes": 1024})(),
+        lambda: SimpleNamespace(transform_max_value_bytes=1024, transform_max_pipeline_steps=32),
     )
     selector = "h1" if transform is None else SelectorLong(query="h1", transform=transform)
     page = _Node(css_map={"h1": [_Node(text="x" * 1025)]})
@@ -330,7 +331,7 @@ def test_selector_value_limit_accepts_exact_multibyte_boundary(
 ) -> None:
     monkeypatch.setattr(
         "scrapeyard.config.transforms.get_settings",
-        lambda: type("Settings", (), {"transform_max_value_bytes": 1024})(),
+        lambda: SimpleNamespace(transform_max_value_bytes=1024, transform_max_pipeline_steps=32),
     )
     selector = "h1" if transform is None else SelectorLong(query="h1", transform=transform)
     page = _Node(css_map={"h1": [_Node(text="é" * 512)]})
@@ -341,7 +342,7 @@ def test_selector_value_limit_accepts_exact_multibyte_boundary(
 def test_selector_value_limit_measures_multibyte_input_in_bytes(monkeypatch) -> None:
     monkeypatch.setattr(
         "scrapeyard.config.transforms.get_settings",
-        lambda: type("Settings", (), {"transform_max_value_bytes": 1024})(),
+        lambda: SimpleNamespace(transform_max_value_bytes=1024, transform_max_pipeline_steps=32),
     )
     page = _Node(css_map={"h1": [_Node(text="é" * 513)]})
 

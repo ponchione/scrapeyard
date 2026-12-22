@@ -56,7 +56,6 @@ def _all_probes_ok(monkeypatch) -> None:
     def _ok_sync(*_args, **_kwargs):
         return ProbeResult(True)
 
-    monkeypatch.setattr("scrapeyard.main.probe_redis", _ok_async)
     monkeypatch.setattr("scrapeyard.main.probe_sqlite", _ok_async)
     monkeypatch.setattr("scrapeyard.main.probe_disk", _ok_sync)
     monkeypatch.setattr("scrapeyard.main.probe_result_storage", _ok_sync)
@@ -77,7 +76,7 @@ def _all_probes_ok(monkeypatch) -> None:
 @pytest.mark.parametrize("path", ["/health", "/health/live"])
 async def test_public_liveness_is_minimal_and_does_not_run_probes(monkeypatch, path):
     monkeypatch.setattr(
-        "scrapeyard.main.probe_redis",
+        "scrapeyard.queue.pool.WorkerPool.queue_depths",
         AsyncMock(side_effect=AssertionError("liveness must not probe Redis")),
     )
     monkeypatch.setattr(
@@ -89,24 +88,6 @@ async def test_public_liveness_is_minimal_and_does_not_run_probes(monkeypatch, p
         response = await client.get(path)
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
-
-
-@pytest.mark.asyncio
-async def test_health_returns_503_when_redis_unreachable(monkeypatch):
-    _all_probes_ok(monkeypatch)
-
-    async def _failing_redis(*_args, **_kwargs):
-        return ProbeResult(False, "redis down")
-
-    monkeypatch.setattr("scrapeyard.main.probe_redis", _failing_redis)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/health/ready")
-    assert response.status_code == 503
-    data = response.json()
-    assert data["status"] == "unhealthy"
-    assert data["dependencies"]["redis"]["ok"] is False
 
 
 @pytest.mark.asyncio
@@ -158,7 +139,7 @@ async def test_timed_probe_has_explicit_timeout():
         await asyncio.Event().wait()
         return ProbeResult(True)
 
-    result = await main_module._timed_async_probe("blocked", _blocked(), 0.01)
+    result = await main_module._timed_probe("blocked", _blocked(), 0.01)
 
     assert result == ProbeResult(False, "blocked probe timed out after 0.01s")
 
@@ -181,8 +162,8 @@ async def test_timed_sync_probe_retrieves_a_failure_that_follows_its_timeout():
 
     executor = ThreadPoolExecutor(max_workers=1)
     try:
-        result = await main_module._timed_sync_probe(
-            "blocked", failing_probe, 0.01, SingleFlightSyncProbe(executor),
+        result = await main_module._timed_probe(
+            "blocked", SingleFlightSyncProbe(executor).run(failing_probe), 0.01
         )
         assert result == ProbeResult(False, "blocked probe timed out after 0.01s")
 

@@ -6,8 +6,7 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Callable
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -30,10 +29,6 @@ from scrapeyard.webhook.types import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Receivers' response bodies are read up to this size, undecoded, only so the
-# connection can be reused; a longer body closes the connection instead.
-_MAX_DRAINED_RESPONSE_BYTES = 64 * 1024
 
 
 def is_retryable_status(status_code: int) -> bool:
@@ -73,24 +68,11 @@ def parse_retry_after(
     return delay, "accepted_http_date"
 
 
-async def drain_response(response: httpx.Response) -> None:
-    """Read a small body so the connection returns to the client's pool."""
-
-    if response.is_stream_consumed:
-        return
-    received = 0
-    async for chunk in response.aiter_raw():
-        received += len(chunk)
-        if received > _MAX_DRAINED_RESPONSE_BYTES:
-            return
-
-
 async def send_webhook_request(
     config: WebhookConfig | WebhookRequestConfig,
     payload: dict[str, Any],
     *,
-    acquire_client: Callable[[str], Awaitable[httpx.AsyncClient]],
-    release_client: Callable[[str, httpx.AsyncClient], Awaitable[None]],
+    client: httpx.AsyncClient,
     resolve_url: Callable[[str], ResolvedPublicURL],
     now_fn: Callable[[], datetime],
 ) -> WebhookDispatchResult:
@@ -98,13 +80,14 @@ async def send_webhook_request(
 
     url = str(config.url)
     start = time.monotonic()
-    acquired_hostname: str | None = None
-    client: httpx.AsyncClient | None = None
     try:
         resolved = await asyncio.to_thread(resolve_url, url)
-        acquired_hostname = resolved.sni_hostname
-        client = await acquire_client(acquired_hostname)
-        headers = dict(config.headers)
+        # The config accepts non-ASCII and space-padded values, which httpx and
+        # h11 refuse to send as they are.
+        headers = httpx.Headers(
+            {name: value.strip(" \t") for name, value in config.headers.items()},
+            encoding="utf-8",
+        )
         headers["Host"] = resolved.host_header
         request = httpx.Request(
             "POST",
@@ -116,7 +99,6 @@ async def send_webhook_request(
                 "timeout": httpx.Timeout(config.timeout).as_dict(),
             },
         )
-        sent_at = time.monotonic()
         response = await asyncio.wait_for(
             client.send(
                 request,
@@ -126,10 +108,6 @@ async def send_webhook_request(
             timeout=config.timeout,
         )
         try:
-            remaining = config.timeout - (time.monotonic() - sent_at)
-            if remaining > 0:
-                with suppress(TimeoutError, httpx.HTTPError):
-                    await asyncio.wait_for(drain_response(response), timeout=remaining)
             elapsed_ms = (time.monotonic() - start) * 1000
             return _classify_response(
                 response,
@@ -170,9 +148,6 @@ async def send_webhook_request(
             f"Transport failure: {error_type}",
             WebhookDispatchReason.transport_failure,
         )
-    finally:
-        if acquired_hostname is not None and client is not None:
-            await await_cleanup(release_client(acquired_hostname, client))
 
 
 def _classify_response(

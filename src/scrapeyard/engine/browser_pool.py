@@ -101,6 +101,13 @@ class BrowserPool:
         del self._groups[session]
         await await_cleanup(session.aclose())
 
+    async def close_idle(self) -> None:
+        """Close the browsers no target is using, to give their memory back."""
+        while self._idle:
+            session, _ = self._idle.popitem()
+            del self._groups[session]
+            await await_cleanup(session.aclose())
+
     async def aclose(self) -> None:
         sessions = list(self._groups)
         self._groups.clear()

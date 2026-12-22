@@ -102,7 +102,7 @@ whose application runs and stays unready, and leaves it stopped; see
 [DEPLOYMENT.md](DEPLOYMENT.md#retained-release-artifacts-and-rollback).
 
 The two synchronous result-filesystem probes are single-flight and run in a
-dedicated two-thread executor. A timed-out probe continues to occupy only its
+dedicated four-thread executor. A timed-out probe continues to occupy only its
 own one-probe slot, is logged as still running, and is reused by concurrent or
 later readiness requests until the underlying filesystem call actually exits.
 Monitoring polls therefore cannot queue unbounded abandoned work or starve the

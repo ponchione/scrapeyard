@@ -98,6 +98,19 @@ async def test_a_session_is_replaced_after_many_routed_requests(closed) -> None:
     assert closed == [session] and fresh is not session and pool.sessions == 1
 
 
+async def test_closing_idle_sessions_leaves_the_ones_in_use(closed) -> None:
+    pool = BrowserPool(2)
+    idle = await pool.acquire(_target(), None, PlayWrightFetcher)
+    used = await pool.acquire(_target(), None, PlayWrightFetcher)
+    await pool.release(idle)
+
+    await pool.close_idle()
+
+    assert closed == [idle] and pool.sessions == 1
+    await pool.release(used)
+    assert await pool.acquire(_target(), None, PlayWrightFetcher) is used
+
+
 async def test_a_disconnected_idle_session_relaunches_instead_of_failing(closed) -> None:
     pool = BrowserPool(1)
     session = await pool.acquire(_target(), None, PlayWrightFetcher)

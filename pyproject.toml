@@ -49,7 +49,6 @@ pytest = "^9.0.3"
 pytest-asyncio = "^1.3.0"
 pytest-timeout = "^2.4.0"
 ruff = "^0.16.9"
-respx = "^0.22.0"
 pytest-cov = "^6.0"
 mypy = "^1.20.0"
 pip-audit = "^2.9.0"
@@ -127,7 +126,6 @@ directory = "htmlcov"
 title = "Scrapeyard coverage report"
 
 [build-system]
-# The image builds the package with pip, which fetches this backend; pin the
-# one Poetry itself uses, so the image and CI build with the same backend.
+# The backend Poetry itself uses, pinned so that every build uses the same one.
 requires = ["poetry-core==2.3.2"]
 build-backend = "poetry.core.masonry.api"

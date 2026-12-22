@@ -1,4 +1,4 @@
-"""Real-browser session checks; use the benchmark container/network invocation.
+"""Real-browser session checks, run in the container by run_container_browser_smoke.sh.
 
 Both session.public.test and session-other.public.test must resolve to this container.
 The loopback destination is deliberately forbidden by the production URL guard.
@@ -103,11 +103,11 @@ async def verify(fetcher, fetcher_type, data_dir, *, stealth=False):
     })
     session = BrowserSession(fetcher)
     budgets_seen = []
-    guard = browser_debug._guarded_async_intercept_route
+    decide = browser_debug.RouteGuard.__call__
 
-    async def observed_guard(route):
-        budgets_seen.append((route.request.url, browser_debug._BROWSER_RUN_BUDGET.get()))
-        await guard(route)
+    async def observed_decision(guard, route):
+        budgets_seen.append((route.request.url, guard.budget))
+        await decide(guard, route)
 
     class _FixedSessionPool:
         def __init__(self, owned: BrowserSession) -> None:
@@ -137,7 +137,7 @@ async def verify(fetcher, fetcher_type, data_dir, *, stealth=False):
         return result.data[0]["title"]
 
     try:
-        with patch.object(browser_debug, "_guarded_async_intercept_route", observed_guard):
+        with patch.object(browser_debug.RouteGuard, "__call__", observed_decision):
             first_budget, second_budget = budget(), budget()
             first = await fetch(ORIGIN + "/first", first_budget)
             assert single_title(first) == "empty", first
@@ -287,7 +287,7 @@ async def verify(fetcher, fetcher_type, data_dir, *, stealth=False):
                     await session.fetch(
                         ORIGIN + "/failure", {"headless": True, "page_action": fail_action,
                             **({"stealth": stealth} if fetcher is PlayWrightFetcher else {})},
-                        guard, budget=run_budget,
+                        browser_debug.RouteGuard(budget=run_budget), budget=run_budget,
                     )
                     raise AssertionError("failed browser returned content")
                 except (BudgetExceeded, httpx.NetworkError) as exc:

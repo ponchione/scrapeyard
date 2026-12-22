@@ -38,7 +38,7 @@ class RunRecovery:
     """Shared worker dependencies and run identity for recovery paths."""
 
     job_id: str
-    run_id: str | None
+    run_id: str
     context: JobExecutionContext | None
     heartbeat: RunHeartbeat | None
     job_store: JobStore
@@ -60,8 +60,6 @@ def heartbeat_cutoff(context: JobExecutionContext, now: datetime) -> datetime:
 
 
 async def error_count_snapshot(recovery: RunRecovery) -> int:
-    if recovery.run_id is None:
-        return 0
     try:
         return await recovery.error_store.count_errors_for_run(recovery.run_id)
     except Exception as exc:
@@ -144,8 +142,6 @@ async def run_finalized_by_owner(recovery: RunRecovery, run_id: str) -> bool:
 
 async def discard_unowned_result(recovery: RunRecovery) -> None:
     run_id = recovery.run_id
-    if run_id is None:
-        return
     if await run_finalized_by_owner(recovery, run_id):
         logger.warning(
             "Kept result artifact of a run finalized before the worker stopped "
@@ -179,7 +175,7 @@ async def handle_execution_crash(recovery: RunRecovery) -> bool:
     context = recovery.context
     delivery = (
         None
-        if context is None or recovery.run_id is None
+        if context is None
         else build_terminal_webhook_delivery(
             config=context.config,
             config_hash=context.config_hash,
@@ -259,19 +255,17 @@ async def handle_worker_cancellation(recovery: RunRecovery) -> bool:
         )
         await discard_unowned_result(recovery)
         return False
-    active = False
-    if recovery.run_id is not None:
-        try:
-            active = await recovery.job_store.run_is_active(recovery.job_id, recovery.run_id)
-        except Exception as exc:
-            logger.warning(
-                "Cancellation ownership check unavailable job_id=%s run_id=%s "
-                "cancellation_phase=worker_cancel_handler error_type=%s",
-                recovery.job_id,
-                recovery.run_id,
-                type(exc).__name__,
-            )
-            active = True
+    try:
+        active = await recovery.job_store.run_is_active(recovery.job_id, recovery.run_id)
+    except Exception as exc:
+        logger.warning(
+            "Cancellation ownership check unavailable job_id=%s run_id=%s "
+            "cancellation_phase=worker_cancel_handler error_type=%s",
+            recovery.job_id,
+            recovery.run_id,
+            type(exc).__name__,
+        )
+        active = True
     logger.warning(
         "scrape_task cancelled for job_id=%s run_id=%s",
         recovery.job_id,

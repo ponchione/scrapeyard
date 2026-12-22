@@ -21,6 +21,7 @@ from scrapling.parser import Adaptor
 from scrapeyard.common.traffic import OFFLINE_TLD_EXTRACTOR
 from scrapeyard.config.schema import SelectorType, SelectorValue
 from scrapeyard.config.transforms import (
+    Transform,
     apply_transforms,
     checked_selector_value_size,
     parse_transform_pipeline,
@@ -52,7 +53,7 @@ _patch_scrapling_storage_base_url()
 
 OutputByteReserver = Callable[[int], None]
 # Parsed transform pipelines keyed by their source, shared by one target's pages.
-TransformCache = dict[str, list[Callable[[str], str]]]
+TransformCache = dict[str, list[Transform]]
 # Compiled lxml XPath expressions keyed by (selector_type, query), scoped per call/target.
 XPathCache = dict[tuple[SelectorType, str], Any]
 
@@ -92,11 +93,6 @@ class SelectorExecutionError(Exception):
             "selector_type": self.selector_type.value,
             "exception_type": type(self.original_exception).__name__,
         }
-
-
-def precompute_selector_key_sizes(selectors: dict[str, SelectorValue]) -> dict[str, int]:
-    """Precompute JSON-encoded byte sizes for selector field names once per page."""
-    return {name: _json_string_serialized_size(name) for name in selectors}
 
 
 _ADAPTIVE_RELOCATE_MIN_PERCENTAGE = 70
@@ -172,7 +168,6 @@ def extract_selectors_strict(
     reserve_output_bytes: OutputByteReserver | None = None,
     transform_cache: TransformCache | None = None,
     xpath_cache: XPathCache | None = None,
-    serialized_key_sizes: dict[str, int] | None = None,
     adaptive_save: bool = True,
     adaptive_relocate: bool = True,
 ) -> dict[str, Any]:
@@ -181,12 +176,7 @@ def extract_selectors_strict(
         reserve_output_bytes(2)
     for name, selector in selectors.items():
         if reserve_output_bytes is not None:
-            key_size = (
-                serialized_key_sizes[name]
-                if serialized_key_sizes is not None and name in serialized_key_sizes
-                else _json_key_serialized_size(name)
-            )
-            reserve_output_bytes(key_size + 1 + int(bool(result)))
+            reserve_output_bytes(_json_string_serialized_size(name) + 1 + int(bool(result)))
         result[name] = extract_selector_value_strict(
             page,
             selector,
@@ -244,7 +234,7 @@ def extract_selector_value_strict(
 def _transform_pipeline(
     transform_str: str,
     transform_cache: TransformCache | None,
-) -> list[Callable[[str], str]]:
+) -> list[Transform]:
     if transform_cache is None:
         return parse_transform_pipeline(transform_str)
     transforms = transform_cache.get(transform_str)
@@ -257,17 +247,6 @@ def _json_string_serialized_size(value: str) -> int:
     """Return json.dumps' UTF-8 size for one string via C's ASCII encoder."""
 
     return len(encode_basestring_ascii(value))
-
-
-@lru_cache(maxsize=512)
-def _cached_json_string_size(value: str) -> int:
-    return len(encode_basestring_ascii(value))
-
-
-def _json_key_serialized_size(name: str) -> int:
-    if len(name) <= 128:
-        return _cached_json_string_size(name)
-    return _json_string_serialized_size(name)
 
 
 def _unpack_selector(selector: SelectorValue) -> tuple[str, SelectorType, str | None]:

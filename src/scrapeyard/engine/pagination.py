@@ -12,7 +12,6 @@ from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.run_threads import run_thread_work
 from scrapeyard.config.schema import PaginationMode, TargetConfig
 from scrapeyard.engine.page_cache import earliest_recorded_at, replay_active
-from scrapeyard.engine.rate_limiter import DomainRateLimiter
 from scrapeyard.engine.scrape_models import (
     CLICK_PAGINATION_ATTRIBUTE,
     ClickPaginationResult,
@@ -35,17 +34,8 @@ from scrapeyard.queue.cancellation import (
     cancellation_checkpoint,
 )
 
-FetchTargetPageCallable = Callable[..., Awaitable[FetchOutcome]]
-ExtractPageDataCallable = Callable[[object, TargetConfig], list[dict[str, Any]]]
-
-
-async def _run_cpu_work(
-    function: Callable[..., Any],
-    *args: Any,
-    budget: RunBudget | None,
-    **kwargs: Any,
-) -> Any:
-    return await run_thread_work(function, *args, run_budget=budget, **kwargs)
+FetchPage = Callable[[str], Awaitable[FetchOutcome]]
+ExtractPage = Callable[[object], list[dict[str, Any]]]
 
 
 _HTML_ASCII_WHITESPACE = " \t\n\r\f"
@@ -53,28 +43,13 @@ _HTML_ASCII_WHITESPACE = " \t\n\r\f"
 
 def resolve_href(element: object, base_url: str) -> str | None:
     """Return an absolute URL for a next-page element or None."""
-    href: object = None
-    if isinstance(element, str):
-        href = element
-    else:
-        for attr_name in ("attrib", "attributes"):
-            mapping = getattr(element, attr_name, None)
-            getter = getattr(mapping, "get", None)
-            if callable(getter):
-                href = getter("href")
-                if href is not None:
-                    break
+    href = element if isinstance(element, str) else cast(Any, element).attrib.get("href")
     if not href:
         return None
-    if not isinstance(href, str):
-        href = str(href)
-    href = href.strip(_HTML_ASCII_WHITESPACE)
+    href = str(href).strip(_HTML_ASCII_WHITESPACE)
     if not href:
         return None
     return urljoin(base_url, href)
-
-
-pagination_url_key = canonical_url_key
 
 
 async def _pagination_url_is_safe(
@@ -145,17 +120,6 @@ def with_query_param(url: str, name: str, value: int) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(rebuilt), ""))
 
 
-def _record_self_imposed_stop(result: TargetResult, stop: ScrapeStop) -> None:
-    """Keep pages already extracted; report why Scrapeyard stopped paginating."""
-    result.pagination_stop_reason = cast(Any, stop.pagination_stop_reason)
-    result.errors.append(str(stop))
-
-
-def _note_recorded_at(result: TargetResult, outcome: FetchOutcome) -> None:
-    recorded_at = (outcome.debug.get("page_cache") or {}).get("recorded_at")
-    result.recorded_at = earliest_recorded_at(result.recorded_at, recorded_at)
-
-
 def page_data_fingerprint(page_data: list[dict[str, Any]]) -> str:
     """Stable identity of one page's extracted records, for repeat detection."""
     encoded = json.dumps(page_data, sort_keys=True, default=str, separators=(",", ":"))
@@ -167,20 +131,12 @@ async def paginate_target(
     page: object,
     target: TargetConfig,
     result: TargetResult,
-    fetch_target_page: FetchTargetPageCallable,
-    extract_page_data: ExtractPageDataCallable,
-    retry_handler: object,
-    fetcher_cls: object,
-    adaptive: bool,
-    retryable_status: set[int],
-    adaptive_dir: str,
-    proxy_url: str | None,
-    artifacts_dir: str | None,
+    fetch_page: FetchPage,
+    extract_page: ExtractPage,
     budget: RunBudget | None = None,
     cancellation_guard: CancellationCheckpoint | None = None,
-    rate_limiter: DomainRateLimiter | None = None,
-    domain_rate_limit: float = 0,
 ) -> None:
+    """Follow *target*'s pagination from *page*, adding each page's records to *result*."""
     pagination = target.pagination
     if pagination is None:
         result.pagination_stop_reason = "not_configured"
@@ -189,54 +145,17 @@ async def paginate_target(
     if pagination.mode is PaginationMode.click:
         await _extract_click_pages(
             page=page,
-            target=target,
             result=result,
-            extract_page_data=extract_page_data,
+            extract_page=extract_page,
             budget=budget,
             cancellation_guard=cancellation_guard,
         )
         return
 
-    extra_args: tuple[Any, ...] = (
-        ()
-        if budget is None and cancellation_guard is None
-        else (budget,)
-        if cancellation_guard is None
-        else (budget, cancellation_guard)
-    )
-    rate_limit_kwargs: dict[str, Any] = (
-        {}
-        if rate_limiter is None
-        else {
-            "rate_limiter": rate_limiter,
-            "domain_rate_limit": domain_rate_limit,
-        }
-    )
-
-    async def _fetch_follow_on_page(next_url: str) -> FetchOutcome:
-        outcome = await fetch_target_page(
-            retry_handler,
-            fetcher_cls,
-            next_url,
-            target,
-            adaptive,
-            retryable_status,
-            adaptive_dir,
-            proxy_url,
-            artifacts_dir,
-            *extra_args,
-            **rate_limit_kwargs,
-        )
-        await cancellation_checkpoint(
-            cancellation_guard,
-            "after_pagination_fetch",
-        )
-        return outcome
-
     page_param = pagination.page_param
     base_url = (result.debug.get("final_url") if result.debug else None) or target.url
     current_url = base_url
-    seen_urls = {pagination_url_key(target.url), pagination_url_key(base_url)}
+    seen_urls = {canonical_url_key(target.url), canonical_url_key(base_url)}
     seen_pages: set[str] | None = None
     # Inspect the last permitted page too: execution success alone does not
     # establish that pagination exhausted the configured listing scope.
@@ -252,11 +171,11 @@ async def paginate_target(
         if pagination.next is not None:
             # In page_param mode, a configured next element only signals that
             # another page exists.
-            next_links = await _run_cpu_work(
+            next_links = await run_thread_work(
                 select_elements_strict,
                 page,
                 pagination.next,
-                budget=budget,
+                run_budget=budget,
                 operation="select_pagination_next",
                 adaptive_save=False,
                 adaptive_relocate=False,
@@ -274,7 +193,7 @@ async def paginate_target(
                 except UnsafeURLError:
                     result.pagination_stop_reason = "unsafe_next_url"
                     break
-                next_key = pagination_url_key(next_url)
+                next_key = canonical_url_key(next_url)
                 if next_key in seen_urls:
                     result.pagination_stop_reason = "repeated_url"
                     break
@@ -298,19 +217,26 @@ async def paginate_target(
             result.pagination_stop_reason = "unsafe_next_url"
             break
         if next_key is None:
-            next_key = pagination_url_key(next_url)
+            next_key = canonical_url_key(next_url)
             if next_key in seen_urls:
                 result.pagination_stop_reason = "repeated_url"
                 break
 
         try:
-            next_outcome = await _fetch_follow_on_page(next_url)
+            next_outcome = await fetch_page(next_url)
         except ScrapeStop as stop:
-            _record_self_imposed_stop(result, stop)
+            # Keep pages already extracted; report why Scrapeyard stopped paginating.
+            result.pagination_stop_reason = cast(Any, stop.pagination_stop_reason)
+            result.errors.append(str(stop))
             break
-        _note_recorded_at(result, next_outcome)
+        await cancellation_checkpoint(
+            cancellation_guard,
+            "after_pagination_fetch",
+        )
+        recorded_at = (next_outcome.debug.get("page_cache") or {}).get("recorded_at")
+        result.recorded_at = earliest_recorded_at(result.recorded_at, recorded_at)
         final_url = next_outcome.debug.get("final_url") or next_url
-        final_key = pagination_url_key(final_url)
+        final_key = canonical_url_key(final_url)
         if final_key in seen_urls:
             result.pagination_stop_reason = "repeated_url"
             break
@@ -319,11 +245,10 @@ async def paginate_target(
         page = next_outcome.page
         if page_param is None:
             current_url = final_url
-        page_data = await _run_cpu_work(
-            extract_page_data,
+        page_data = await run_thread_work(
+            extract_page,
             page,
-            target,
-            budget=budget,
+            run_budget=budget,
         )
         if page_param is not None:
             if not page_data:
@@ -332,12 +257,12 @@ async def paginate_target(
                 break
             if seen_pages is None:
                 seen_pages = {
-                    await _run_cpu_work(page_data_fingerprint, result.data, budget=budget)
+                    await run_thread_work(page_data_fingerprint, result.data, run_budget=budget)
                 }
-            fingerprint = await _run_cpu_work(
+            fingerprint = await run_thread_work(
                 page_data_fingerprint,
                 page_data,
-                budget=budget,
+                run_budget=budget,
             )
             if fingerprint in seen_pages:
                 # Past the end, some listings serve an earlier page again.
@@ -354,20 +279,18 @@ async def paginate_target(
 
 def _extract_click_snapshot(
     snapshot: ClickSnapshot,
-    target: TargetConfig,
-    extract_page_data: ExtractPageDataCallable,
+    extract_page: ExtractPage,
 ) -> list[dict[str, Any]]:
     # The parse tree exists only while this page is extracted.
     with snapshot.parsed() as page:
-        return extract_page_data(page, target)
+        return extract_page(page)
 
 
 async def _extract_click_pages(
     *,
     page: object,
-    target: TargetConfig,
     result: TargetResult,
-    extract_page_data: ExtractPageDataCallable,
+    extract_page: ExtractPage,
     budget: RunBudget | None,
     cancellation_guard: CancellationCheckpoint | None,
 ) -> None:
@@ -382,12 +305,11 @@ async def _extract_click_pages(
         )
         if budget is not None:
             budget.check_deadline()
-        page_data = await _run_cpu_work(
+        page_data = await run_thread_work(
             _extract_click_snapshot,
             snapshot,
-            target,
-            extract_page_data,
-            budget=budget,
+            extract_page,
+            run_budget=budget,
         )
         result.data.extend(page_data)
         result.pages_scraped += 1

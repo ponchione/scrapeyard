@@ -8,7 +8,6 @@ import logging
 import time
 
 from scrapeyard.common.budgets import BudgetExceeded, RunBudget
-from scrapeyard.common.ids import generate_run_id
 from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.common.run_threads import run_thread_work
 from scrapeyard.common.settings import get_settings
@@ -68,7 +67,7 @@ async def scrape_task(
     job_id: str,
     config_yaml: str,
     *,
-    run_id: str | None = None,
+    run_id: str,
     trigger: str = "adhoc",
     job_store: JobStore,
     result_store: ResultStore,
@@ -107,7 +106,6 @@ async def scrape_task(
             if context is None:
                 return
             recovery.context = context
-            recovery.run_id = context.run_id
             redaction_token = activate_deployment_secret_redaction(
                 context.config.resolved_secret_values
             )
@@ -116,6 +114,7 @@ async def scrape_task(
             if not claimed:
                 return
             metric_claimed = True
+            context.budget.check_deadline()
             qualification_checkpoint("after_claim_run_creation")
             heartbeat = RunHeartbeat(
                 job_store=job_store,
@@ -202,19 +201,18 @@ async def scrape_task(
 async def _load_job_execution_context(
     job_id: str,
     config_yaml: str,
-    run_id: str | None,
+    run_id: str,
     job_store: JobStore,
     *,
     domain_guard: DomainGuard | None = None,
 ) -> JobExecutionContext | None:
     job = await job_store.get_job(job_id)
-    effective_run_id = run_id or job.current_run_id or generate_run_id()
-    if _should_skip_delivery(job, effective_run_id):
+    if _should_skip_delivery(job, run_id):
         logger.info(
             "Skipping duplicate, terminal, or superseded delivery "
             "job_id=%s run_id=%s current_run_id=%s status=%s",
             job_id,
-            effective_run_id,
+            run_id,
             job.current_run_id,
             job.status.value,
         )
@@ -225,7 +223,7 @@ async def _load_job_execution_context(
         settings,
         config.project,
         job.name,
-        effective_run_id,
+        run_id,
     )
     started_at = utc_now()
     budget = RunBudget.from_settings(settings, execution=config.execution)
@@ -256,11 +254,11 @@ async def _load_job_execution_context(
         adaptive_dir=adaptive_dir,
         run_artifacts_dir=run_artifacts_dir,
         budget=budget,
-        run_id=effective_run_id,
+        run_id=run_id,
         activity=RunActivityGuard(
             job_store=job_store,
             job_id=job_id,
-            run_id=effective_run_id,
+            run_id=run_id,
         ),
         domain_policy=domain_policy,
         page_cache=page_cache,
@@ -273,17 +271,6 @@ async def _mark_run_started(
     trigger: str,
     job_store: JobStore,
 ) -> bool:
-    if context.job.current_run_id is None:
-        queued = await job_store.queue_run(
-            context.job_id,
-            expected_status=JobStatus.queued.value,
-            expected_run_id=None,
-            new_run_id=context.run_id,
-            new_trigger=trigger,
-            queued_at=context.started_at,
-        )
-        if not queued:
-            return False
     claimed = await job_store.claim_run(
         context.run_id,
         context.job_id,
@@ -297,9 +284,7 @@ async def _mark_run_started(
             context.job_id,
             context.run_id,
         )
-        return False
-    context.budget.check_deadline()
-    return True
+    return claimed
 
 
 async def _persist_job_results(
@@ -404,6 +389,4 @@ def _cancellation_metric_status(context: JobExecutionContext | None) -> str:
 def _should_skip_delivery(job: Job, run_id: str) -> bool:
     # A run can only be claimed once from queued state; duplicate delivery of a
     # running/terminal/superseded run cannot share ownership with another worker.
-    return job.status != JobStatus.queued or (
-        job.current_run_id is not None and job.current_run_id != run_id
-    )
+    return job.status != JobStatus.queued or job.current_run_id != run_id

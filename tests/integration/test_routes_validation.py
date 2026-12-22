@@ -86,8 +86,8 @@ async def test_scrape_rejects_surrogate_code_points_with_an_encodable_422(client
 
     assert response.status_code == 422
     assert response.json()["error"] == (
-        "Invalid config: Config strings must not contain surrogate code points "
-        "(U+D800 to U+DFFF): target.selectors.\\ud800"
+        "Invalid config: YAML parse error at line 6, column 8: "
+        "found invalid Unicode character escape code"
     )
 
 

@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 import yaml
-from yaml.events import AliasEvent, MappingStartEvent, SequenceStartEvent
+from yaml.events import AliasEvent, CollectionEndEvent, CollectionStartEvent
 from yaml.nodes import MappingNode
 
 _BOOL_TAG = "tag:yaml.org,2002:bool"
@@ -18,36 +18,26 @@ class YamlNestingError(yaml.YAMLError):
     """Raised before user-controlled collection nesting reaches recursion limits."""
 
 
-class ScrapeyardSafeLoader(yaml.SafeLoader):
-    """SafeLoader variant that rejects aliases and excessive collection depth."""
+class _SafeLoader(yaml.CSafeLoader):
+    """Safe loader that rejects duplicate keys and reads only true/false as booleans."""
 
-    _scrapeyard_collection_depth: int = 0
 
-    def compose_node(self, parent: Any, index: Any) -> Any:
-        # PyYAML's parser methods remain untyped in types-PyYAML.
-        if self.check_event(AliasEvent):  # type: ignore[no-untyped-call]
+def _check_structure(text: str) -> None:
+    """Refuse aliases and deep nesting from the event stream, before any recursion."""
+    depth = 0
+    for event in yaml.parse(text, Loader=yaml.CSafeLoader):
+        if isinstance(event, AliasEvent):
             raise yaml.YAMLError("YAML aliases are not supported")
-        is_collection = self.check_event(  # type: ignore[no-untyped-call]
-            MappingStartEvent,
-            SequenceStartEvent,
-        )
-        if not is_collection:
-            return super().compose_node(parent, index)
-
-        depth = self._scrapeyard_collection_depth + 1
-        if depth > MAX_YAML_NESTING:
-            raise YamlNestingError(
-                f"YAML nesting exceeds {MAX_YAML_NESTING} levels"
-            )
-        self._scrapeyard_collection_depth = depth
-        try:
-            return super().compose_node(parent, index)
-        finally:
-            self._scrapeyard_collection_depth = depth - 1
+        if isinstance(event, CollectionStartEvent):
+            depth += 1
+            if depth > MAX_YAML_NESTING:
+                raise YamlNestingError(f"YAML nesting exceeds {MAX_YAML_NESTING} levels")
+        elif isinstance(event, CollectionEndEvent):
+            depth -= 1
 
 
 def _construct_mapping_without_duplicates(
-    loader: ScrapeyardSafeLoader,
+    loader: _SafeLoader,
     node: MappingNode,
     deep: bool = False,
 ) -> dict[Any, Any]:
@@ -66,7 +56,7 @@ def _construct_mapping_without_duplicates(
     return mapping
 
 
-ScrapeyardSafeLoader.yaml_implicit_resolvers = {
+_SafeLoader.yaml_implicit_resolvers = {
     key: [
         (tag, regexp)
         for tag, regexp in resolvers
@@ -75,11 +65,11 @@ ScrapeyardSafeLoader.yaml_implicit_resolvers = {
     for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
 # types-PyYAML does not type the resolver registration API.
-ScrapeyardSafeLoader.add_implicit_resolver(  # type: ignore[no-untyped-call]
+_SafeLoader.add_implicit_resolver(  # type: ignore[no-untyped-call]
     _BOOL_TAG, _YAML_1_2_BOOL_RE, list("tTfF")
 )
 
-ScrapeyardSafeLoader.add_constructor(
+_SafeLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
     _construct_mapping_without_duplicates,
 )
@@ -87,7 +77,8 @@ ScrapeyardSafeLoader.add_constructor(
 
 def load_yaml_mapping(text: str) -> dict[str, Any]:
     """Load a YAML document as a mapping with service safety checks."""
-    data = yaml.load(text, Loader=ScrapeyardSafeLoader)
+    _check_structure(text)
+    data = yaml.load(text, Loader=_SafeLoader)
     if not isinstance(data, dict):
         raise ValueError("YAML root must be a mapping")
     return data

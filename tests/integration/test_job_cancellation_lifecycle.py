@@ -328,7 +328,9 @@ async def test_pending_webhook_blocks_delete_until_terminal(client, monkeypatch)
 
     assert conflict.status_code == 409
     assert (await get_job_store().get_job(job_id)).status is JobStatus.complete
-    await outbox.mark_delivered("manual-pending", delivered_at=datetime.now(timezone.utc))
+    await outbox.mark_delivered(
+        "manual-pending", delivered_at=datetime.now(timezone.utc), expected_attempts=0
+    )
     assert (await client.delete(f"/jobs/{job_id}")).status_code == 204
     assert await fetch_webhook_delivery("manual-pending") is None
 

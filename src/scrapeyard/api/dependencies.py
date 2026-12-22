@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -78,19 +78,11 @@ def get_result_store() -> ResultStore:
         job = await job_store.get_job_metadata(job_id)
         return job.project, job.name
 
-    active_runs_snapshot: Callable[[], Awaitable[set[tuple[str, str, str]]]] | None = None
-    if isinstance(job_store, SQLiteJobStore):
-        active_runs_snapshot = job_store.list_active_run_identities
-    elif "list_active_run_identities" in getattr(job_store, "__dict__", ()):
-        candidate = job_store.__dict__["list_active_run_identities"]
-        if callable(candidate):
-            active_runs_snapshot = candidate
-
     return LocalResultStore(
         settings.storage_results_dir,
         _lookup,
         job_store.result_run_is_active,
-        active_runs_snapshot=active_runs_snapshot,
+        active_runs_snapshot=job_store.list_active_run_identities,
         max_serialized_result_bytes=settings.run_max_serialized_result_bytes,
         max_artifact_tree_bytes=(
             2
@@ -130,8 +122,6 @@ def get_webhook_dispatcher() -> HttpWebhookDispatcher:
         max_delivery_age_seconds=settings.webhook_max_delivery_age_seconds,
         dispatch_concurrency=settings.webhook_dispatch_concurrency,
         dispatch_batch_size=settings.webhook_dispatch_batch_size,
-        client_cache_max_size=settings.webhook_client_cache_max_size,
-        client_cache_idle_ttl_seconds=settings.webhook_client_cache_idle_ttl_seconds,
     )
 
 
@@ -330,13 +320,7 @@ def get_scheduler() -> SchedulerService:
         worker_pool=get_worker_pool(),
         job_store=get_job_store(),
         jitter_max_seconds=settings.scheduler_jitter_max_seconds,
-        queued_claim_timeout_seconds=settings.workers_queued_claim_timeout_seconds,
-        running_heartbeat_timeout_seconds=(
-            settings.workers_running_heartbeat_timeout_seconds
-        ),
-        result_store=get_result_store(),
         misfire_grace_seconds=settings.scheduler_misfire_grace_seconds,
-        webhook_notifier=get_webhook_dispatcher(),
     )
 
 

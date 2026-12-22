@@ -9,7 +9,7 @@ import pytest
 from scrapeyard.models.job import JobRun, JobStatus, JobSummary
 from scrapeyard.storage.database import get_db
 from scrapeyard.storage.secret_envelope import SecretDecryptionError
-from tests.factories import make_job_model
+from tests.factories import job_with_stats, make_job_model
 
 
 async def _insert_run(
@@ -106,40 +106,37 @@ async def test_get_job_runs_orders_newest_first_and_respects_limit(store):
 
 
 # ---------------------------------------------------------------------------
-# get_job_with_stats, get_job_project, and list_jobs_with_stats
+# get_job_with_stats_for_project and list_jobs_with_stats
 # ---------------------------------------------------------------------------
 
 
 async def test_get_job_with_stats_returns_job_count_and_last_run(store):
     await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
-    assert await store.get_job_with_stats("j-1") == (await store.get_job("j-1"), 0, None)
+    assert await job_with_stats(store, "j-1") == (await store.get_job("j-1"), 0, None)
 
     await store.save_job(make_job_model(job_id="j-2", project="acme", name="b"))
     await _insert_run("r-1", "j-1", "complete", "adhoc", "aaa", "2026-03-01T10:00:00")
     await _insert_run("r-2", "j-1", "failed", "adhoc", "aaa", "2026-03-04T10:00:00")
     await _insert_run("r-3", "j-2", "complete", "adhoc", "bbb", "2026-03-05T10:00:00")
 
-    assert await store.get_job_with_stats("j-1") == (
+    assert await job_with_stats(store, "j-1") == (
         await store.get_job("j-1"),
         2,
         datetime(2026, 3, 4, 10, 0, 0),
     )
 
 
-async def test_get_job_with_stats_and_project_reject_unknown_jobs(store):
+async def test_get_job_with_stats_rejects_unknown_jobs(store):
     with pytest.raises(KeyError):
-        await store.get_job_with_stats("missing")
-    with pytest.raises(KeyError):
-        await store.get_job_project("missing")
+        await job_with_stats(store, "missing")
 
 
-async def test_project_and_summary_queries_do_not_decrypt_configs(store):
+async def test_summary_query_does_not_decrypt_configs(store):
     await store.save_job(make_job_model(job_id="j-1", project="acme", name="a"))
     async with get_db("jobs.db") as db:
         await db.execute("UPDATE jobs SET config_yaml = 'syenc:v1:test-v1:AAAA'")
         await db.commit()
 
-    assert await store.get_job_project("j-1") == "acme"
     [(summary, run_count, last_run_at)] = await store.list_jobs_with_stats()
     assert summary.job_id == "j-1"
     assert (run_count, last_run_at) == (0, None)

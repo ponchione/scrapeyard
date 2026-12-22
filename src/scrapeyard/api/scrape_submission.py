@@ -3,23 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from arq.jobs import ResultNotFound
-
-from scrapeyard.common.async_tools import shield
 from scrapeyard.common.ids import generate_run_id
 from scrapeyard.common.paths import MAX_PATH_PART_BYTES, safe_path_part
 from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.common.time import utc_now
 from scrapeyard.config.schema import ExecutionMode, FetcherType
 from scrapeyard.models.job import Job, JobStatus
-from scrapeyard.queue.pool import QueueJobHandle, WorkerPool
+from scrapeyard.queue.pool import WorkerPool
 from scrapeyard.storage.job_store import DuplicateJobError
 from scrapeyard.storage.protocols import JobStore
 from scrapeyard.storage.types import IdempotentJobAction
@@ -61,7 +57,7 @@ async def submit_scrape_job(
     sync_poll_delay_seconds: float,
     idempotency: IdempotencyContext | None = None,
     idempotency_retention_hours: int = 24,
-    config_hash: str | None = None,
+    config_hash: str,
 ) -> ScrapeSubmission:
     wait_for_completion = should_wait_for_completion(config)
     job, should_enqueue, replayed = await _save_adhoc_job(
@@ -75,10 +71,9 @@ async def submit_scrape_job(
     )
     submitted_run_id = _require_run_id(job)
 
-    queued_job: QueueJobHandle | None = None
     if should_enqueue:
         try:
-            queued_job = await worker_pool.enqueue(
+            await worker_pool.enqueue(
                 job.job_id,
                 priority=config.execution.priority.value,
                 run_id=submitted_run_id,
@@ -104,56 +99,17 @@ async def submit_scrape_job(
             replayed=replayed,
         )
 
-    if queued_job is not None:
-        wait_signalled = await wait_for_queued_job(
-            queued_job,
-            timeout_seconds=sync_timeout_seconds,
-            poll_delay_seconds=sync_poll_delay_seconds,
-        )
-    else:
-        wait_signalled = await wait_for_persisted_job(
-            job.job_id,
-            job_store=job_store,
-            timeout_seconds=sync_timeout_seconds,
-            poll_delay_seconds=sync_poll_delay_seconds,
-        )
-    try:
-        updated_job = await job_store.get_job_metadata(job.job_id)
-    except KeyError:
-        return ScrapeSubmission(
-            job_id=job.job_id,
-            run_id=submitted_run_id,
-            status=JobStatus.cancelled.value,
-            completed=False,
-            replayed=replayed,
-        )
-    durable_status = updated_job.status
-    submitted_run = None
-    if updated_job.current_run_id != submitted_run_id:
-        submitted_run = await job_store.get_job_run(job.job_id, submitted_run_id)
-        if submitted_run is not None:
-            durable_status = submitted_run.status
-
-    # A queue result is only a wake-up signal. The handler can return normally
-    # after losing ownership or observing an obsolete delivery, so only the
-    # exact durable run can authorize an artifact read. A timeout remains a
-    # hard HTTP wait boundary even if a later database read sees completion.
-    same_current_run = updated_job.current_run_id == submitted_run_id
-    exact_historical_run = (
-        not same_current_run
-        and submitted_run is not None
-        and submitted_run.run_id == submitted_run_id
-    )
-    result_is_authoritative = (
-        wait_signalled
-        and durable_status in _RESULT_BEARING_STATUSES
-        and (same_current_run or exact_historical_run)
+    status = await wait_for_terminal_status(
+        job.job_id,
+        job_store=job_store,
+        timeout_seconds=sync_timeout_seconds,
+        poll_delay_seconds=sync_poll_delay_seconds,
     )
     return ScrapeSubmission(
         job_id=job.job_id,
         run_id=submitted_run_id,
-        status=durable_status.value,
-        completed=result_is_authoritative,
+        status=status.value,
+        completed=status in _RESULT_BEARING_STATUSES,
         replayed=replayed,
     )
 
@@ -166,17 +122,8 @@ async def _save_adhoc_job(
     idempotency: IdempotencyContext | None,
     response_mode: str,
     idempotency_retention_hours: int,
-    config_hash: str | None = None,
+    config_hash: str,
 ) -> tuple[Job, bool, bool]:
-    request_hash = (
-        None
-        if idempotency is None
-        else (
-            config_hash
-            if config_hash is not None
-            else hashlib.sha256(config_yaml.encode("utf-8")).hexdigest()
-        )
-    )
     last_duplicate: DuplicateJobError | None = None
     for _ in range(_ADHOC_JOB_SAVE_ATTEMPTS):
         job = Job(
@@ -192,12 +139,11 @@ async def _save_adhoc_job(
             if idempotency is None:
                 await job_store.save_job(job)
                 return job, True, False
-            assert request_hash is not None
             outcome = await job_store.create_idempotent_job(
                 job,
                 caller_scope=idempotency.caller_scope,
                 key_digest=idempotency.key_digest,
-                request_hash=request_hash,
+                request_hash=config_hash,
                 response_mode=response_mode,
                 expires_at=job.created_at + timedelta(hours=idempotency_retention_hours),
             )
@@ -243,56 +189,28 @@ def should_wait_for_completion(config: Any) -> bool:
     )
 
 
-async def wait_for_queued_job(
-    queued_job: QueueJobHandle,
-    *,
-    timeout_seconds: int,
-    poll_delay_seconds: float,
-) -> bool:
-    result_task = asyncio.ensure_future(
-        queued_job.result(timeout=timeout_seconds, poll_delay=poll_delay_seconds)
-    )
-    try:
-        await shield(result_task)
-    except TimeoutError:
-        return False
-    except ResultNotFound:
-        # Delivery reconciliation or an obsolete handler can remove the arq
-        # record while the durable run remains queued/running elsewhere.
-        return False
-    except asyncio.CancelledError:
-        if result_task.done():
-            # arq reports an aborted job using CancelledError. That is a
-            # terminal queue outcome, not cancellation of this HTTP request.
-            return False
-        result_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await result_task
-        raise
-    return True
-
-
-async def wait_for_persisted_job(
+async def wait_for_terminal_status(
     job_id: str,
     *,
     job_store: JobStore,
     timeout_seconds: float,
     poll_delay_seconds: float,
-) -> bool:
-    """Wait for a duplicate sync request without acquiring another queue handle."""
+) -> JobStatus:
+    """Poll an ad-hoc job until its only run ends or the wait expires.
+
+    The status in jobs.db is set after the result is stored, so a terminal
+    status also means the artifact can be read. A job deleted meanwhile reads
+    as cancelled.
+    """
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     while True:
         try:
-            job = await job_store.get_job_metadata(job_id)
+            status = (await job_store.get_job_metadata(job_id)).status
         except KeyError:
-            return False
-        if job.status in _RESULT_BEARING_STATUSES:
-            return True
-        if job.status in {JobStatus.cancelled, JobStatus.deleting}:
-            return False
+            return JobStatus.cancelled
         remaining = deadline - loop.time()
-        if remaining <= 0:
-            return False
+        if status not in {JobStatus.queued, JobStatus.running} or remaining <= 0:
+            return status
         await asyncio.sleep(min(poll_delay_seconds, remaining))

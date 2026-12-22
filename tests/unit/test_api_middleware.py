@@ -13,6 +13,7 @@ import yaml
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
+from scrapeyard.api.auth import APICredential, parse_api_credentials
 from scrapeyard.api.middleware import (
     APIKeyAuthMiddleware,
     HostHeaderMiddleware,
@@ -28,6 +29,10 @@ class ManualClock:
 
     def __call__(self) -> float:
         return self.current
+
+
+def _credentials(keys: set[str]) -> tuple[APICredential, ...]:
+    return parse_api_credentials("", legacy_keys=keys)
 
 
 def _rate_limited_app(
@@ -51,7 +56,7 @@ def _rate_limited_app(
         RateLimitMiddleware,
         requests=requests,
         window_seconds=window_seconds,
-        api_keys=api_keys or set(),
+        credentials=_credentials(api_keys or set()),
         exempt_paths={"/health"},
         clock=clock,
     )
@@ -70,7 +75,7 @@ def _size_limited_app(*, max_bytes: int = 3) -> FastAPI:
     return app
 
 
-def _auth_app(*, keys: set[str] | None = None) -> FastAPI:
+def _auth_app(*, keys: set[str]) -> FastAPI:
     app = FastAPI()
 
     @app.get("/protected")
@@ -82,7 +87,7 @@ def _auth_app(*, keys: set[str] | None = None) -> FastAPI:
 
     app.add_middleware(
         APIKeyAuthMiddleware,
-        keys={"secret"} if keys is None else keys,
+        credentials=_credentials(keys),
     )
     return app
 
@@ -129,12 +134,12 @@ async def test_rate_limit_prunes_expired_client_buckets() -> None:
     clock = ManualClock()
     middleware = RateLimitMiddleware(app, requests=10, window_seconds=10.0, clock=clock)
 
-    assert await middleware._record_or_reject("ip:one", clock()) is None
-    assert await middleware._record_or_reject("ip:two", clock()) is None
+    assert middleware._record_or_reject("ip:one", clock()) is None
+    assert middleware._record_or_reject("ip:two", clock()) is None
     assert set(middleware._requests_by_key) == {"ip:one", "ip:two"}
 
     clock.current += 10.1
-    assert await middleware._record_or_reject("ip:three", clock()) is None
+    assert middleware._record_or_reject("ip:three", clock()) is None
 
     assert set(middleware._requests_by_key) == {"ip:three"}
 
@@ -153,13 +158,13 @@ async def test_rate_limit_refuses_new_bucket_at_cardinality_ceiling() -> None:
         max_keys=2,
     )
 
-    assert await middleware._record_or_reject("ip:one", clock()) is None
-    assert await middleware._record_or_reject("ip:two", clock()) is None
-    assert await middleware._record_or_reject("ip:three", clock()) == 10.0
+    assert middleware._record_or_reject("ip:one", clock()) is None
+    assert middleware._record_or_reject("ip:two", clock()) is None
+    assert middleware._record_or_reject("ip:three", clock()) == 10.0
     assert set(middleware._requests_by_key) == {"ip:one", "ip:two"}
 
     clock.current += 10.1
-    assert await middleware._record_or_reject("ip:three", clock()) is None
+    assert middleware._record_or_reject("ip:three", clock()) is None
     assert set(middleware._requests_by_key) == {"ip:three"}
 
 
@@ -280,7 +285,7 @@ async def test_auth_disabled_attaches_shared_unauthenticated_identity() -> None:
 
 @pytest.mark.asyncio
 async def test_auth_failure_monitoring_counts_duplicate_and_invalid_headers(caplog) -> None:
-    middleware = APIKeyAuthMiddleware(_auth_app(keys=set()), keys={"valid-secret"})
+    middleware = APIKeyAuthMiddleware(_auth_app(keys=set()), credentials=_credentials({"valid-secret"}))
     transport = ASGITransport(app=middleware)
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:

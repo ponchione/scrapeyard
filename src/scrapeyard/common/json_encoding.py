@@ -18,10 +18,10 @@ _ENCODE_WALK_DEPTH = 4
 _ENCODE_MAX_BATCH = 256
 # Minimum child container size before _compact_json_size walks a dict in Python.
 _SIZE_RECURSE_THRESHOLD = 16
-# Same output as iter_json_bytes' defaults; ASCII-only, so characters are bytes.
-_SIZE_ENCODER = json.JSONEncoder(default=str, separators=(",", ":"))
+# Persisted artifacts; ASCII-only, so characters are bytes.
+_ARTIFACT_ENCODER = json.JSONEncoder(default=str, separators=(",", ":"))
 # Strict /results response options.
-_RESPONSE_ENCODER = json.JSONEncoder(
+_STRICT_ENCODER = json.JSONEncoder(
     ensure_ascii=False,
     allow_nan=False,
     default=None,
@@ -29,33 +29,17 @@ _RESPONSE_ENCODER = json.JSONEncoder(
 )
 
 
-def iter_json_bytes(
-    data: Any,
-    *,
-    ensure_ascii: bool = True,
-    allow_nan: bool = True,
-    default: Callable[[Any], Any] | None = str,
-) -> Iterator[bytes]:
+def iter_json_bytes(data: Any, *, strict: bool = False) -> Iterator[bytes]:
     """Yield the compact JSON representation without building one whole string.
 
     ``JSONEncoder.iterencode`` walks the whole document in pure Python, so
     outer containers are walked here and each list element (such as one
     record) is encoded by the C encoder with the same options. The output is
     byte-identical, and chunks stay at most ``_JSON_TEXT_CHUNK_CHARS``
-    characters.
+    characters. *strict* selects the /results response options.
     """
 
-    if ensure_ascii and allow_nan and default is str:
-        encoder = _SIZE_ENCODER
-    elif not ensure_ascii and not allow_nan and default is None:
-        encoder = _RESPONSE_ENCODER
-    else:
-        encoder = json.JSONEncoder(
-            ensure_ascii=ensure_ascii,
-            allow_nan=allow_nan,
-            default=default,
-            separators=(",", ":"),
-        )
+    encoder = _STRICT_ENCODER if strict else _ARTIFACT_ENCODER
     # Small pieces are joined into full chunks, and a large piece is sliced
     # without copying it whole again.
     pending: list[str] = []
@@ -138,7 +122,7 @@ def _should_walk_dict(mapping: dict[Any, Any], depth: int) -> bool:
 
 def _compact_json_size(value: Any, depth: int) -> int:
     if depth and type(value) is list and value:
-        encode = _SIZE_ENCODER.encode
+        encode = _ARTIFACT_ENCODER.encode
         size = 1
         start = 0
         batch = 1
@@ -170,6 +154,6 @@ def _compact_json_size(value: Any, depth: int) -> int:
                 size += _compact_json_size(item, depth - 1)
             else:
                 # Let the encoder apply its key conversion rules.
-                size += len(_SIZE_ENCODER.encode({key: item})) - 2
+                size += len(_ARTIFACT_ENCODER.encode({key: item})) - 2
         return size
-    return len(_SIZE_ENCODER.encode(value))
+    return len(_ARTIFACT_ENCODER.encode(value))

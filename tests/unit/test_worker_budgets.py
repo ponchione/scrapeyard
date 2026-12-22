@@ -274,7 +274,9 @@ execution:
 
     with patch("scrapeyard.queue.worker.scrape_target", block_target), patch(
         "scrapeyard.queue.worker.get_settings", return_value=_settings(tmp_path, run_max_duration_seconds=0.1),
-    ), patch("scrapeyard.queue.worker.utc_now", return_value=now):
+    ), patch("scrapeyard.queue.worker.utc_now", return_value=now), patch(
+        "scrapeyard.queue.worker.observe_run"
+    ) as observe_run:
         await scrape_task(
             "job-budget", config, run_id="run-expiring", job_store=job_store,
             result_store=result_store, error_store=error_store,
@@ -284,6 +286,8 @@ execution:
     assert error_store.log_error.await_args.args[0].budget.limit_name == "run_duration_seconds"
     assert result_store.save_result.await_args.args[1]["status"] == "failed"
     assert job_store.finalize_owned_run.await_args.args[:3] == ("job-budget", "run-expiring", "failed")
+    # A run that expired in the queue was claimed, so it counts too.
+    assert observe_run.call_args.kwargs["status"] == "failed"
 
 
 def test_submission_deadline_requires_an_explicit_timezone():

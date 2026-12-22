@@ -255,7 +255,6 @@ async def test_scrape_task_never_reclaims_running_job_inside_worker():
         )
 
     job_store.claim_run.assert_not_awaited()
-    job_store.recover_stale_run.assert_not_awaited()
     result_store.save_result.assert_not_awaited()
 
 

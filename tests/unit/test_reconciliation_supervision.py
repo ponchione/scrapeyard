@@ -112,7 +112,7 @@ async def test_running_reconciliation_is_bounded_and_repairs_terminal_intent(
     )
     notifier = AsyncMock()
 
-    summary = await reconcile_stale_running_jobs(
+    await reconcile_stale_running_jobs(
         job_store=job_store,
         result_store="results",
         heartbeat_timeout_seconds=600,
@@ -121,7 +121,6 @@ async def test_running_reconciliation_is_bounded_and_repairs_terminal_intent(
         now=now,
     )
 
-    assert summary.recovered == 1
     job_store.recover_stale_running_jobs.assert_awaited_once_with(
         now - timedelta(seconds=600),
         now,

@@ -12,6 +12,7 @@ import tracemalloc
 import zlib
 from contextlib import suppress
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, call, patch
 
 import brotli
@@ -19,11 +20,11 @@ import httpcore
 import httpx
 import pytest
 import zstandard
-from scrapling import Fetcher
 
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName, RunBudget
 from scrapeyard.config.schema import RetryConfig, TargetConfig
-from scrapeyard.engine.basic_fetch import fetch_streaming_response
+from scrapeyard.engine import basic_fetch
+from scrapeyard.engine.basic_fetch import BasicSession, fetch_streaming_response
 from scrapeyard.engine.scraper import scrape_target
 from scrapeyard.engine.url_guard import ResolvedPublicURL
 from scrapeyard.models.job import ErrorType
@@ -39,6 +40,20 @@ def _budget(*, fetched_bytes: int = 1024, duration: float = 5) -> RunBudget:
         max_serialized_result_bytes=4096,
         max_browser_debug_bytes=1024,
     )
+
+
+@pytest.fixture(autouse=True)
+def _ready_headers(monkeypatch) -> None:
+    """Loading the header generator takes longer than some of these tests' budgets."""
+    monkeypatch.setattr(basic_fetch, "generate_headers", lambda **_kwargs: {"User-Agent": "test"})
+
+
+async def _fetch(url: str, call_kwargs: dict[str, Any], *, budget: RunBudget | None):
+    session = BasicSession()
+    try:
+        return await fetch_streaming_response(session, url, call_kwargs, budget=budget)
+    finally:
+        await session.aclose()
 
 
 async def _request_url(handler) -> tuple[asyncio.AbstractServer, str]:
@@ -75,33 +90,6 @@ def _patch_resolved_target(
     return TargetConfig.model_validate(
         {"url": f"http://{host}/products", "selectors": {"title": "h1"}}
     )
-
-
-@pytest.mark.asyncio
-async def test_valueless_response_cookie_is_normalized_in_metadata() -> None:
-    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            await _read_request(reader)
-            writer.write(
-                b"HTTP/1.1 200 OK\r\n"
-                b"Set-Cookie: flag\r\n"
-                b"Content-Length: 2\r\n"
-                b"Connection: close\r\n\r\nok"
-            )
-            await writer.drain()
-        finally:
-            writer.close()
-            with suppress(BrokenPipeError, ConnectionResetError):
-                await writer.wait_closed()
-
-    server, url = await _request_url(handler)
-    try:
-        response = await fetch_streaming_response(Fetcher, url, {"timeout": 5}, budget=None)
-    finally:
-        server.close()
-        await server.wait_closed()
-
-    assert response.cookies == {"flag": ""}
 
 
 @pytest.mark.parametrize("proxy_url", [None, "http://proxy.example:8080"])
@@ -275,10 +263,9 @@ async def test_chunked_body_stops_at_live_byte_ceiling() -> None:
     server, url = await _request_url(handler)
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
-            await fetch_streaming_response(
-                Fetcher,
+            await _fetch(
                 url,
-                {"timeout": 2, "stealthy_headers": False},
+                {"timeout": 2},
                 budget=_budget(fetched_bytes=5),
             )
         await asyncio.wait_for(connection_closed.wait(), timeout=1)
@@ -302,22 +289,28 @@ async def test_chunked_body_stops_at_live_byte_ceiling() -> None:
         ("iso-8859-1", b"caf\xe9", "caf\xe9"),
         ("utf-7", b"caf+AOk-", "caf\xe9"),
         ("punycode", b"scope", "scope"),
+        (None, b"\x80 9.99", "\u20ac 9.99"),
+        (None, "\u20ac 9.99".encode(), "\u20ac 9.99"),
     ],
     ids=[
         "utf-7-surrogate", "unicode-escape", "raw-unicode-escape", "idna", "undefined",
-        "zlib", "latin-1", "utf-7-text", "punycode",
+        "zlib", "latin-1", "utf-7-text", "punycode", "meta", "utf-8-despite-meta",
     ],
 )
-async def test_declared_charset_that_cannot_be_parsed_falls_back_to_utf8(
-    charset: str, heading: bytes, expected: str
+async def test_page_is_decoded_as_declared_or_as_utf8(
+    charset: str | None, heading: bytes, expected: str
 ) -> None:
-    body = b"<html><body><h1>" + heading + b"</h1></body></html>"
+    body = (
+        b"<html><head><meta charset='windows-1252'></head><body><h1>"
+        + heading + b"</h1></body></html>"
+    )
+    content_type = "text/html" + ("" if charset is None else f"; charset={charset}")
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await _read_request(reader)
         writer.write(
             b"HTTP/1.1 200 OK\r\n"
-            + f"Content-Type: text/html; charset={charset}\r\n".encode()
+            + f"Content-Type: {content_type}\r\n".encode()
             + f"Content-Length: {len(body)}\r\n\r\n".encode()
             + body
         )
@@ -326,8 +319,8 @@ async def test_declared_charset_that_cannot_be_parsed_falls_back_to_utf8(
 
     server, url = await _request_url(handler)
     try:
-        page = await fetch_streaming_response(
-            Fetcher, url, {"timeout": 2, "stealthy_headers": False}, budget=_budget(),
+        page = await _fetch(
+            url, {"timeout": 2}, budget=_budget(),
         )
     finally:
         server.close()
@@ -354,10 +347,9 @@ async def test_oversized_content_length_is_rejected_before_body_read() -> None:
     budget = _budget(fetched_bytes=8)
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
-            await fetch_streaming_response(
-                Fetcher,
+            await _fetch(
                 url,
-                {"timeout": 2, "stealthy_headers": False},
+                {"timeout": 2},
                 budget=budget,
             )
     finally:
@@ -391,10 +383,9 @@ async def test_decoded_body_crosses_ceiling_despite_small_content_length() -> No
     server, url = await _request_url(handler)
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
-            await fetch_streaming_response(
-                Fetcher,
+            await _fetch(
                 url,
-                {"timeout": 2, "stealthy_headers": False},
+                {"timeout": 2},
                 budget=_budget(fetched_bytes=len(encoded) + 1),
             )
     finally:
@@ -454,10 +445,9 @@ async def test_compressed_page_decodes_whole(coding, encode) -> None:
     handed_on = len(gzip.compress(page)) if coding == "gzip, gzip" else 0
     server, url = await _serve_encoded(coding, encode(page))
     try:
-        response = await fetch_streaming_response(
-            Fetcher,
+        response = await _fetch(
             url,
-            {"timeout": 5, "stealthy_headers": False},
+            {"timeout": 5},
             budget=_budget(fetched_bytes=len(page) + handed_on),
         )
     finally:
@@ -470,8 +460,6 @@ async def test_compressed_page_decodes_whole(coding, encode) -> None:
 async def test_page_is_parsed_off_the_event_loop(monkeypatch) -> None:
     # Parsing takes about 14 ms per MiB; on the loop a large page stalls every
     # other run and the API with it.
-    from scrapeyard.engine import basic_fetch
-
     parsed_on: list[threading.Thread] = []
 
     class RecordingResponse(basic_fetch.Response):
@@ -483,8 +471,8 @@ async def test_page_is_parsed_off_the_event_loop(monkeypatch) -> None:
     page = b"<html><body><h1>off the loop</h1></body></html>"
     server, url = await _serve_encoded("identity", page)
     try:
-        response = await fetch_streaming_response(
-            Fetcher, url, {"timeout": 5, "stealthy_headers": False}, budget=_budget(),
+        response = await _fetch(
+            url, {"timeout": 5}, budget=_budget(),
         )
     finally:
         server.close()
@@ -506,8 +494,8 @@ async def test_busy_run_threads_do_not_time_out_a_page_that_has_arrived(monkeypa
     busy = asyncio.ensure_future(pool.run(time.sleep, 0.2))
     server, url = await _serve_encoded("identity", b"<html><body><h1>arrived</h1></body></html>")
     try:
-        response = await fetch_streaming_response(
-            Fetcher, url, {"timeout": 0.06, "stealthy_headers": False}, budget=_budget(),
+        response = await _fetch(
+            url, {"timeout": 0.06}, budget=_budget(),
         )
     finally:
         server.close()
@@ -530,10 +518,9 @@ async def test_compressed_body_is_charged_as_it_inflates(coding, encode) -> None
     tracemalloc.start()
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
-            await fetch_streaming_response(
-                Fetcher,
+            await _fetch(
                 url,
-                {"timeout": 5, "stealthy_headers": False},
+                {"timeout": 5},
                 budget=_budget(fetched_bytes=128 * 1024),
             )
         _current, peak = tracemalloc.get_traced_memory()
@@ -565,10 +552,9 @@ async def test_what_one_coding_hands_the_next_is_charged(inner) -> None:
     tracemalloc.start()
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
-            await fetch_streaming_response(
-                Fetcher,
+            await _fetch(
                 url,
-                {"timeout": 5, "stealthy_headers": False},
+                {"timeout": 5},
                 budget=_budget(fetched_bytes=128 * 1024),
             )
         _current, peak = tracemalloc.get_traced_memory()
@@ -594,8 +580,8 @@ async def test_body_that_cannot_be_decoded_fails_as_a_decoding_error(coding, enc
     server, url = await _serve_encoded(coding, encoded)
     try:
         with pytest.raises(httpx.DecodingError):
-            await fetch_streaming_response(
-                Fetcher, url, {"timeout": 5, "stealthy_headers": False}, budget=_budget(),
+            await _fetch(
+                url, {"timeout": 5}, budget=_budget(),
             )
     finally:
         server.close()
@@ -628,10 +614,9 @@ async def test_slow_continuous_body_closes_socket_before_deadline_error_returns(
     server, url = await _request_url(handler)
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
-            await fetch_streaming_response(
-                Fetcher,
+            await _fetch(
                 url,
-                {"timeout": 1, "stealthy_headers": False},
+                {"timeout": 1},
                 budget=_budget(duration=0.12),
             )
         await asyncio.wait_for(connection_closed.wait(), timeout=1)
@@ -687,10 +672,9 @@ async def test_trickled_response_times_out_at_the_total_timeout(
     try:
         with pytest.raises(httpx.TimeoutException, match="total timeout"):
             await asyncio.wait_for(
-                fetch_streaming_response(
-                    Fetcher,
+                _fetch(
                     url,
-                    {"timeout": 0.08, "stealthy_headers": False},
+                    {"timeout": 0.08},
                     budget=_budget(fetched_bytes=1 << 20, duration=30) if with_budget else None,
                 ),
                 timeout=5,
@@ -741,10 +725,9 @@ async def test_run_deadline_still_wins_when_it_ends_before_the_request_timeout()
     try:
         with pytest.raises(BudgetExceeded) as exc_info:
             await asyncio.wait_for(
-                fetch_streaming_response(
-                    Fetcher,
+                _fetch(
                     url,
-                    {"timeout": 0.08, "stealthy_headers": False},
+                    {"timeout": 0.08},
                     budget=_budget(duration=0.08),
                 ),
                 timeout=5,
@@ -794,38 +777,23 @@ async def test_cookie_jar_preserves_redirect_and_rfc_scope_without_conflicts() -
 
     server, base_url = await _request_url(handler)
     connect_base = base_url.rstrip("/")
-    jar = httpx.Cookies()
-    kwargs = {"timeout": 2, "stealthy_headers": False, "cookie_jar": jar}
+    session = BasicSession()
+
+    async def fetch(path: str, logical_url: str) -> None:
+        await fetch_streaming_response(
+            session, f"{connect_base}{path}", {"timeout": 2}, logical_url=logical_url, budget=None,
+        )
+
     try:
-        first = await fetch_streaming_response(
-            Fetcher,
-            f"{connect_base}/start",
-            {**kwargs, "cookie_url": "http://origin.example/start"},
-            budget=None,
-        )
-        await fetch_streaming_response(
-            Fetcher,
-            f"{connect_base}/area/final",
-            {**kwargs, "cookie_url": "http://origin.example/area/final"},
-            budget=None,
-        )
-        await fetch_streaming_response(
-            Fetcher,
-            f"{connect_base}/other",
-            {**kwargs, "cookie_url": "http://other.example/other"},
-            budget=None,
-        )
-        await fetch_streaming_response(
-            Fetcher,
-            f"{connect_base}/subdomain",
-            {**kwargs, "cookie_url": "http://sub.origin.example/subdomain"},
-            budget=None,
-        )
+        await fetch("/start", "http://origin.example/start")
+        await fetch("/area/final", "http://origin.example/area/final")
+        await fetch("/other", "http://other.example/other")
+        await fetch("/subdomain", "http://sub.origin.example/subdomain")
     finally:
+        await session.aclose()
         server.close()
         await server.wait_closed()
 
-    assert first.cookies["session"] in {"root", "area"}
     same_origin = observed[1][1] or ""
     assert "gate=ok" in same_origin
     assert "session=root" in same_origin

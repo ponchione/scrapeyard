@@ -751,90 +751,17 @@ target:
 
 
 @pytest.mark.parametrize(
-    ("config_yaml", "forbidden", "required", "min_redacted"),
+    "config_yaml",
     [
-        (
-            "proxy: http://user:pass@example.com\ncopy: &copy [1]\nref: *copy\n",
-            ("user:pass",),
-            ("*copy",),
-            0,
-        ),
-        (
-            "webhook:\n  headers:\n    Authorization: Bearer webhook-secret\n"
-            "    X-Custom: header-secret\n  options:\n"
-            "    Authorization: Bearer option-secret\n    X-Test: visible\n"
-            "target:\n  url: https://example.com?api_key=target-secret&page=2\n"
-            "  browser:\n    extra_headers:\n      X-Vendor: browser-secret\n"
-            "copy: &copy [1]\nref: *copy\n",
-            (
-                "webhook-secret",
-                "header-secret",
-                "option-secret",
-                "browser-secret",
-                "target-secret",
-            ),
-            (
-                "headers: <redacted>",
-                "extra_headers: <redacted>",
-                "Authorization: <redacted>",
-                "X-Test: visible",
-                "*copy",
-            ),
-            4,
-        ),
-        (
-            "options:\n  Authorization: |\n    Bearer line one\n    Bearer line two\n"
-            "copy: &copy [1]\nref: *copy\n",
-            ("Bearer line",),
-            (),
-            2,
-        ),
-        (
-            "options:\n  - Authorization: Bearer webhook-secret\n  - X-Test: visible\n"
-            "copy: &copy [1]\nref: *copy\n",
-            ("webhook-secret",),
-            ("- Authorization: <redacted>", "- X-Test: visible"),
-            1,
-        ),
-        (
-            "options:\n  ? Authorization\n  : Bearer webhook-secret\ncopy: &copy [1]\nref: *copy\n",
-            ("webhook-secret",),
-            (": <redacted>",),
-            1,
-        ),
-        (
-            "options:\n  - ? Authorization\n    : Bearer webhook-secret\ncopy: &copy [1]\nref: *copy\n",
-            ("webhook-secret",),
-            (": <redacted>",),
-            1,
-        ),
-        (
-            "? [a]\n: http://user:pass@example.com\n",
-            ("user:pass",),
-            ("http://example.com",),
-            0,
-        ),
+        "webhook: {headers: {Authorization: top-secret}}\ncopy: &copy [1]\nref: *copy\n",
+        "webhook: {headers: {Authorization: top-secret}\n",
+        "? [a]\n: top-secret\n",
+        "top-secret",
     ],
-    ids=[
-        "alias-expansion",
-        "invalid-yaml-secret-keys",
-        "invalid-yaml-block-values",
-        "invalid-yaml-list-item-keys",
-        "invalid-yaml-explicit-keys",
-        "invalid-yaml-list-explicit-keys",
-        "unhashable-yaml-keys",
-    ],
+    ids=["alias", "invalid-yaml", "unhashable-key", "not-a-mapping"],
 )
-def test_redact_sensitive_config_text_handles_invalid_and_exotic_yaml(
-    config_yaml: str,
-    forbidden: tuple[str, ...],
-    required: tuple[str, ...],
-    min_redacted: int,
-) -> None:
+def test_redact_sensitive_config_text_withholds_what_it_cannot_parse(config_yaml: str) -> None:
     redacted = redact_sensitive_config_text(config_yaml)
 
-    for token in forbidden:
-        assert token not in redacted
-    for token in required:
-        assert token in redacted
-    assert redacted.count("<redacted>") >= min_redacted
+    assert "top-secret" not in redacted
+    assert redacted.startswith("# Withheld:")

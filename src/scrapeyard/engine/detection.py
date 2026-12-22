@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import re
+from functools import lru_cache
 from typing import Any, cast
 
 from scrapeyard.common.budgets import RunBudget
@@ -54,7 +55,6 @@ def enrich_item_detection(
     """Add pricing_visibility, display_price_text, and stock_status to *item_data* in-place."""
     price_text = _price_text_if_non_numeric(item_data.get("price"))
     item_text: str | None = None
-    normalized_item_text: str | None = None
     if price_text is None:
         vis, display_text = PricingVisibility.explicit, None
     elif map_config is None:
@@ -63,14 +63,12 @@ def enrich_item_detection(
         if map_config.text_patterns:
             _check_budget(budget)
             item_text = _get_element_text(element)
-            normalized_item_text = item_text.lower()
-        vis, display_text = _detect_pricing_visibility_for_non_numeric(
+        vis, display_text = _detect_pricing_visibility(
             price_text,
             element,
             map_config,
+            item_text=item_text or "",
             budget=budget,
-            item_text=item_text,
-            normalized_item_text=normalized_item_text,
             xpath_cache=xpath_cache,
         )
     item_data["pricing_visibility"] = vis
@@ -84,101 +82,47 @@ def enrich_item_detection(
         element,
         stock_config,
         budget=budget,
-        normalized_item_text=normalized_item_text,
-        xpath_cache=xpath_cache,
-    )
-
-
-def detect_pricing_visibility(
-    item_data: dict[str, Any],
-    element: object,
-    config: MapDetectionConfig | None,
-    *,
-    budget: RunBudget | None = None,
-    item_text: str | None = None,
-    normalized_item_text: str | None = None,
-    xpath_cache: XPathCache | None = None,
-) -> tuple[PricingVisibility, str | None]:
-    """Classify a listing's pricing visibility.
-
-    Parameters
-    ----------
-    item_data:
-        Extracted field dict for one listing (must contain ``"price"`` key).
-    element:
-        Raw DOM element (Scrapling Adaptor) for CSS/text inspection.
-    config:
-        MAP detection config from the retailer YAML, or ``None``.
-
-    Returns
-    -------
-    tuple[str, str | None]
-        ``(pricing_visibility, display_price_text)``.
-        ``display_price_text`` is non-null only when ``pricing_visibility == 'map'``.
-    """
-    price_text = _price_text_if_non_numeric(item_data.get("price"))
-    if price_text is None:
-        return (PricingVisibility.explicit, None)
-
-    if config is None:
-        return (PricingVisibility.unknown, None)
-
-    return _detect_pricing_visibility_for_non_numeric(
-        price_text,
-        element,
-        config,
-        budget=budget,
         item_text=item_text,
-        normalized_item_text=normalized_item_text,
         xpath_cache=xpath_cache,
     )
 
 
-def _detect_pricing_visibility_for_non_numeric(
+def _detect_pricing_visibility(
     price_text: str,
     element: object,
     config: MapDetectionConfig,
     *,
-    budget: RunBudget | None = None,
-    item_text: str | None = None,
-    normalized_item_text: str | None = None,
-    xpath_cache: XPathCache | None = None,
+    item_text: str,
+    budget: RunBudget | None,
+    xpath_cache: XPathCache | None,
 ) -> tuple[PricingVisibility, str | None]:
-    if config.text_patterns:
-        if item_text is None:
-            _check_budget(budget)
-            item_text = _get_element_text(element)
-        if normalized_item_text is None:
-            normalized_item_text = item_text.lower()
-        text_visibility, display_text = _match_map_text_patterns(
-            item_text,
-            config.text_patterns,
-            budget=budget,
-            normalized_item_text=normalized_item_text,
-        )
-        if text_visibility is not None:
-            return (text_visibility, display_text)
+    """Classify a listing whose price is not a number.
 
-    if config.css_selectors:
-        css_matched, display_text = _match_map_css_selectors(
-            element,
-            config.css_selectors,
-            budget=budget,
-            xpath_cache=xpath_cache,
-        )
-        if css_matched:
+    The display text is set only when the visibility is ``map``.
+    """
+    text_visibility, display_text = _match_map_text_patterns(
+        item_text,
+        config.text_patterns,
+        budget=budget,
+    )
+    if text_visibility is not None:
+        return (text_visibility, display_text)
+
+    for selector in config.css_selectors:
+        _check_budget(budget)
+        hits = _css_select(element, selector, xpath_cache=xpath_cache)
+        if hits:
+            display_text = next(filter(None, map(_get_element_text, hits)), None)
             return (
                 (PricingVisibility.map, display_text)
                 if display_text
                 else (PricingVisibility.cart_only, None)
             )
 
-    if config.price_value_patterns and _match_map_price_value(
-        price_text,
-        config.price_value_patterns,
-        budget=budget,
-    ):
-        return (PricingVisibility.cart_only, None)
+    for pattern in config.price_value_patterns:
+        _check_budget(budget)
+        if _WHITESPACE_RE.sub(" ", pattern).strip() == price_text:
+            return (PricingVisibility.cart_only, None)
 
     return (PricingVisibility.missing, None)
 
@@ -194,28 +138,18 @@ def detect_stock_status(
     config: StockDetectionConfig | None,
     *,
     budget: RunBudget | None = None,
-    normalized_item_text: str | None = None,
+    item_text: str | None = None,
     xpath_cache: XPathCache | None = None,
 ) -> StockStatus:
     """Classify a listing's stock status.
 
-    Parameters
-    ----------
-    item_data:
-        Extracted field dict. ``stock_signal`` is checked first as the raw
-        availability text source before falling back to DOM text and CSS selectors.
-    element:
-        Raw DOM element for CSS/text inspection.
-    config:
-        Stock detection config from the retailer YAML, or ``None``.
-
-    Returns
-    -------
-    str
-        One of the six canonical ``stock_status`` values.
+    The extracted ``stock_signal`` is checked before the element's own text and
+    CSS selectors. *item_text* is that text when the caller already has it.
     """
     if config is None:
         return StockStatus.unknown
+
+    normalized_item_text = None if item_text is None else item_text.lower()
 
     # Priority order for stock status detection — most restrictive first.
     entries: tuple[tuple[StockStatus, StockPatternConfig | None], ...] = (
@@ -262,6 +196,7 @@ def detect_stock_status(
     return StockStatus.unknown
 
 
+@lru_cache(maxsize=512)
 def _normalize_text_pattern(pattern: str) -> str:
     return _WHITESPACE_RE.sub(" ", pattern).strip().lower()
 
@@ -319,10 +254,8 @@ def _match_map_text_patterns(
     patterns: list[str],
     *,
     budget: RunBudget | None,
-    normalized_item_text: str | None = None,
 ) -> tuple[PricingVisibility | None, str | None]:
-    if normalized_item_text is None:
-        normalized_item_text = item_text.lower()
+    normalized_item_text = item_text.lower()
     same_length = len(normalized_item_text) == len(item_text)
     first_map_match: tuple[PricingVisibility, str | None] | None = None
     for pattern in patterns:
@@ -347,44 +280,6 @@ def _match_map_text_patterns(
                 display_text or None,
             )
     return first_map_match or (None, None)
-
-
-def _match_map_css_selectors(
-    element: object,
-    selectors: list[str],
-    *,
-    budget: RunBudget | None,
-    xpath_cache: XPathCache | None = None,
-) -> tuple[bool, str | None]:
-    for selector in selectors:
-        _check_budget(budget)
-        hits = _css_select(element, selector, xpath_cache=xpath_cache)
-        if not hits:
-            continue
-        return True, _first_non_empty_element_text(hits)
-    return False, None
-
-
-def _match_map_price_value(
-    price_str: str,
-    patterns: list[str],
-    *,
-    budget: RunBudget | None,
-) -> bool:
-    for pattern in patterns:
-        _check_budget(budget)
-        normalized_pattern = _WHITESPACE_RE.sub(" ", pattern).strip() if pattern else ""
-        if normalized_pattern == price_str:
-            return True
-    return False
-
-
-def _first_non_empty_element_text(elements: list[object]) -> str | None:
-    for element in elements:
-        element_text = _get_element_text(element)
-        if element_text:
-            return element_text
-    return None
 
 
 def _check_budget(budget: RunBudget | None) -> None:

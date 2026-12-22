@@ -55,14 +55,13 @@ def build_error_record(
 def build_target_result_error_records(
     *,
     job_id: str,
-    run_id: str | None,
+    run_id: str,
     project: str,
     target_url: str,
     attempt: int,
     fetcher_used: str,
     action: ActionTaken,
     result: TargetResult,
-    default_error_type: ErrorType = ErrorType.http_error,
     combine_errors: bool = False,
 ) -> list[ErrorRecord]:
     """Build one or more error records from a failed target result."""
@@ -74,11 +73,11 @@ def build_target_result_error_records(
     return [
         build_error_record(
             job_id,
-            run_id or "",
+            run_id,
             project,
             target_url,
             attempt,
-            result.error_type or default_error_type,
+            result.error_type or ErrorType.http_error,
             result.http_status,
             fetcher_used,
             action,
@@ -93,7 +92,7 @@ class TargetErrorRecorder:
     """Collect target-scoped errors and keep circuit-breaker updates together."""
 
     job_id: str
-    run_id: str | None
+    run_id: str
     project: str
     pending_errors: list[ErrorRecord]
     circuit_breaker: CircuitBreaker
@@ -102,7 +101,7 @@ class TargetErrorRecorder:
         self.pending_errors.append(
             build_error_record(
                 self.job_id,
-                self.run_id or "",
+                self.run_id,
                 self.project,
                 target_url,
                 0,
@@ -114,10 +113,7 @@ class TargetErrorRecorder:
         )
 
     def record_success(self, domain: str, *, probe: CircuitProbe | None = None) -> None:
-        if probe is None:
-            self.circuit_breaker.record_success(domain)
-        else:
-            self.circuit_breaker.record_success(domain, probe)
+        self.circuit_breaker.record_success(domain, probe)
 
     def record_target_failure(
         self,
@@ -128,7 +124,6 @@ class TargetErrorRecorder:
         result: TargetResult,
         attempt: int = 1,
         action: ActionTaken = ActionTaken.fail,
-        default_error_type: ErrorType = ErrorType.http_error,
         combine_errors: bool = False,
         probe: CircuitProbe | None = None,
         update_circuit: bool = True,
@@ -143,43 +138,17 @@ class TargetErrorRecorder:
                 fetcher_used=fetcher_used,
                 action=action,
                 result=result,
-                default_error_type=default_error_type,
                 combine_errors=combine_errors,
             )
         )
         if not update_circuit:
             return
         if circuit_breaker_failure(result):
-            if probe is None:
-                self.circuit_breaker.record_failure(domain)
-            else:
-                self.circuit_breaker.record_failure(domain, probe)
+            self.circuit_breaker.record_failure(domain, probe)
         elif probe is not None:
             # A non-transient failure still proves the upstream answered the
             # half-open probe, so it closes the availability circuit.
             self.circuit_breaker.record_success(domain, probe)
-
-    def record_uncounted_failure(
-        self,
-        *,
-        target_url: str,
-        fetcher_used: str,
-        result: TargetResult,
-        attempt: int = 1,
-    ) -> None:
-        """Record a stop that never reached the site; circuit state is untouched."""
-        self.pending_errors.extend(
-            build_target_result_error_records(
-                job_id=self.job_id,
-                run_id=self.run_id,
-                project=self.project,
-                target_url=target_url,
-                attempt=attempt,
-                fetcher_used=fetcher_used,
-                action=ActionTaken.skip,
-                result=result,
-            )
-        )
 
     def record_validation_failure(
         self,
@@ -193,7 +162,7 @@ class TargetErrorRecorder:
     ) -> ErrorRecord:
         record = build_error_record(
             self.job_id,
-            self.run_id or "",
+            self.run_id,
             self.project,
             target_url,
             attempt,

@@ -11,16 +11,7 @@ from pydantic import ValidationError
 
 from scrapeyard.common.settings import get_settings
 from scrapeyard.common.yaml import MAX_YAML_NESTING, load_yaml_mapping
-from scrapeyard.config import (
-    MapDetectionConfig,
-    ScrapeConfig,
-    TargetConfig,
-    WebhookConfig,
-    apply_transforms,
-    load_config,
-    parse_transform,
-    parse_transform_pipeline,
-)
+from scrapeyard.config.loader import load_config
 from scrapeyard.config.schema import (
     MAX_BROWSER_ACTION_REPEAT,
     MAX_BROWSER_ACTIONS,
@@ -43,15 +34,23 @@ from scrapeyard.config.schema import (
     BrowserActionConfig,
     BrowserConfig,
     ExecutionConfig,
+    MapDetectionConfig,
     PaginationConfig,
     RetryConfig,
+    ScrapeConfig,
     SelectorLong,
     SelectorType,
     StockPatternConfig,
-    StrictConfigModel,
+    TargetConfig,
     ValidationConfig,
+    WebhookConfig,
 )
-from scrapeyard.config.transforms import split_transform_pipeline
+from scrapeyard.config.transforms import (
+    apply_transforms,
+    parse_transform,
+    parse_transform_pipeline,
+    split_transform_pipeline,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -566,16 +565,8 @@ target:
     def test_strict_yaml_numeric_boolean_rejection_edge_cases(self, boolean):
         with pytest.raises(ValidationError) as retry_exc:
             RetryConfig(retryable_status=[500, boolean])
-        assert retry_exc.value.errors()[0]["loc"] == ("retryable_status",)
+        assert retry_exc.value.errors()[0]["loc"] == ("retryable_status", 1)
         assert "must not be booleans" in str(retry_exc.value)
-
-        class FloatControlConfig(StrictConfigModel):
-            delay: float
-
-        with pytest.raises(ValidationError) as float_exc:
-            FloatControlConfig(delay=boolean)
-        assert float_exc.value.errors()[0]["loc"] == ("delay",)
-        assert "must not be booleans" in str(float_exc.value)
 
         raw = (
             f"project: test\nname: bool-control\nexecution:\n  domain_rate_limit: {str(boolean).lower()}\n"
@@ -719,7 +710,7 @@ class TestParseTransform:
         ],
     )
     def test_builtin_transforms(self, expression, value, expected):
-        assert parse_transform(expression)(value) == expected
+        assert apply_transforms(value, [parse_transform(expression)]) == expected
 
     @pytest.mark.parametrize(
         ("replacement", "result"),
@@ -739,7 +730,7 @@ class TestParseTransform:
             with pytest.raises(ValueError, match="Invalid regex replacement"):
                 parse_transform(expression)
         else:
-            assert parse_transform(expression)("item 42") == result
+            assert apply_transforms("item 42", [parse_transform(expression)]) == result
 
     @pytest.mark.parametrize(
         ("pipeline", "value", "expected"),
@@ -828,6 +819,9 @@ class TestParseTransform:
             "(?#[)(?:a{100}){200}(?#])",
             r"(?fi)(?:[\x00-\U0010FFFF]{98}){99}",
             r"(?V1i)(?:[\x00-\U0010FFFF]{98}){99}",
+            "(?x)(?:a{100 }){200 }",
+            "#(?x)(?:a{100}){200}",
+            r"(?fi)(?:[ab\p{L}]{90}){100}",
         ],
     )
     def test_regex_refuses_counted_repeats_that_compile_large(self, pattern):
@@ -867,11 +861,12 @@ class TestParseTransform:
             lambda: SimpleNamespace(
                 transform_regex_max_pattern_bytes=2048,
                 transform_regex_timeout_seconds=0.001,
+                transform_max_value_bytes=1048576,
             ),
         )
         fn = parse_transform("regex:(a|aa)+$:x")
         with pytest.raises(ValueError, match="timed out"):
-            fn("a" * 20_000 + "!")
+            apply_transforms("a" * 20_000 + "!", [fn])
 
     def test_regex_replacement_rejects_predicted_output_growth(self, monkeypatch):
         monkeypatch.setattr(
@@ -884,12 +879,12 @@ class TestParseTransform:
         )
         fn = parse_transform("regex:a:" + ("x" * 300))
         with pytest.raises(ValueError, match="exceeds 1024 UTF-8 bytes"):
-            fn("aaaa")
+            apply_transforms("aaaa", [fn])
 
     @pytest.mark.parametrize("expression", ['extract("(a)?b")', "extract:(a)?b"])
     @pytest.mark.parametrize(("value", "expected"), [("ab", "a"), ("b", ""), ("c", "")])
     def test_extract_optional_capture_group(self, expression, value, expected):
-        assert parse_transform(expression)(value) == expected
+        assert apply_transforms(value, [parse_transform(expression)]) == expected
         transforms = parse_transform_pipeline(f'{expression}|default("missing")')
         assert apply_transforms(value, transforms) == (expected or "missing")
 
@@ -1040,54 +1035,19 @@ target:
         assert [status.value for status in config.webhook.on] == ["complete", "failed"]
 
     @pytest.mark.parametrize(
-        ("selectors", "url", "location"),
+        ("selectors", "url"),
         [
-            ('"\\ud800": h1', "https://example.com", r"target.selectors.\ud800"),
-            ('"\\ud83d\\ude00": h1', "https://example.com", r"target.selectors.\ud83d\ude00"),
-            ('title: "h1\\U0000DC80"', "https://example.com", "target.selectors.title"),
-            (
-                'title: {query: h1, transform: "append(\\"\\udfff\\")"}',
-                "https://example.com",
-                "target.selectors.title.transform",
-            ),
-            ("title: h1", '"https://example.com/\\ud800"', "target.url"),
+            ('"\\ud800": h1', "https://example.com"),
+            ('"\\ud83d\\ude00": h1', "https://example.com"),
+            ('title: "h1\\U0000DC80"', "https://example.com"),
+            ("title: h1", '"https://example.com/\\ud800"'),
         ],
-        ids=["field-name", "escaped-pair", "selector", "transform-argument", "url"],
+        ids=["field-name", "escaped-pair", "selector", "url"],
     )
-    def test_surrogate_code_points_are_rejected_with_an_encodable_location(
-        self, selectors, url, location
-    ):
+    def test_surrogate_code_points_are_rejected(self, selectors, url):
+        # No UTF-8 encoder accepts one, so it would break every response it reached.
         yaml_str = f"project: demo\nname: job\ntarget:\n  url: {url}\n  selectors:\n    {selectors}\n"
-        with pytest.raises(ValueError) as caught:
-            load_config(yaml_str)
-        message = str(caught.value)
-        assert message == (
-            "Config strings must not contain surrogate code points (U+D800 to U+DFFF): "
-            f"{location}"
-        )
-        message.encode("utf-8")
-
-    def test_surrogates_are_rejected_in_list_items_and_secret_bearing_configs(self, monkeypatch):
-        monkeypatch.setenv(
-            "SCRAPEYARD_SECRET_REFERENCE_ALLOWLIST", '{"demo":["SCRAPEYARD_SECRET_TOKEN"]}'
-        )
-        monkeypatch.setenv("SCRAPEYARD_SECRET_TOKEN", "token-value-1")
-        get_settings.cache_clear()
-        yaml_str = """
-project: demo
-name: job
-targets:
-  - url: https://example.com/${SCRAPEYARD_SECRET_TOKEN}
-    selectors:
-      title: h1
-  - url: https://example.org
-    selectors:
-      title: h1
-    browser:
-      extra_headers:
-        X-Note: "\\ud800"
-"""
-        with pytest.raises(ValueError, match=r"targets\.1\.browser\.extra_headers\.X-Note$"):
+        with pytest.raises(yaml.YAMLError, match="invalid Unicode character escape code"):
             load_config(yaml_str)
 
     @pytest.mark.parametrize(

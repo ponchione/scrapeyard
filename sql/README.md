@@ -11,8 +11,7 @@ database in `scrapeyard.storage.database._DB_MIGRATIONS`.
 Applied migrations are recorded in each database's `schema_migrations` table
 with their filename, SHA-256 checksum, and application timestamp. Startup
 applies only missing migrations and fails on gaps, assignment drift, or checksum
-drift. Existing pre-ledger databases are baselined only after the expected schema
-objects are verified.
+drift.
 
 ## Adding a New Migration
 

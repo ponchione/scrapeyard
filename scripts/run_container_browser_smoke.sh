@@ -114,8 +114,6 @@ export SCRAPEYARD_ENCRYPTION_KEYS
 export SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID="item20-smoke"
 export SCRAPEYARD_SMOKE_API_PORT="$API_PORT"
 export SCRAPEYARD_SMOKE_FIXTURE_PORT="$FIXTURE_PORT"
-export SCRAPEYARD_BIND_ADDRESS="127.0.0.1"
-export SCRAPEYARD_PORT="$API_PORT"
 
 compose() {
   docker compose "${COMPOSE_ARGS[@]}" "$@"
@@ -237,7 +235,6 @@ on_exit() {
   fi
   unset SCRAPEYARD_API_CREDENTIALS
   unset SCRAPEYARD_ENCRYPTION_KEYS SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID
-  unset SCRAPEYARD_BIND_ADDRESS SCRAPEYARD_PORT
   exit "$status"
 }
 
@@ -430,9 +427,8 @@ CONTROL_PROFILE_ACTIVE=0
 
 # Retrieve only the focused smoke project's bounded results/screenshots, never
 # the SQLite databases, profiles, credentials, or the complete /data tree.
-RETRIEVED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/scrapeyard-smoke-results.XXXXXX")"
-compose cp scrapeyard:/data/results/item14-smoke "$RETRIEVED_DIR/item14-smoke" >/dev/null
-python3 - "$RETRIEVED_DIR/item14-smoke" <<'PY'
+compose cp scrapeyard:/data/results/item14-smoke "$CREDENTIAL_DIR/item14-smoke" >/dev/null
+python3 - "$CREDENTIAL_DIR/item14-smoke" <<'PY'
 import sys
 from pathlib import Path
 
@@ -442,7 +438,6 @@ assert len(screenshots) >= 4, f"expected at least four retrieved screenshots, fo
 assert all(path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" for path in screenshots)
 print(f"retrieved and validated {len(screenshots)} screenshots")
 PY
-rm -rf -- "$RETRIEVED_DIR"
 
 compose ps -a > "$DIAGNOSTICS_DIR/compose-ps-before-shutdown.txt"
 docker stats --no-stream --format '{{json .}}' \
@@ -473,7 +468,6 @@ rm -rf -- "$CREDENTIAL_DIR"
 CREDENTIAL_DIR=""
 unset SCRAPEYARD_API_CREDENTIALS
 unset SCRAPEYARD_ENCRYPTION_KEYS SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID
-unset SCRAPEYARD_BIND_ADDRESS SCRAPEYARD_PORT
 trap - EXIT INT TERM HUP
 
 echo "Container/browser smoke passed."

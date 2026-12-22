@@ -10,9 +10,6 @@ import json
 import logging
 import os
 import shutil
-import threading
-from collections import OrderedDict
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -26,7 +23,6 @@ import scrapeyard.storage.job_lifecycle as job_crud_module
 import scrapeyard.storage.job_rows as job_rows_module
 import scrapeyard.storage.job_store as job_store_module
 import scrapeyard.storage.result_store as result_store_module
-import scrapeyard.storage.webhook_outbox as webhook_outbox_module
 import scrapeyard.webhook.dispatcher as dispatcher_module
 from scrapeyard.common.budgets import BudgetExceeded, BudgetLimitName
 from scrapeyard.common.settings import get_settings
@@ -52,7 +48,6 @@ from scrapeyard.storage.webhook_outbox import (
     WebhookDeliveryStatus,
     WebhookFailureReason,
 )
-from scrapeyard.webhook.client_pool import WebhookClientPool
 from scrapeyard.webhook.dispatcher import HttpWebhookDispatcher
 from scrapeyard.webhook.http_delivery import send_webhook_request
 from scrapeyard.webhook.outcome import RetryPolicy, persist_attempt_outcome
@@ -62,7 +57,12 @@ from scrapeyard.webhook.types import (
     WebhookDispatchStatus,
     WebhookRequestConfig,
 )
-from tests.factories import fetch_webhook_delivery, make_delivery_create, seed_webhook_delivery
+from tests.factories import (
+    exact_run_state,
+    fetch_webhook_delivery,
+    make_delivery_create,
+    seed_webhook_delivery,
+)
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
 
@@ -109,21 +109,21 @@ async def test_bug1_deleting_job_snapshot_never_returns_deleting_run_state(tmp_p
         )
     )
     # Valid while queued and cancelled.
-    assert (await store.get_job_run_state("job-del", "run-q")) is not None
+    assert (await exact_run_state(store, "job-del", "run-q")) is not None
     found, state = await store.get_job_run_state_for_project(
         "job-del", "run-q", allowed_projects=frozenset({"acme"})
     )
     assert found is True and state is not None and state["status"] == "queued"
 
     await store.cancel_job("job-del", NOW + timedelta(seconds=1), expected_run_id="run-q")
-    cancelled_state = await store.get_job_run_state("job-del", "run-q")
+    cancelled_state = await exact_run_state(store, "job-del", "run-q")
     assert cancelled_state is not None and cancelled_state["status"] == "cancelled"
 
     await store.reserve_job_deletion(
         "job-del", delete_results=True, requested_at=NOW + timedelta(seconds=2)
     )
     # Snapshot-only fallback must NOT surface status="deleting".
-    assert await store.get_job_run_state("job-del", "run-q") is None
+    assert await exact_run_state(store, "job-del", "run-q") is None
     found, state = await store.get_job_run_state_for_project(
         "job-del", "run-q", allowed_projects=frozenset({"acme"})
     )
@@ -381,69 +381,18 @@ async def test_bug5_retention_advances_past_leading_active_row_at_limit(tmp_path
     await close_db()
 
 
-# --- BUG-6: client_pool and http_delivery cancellation safety & evicted_hostname logging ---
-
-
-async def test_bug6_client_pool_eviction_cancel_and_evicted_hostname_logging(caplog):
-    evicted_close_started = asyncio.Event()
-    allow_evicted_close = asyncio.Event()
-
-    first_client = MagicMock(spec=httpx.AsyncClient)
-
-    async def failing_close() -> None:
-        evicted_close_started.set()
-        await allow_evicted_close.wait()
-        raise RuntimeError("evicted close boom")
-
-    first_client.aclose = AsyncMock(side_effect=failing_close)
-    second_client = MagicMock(spec=httpx.AsyncClient)
-    second_client.aclose = AsyncMock()
-    third_client = MagicMock(spec=httpx.AsyncClient)
-    third_client.aclose = AsyncMock()
-
-    clients = iter([first_client, second_client, third_client])
-    pool = WebhookClientPool(client_factory=lambda: next(clients), max_size=1)
-
-    c1 = await pool.acquire("evicted.example.com")
-    await pool.release("evicted.example.com", c1)
-
-    # Cancel acquire while evicted client's aclose() is in flight: leased client must be released.
-    acquire_task = asyncio.create_task(pool.acquire("incoming.example.com"))
-    await asyncio.wait_for(evicted_close_started.wait(), timeout=2)
-    acquire_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await acquire_task
-
-    assert pool._clients["incoming.example.com"].in_flight == 0
-    allow_evicted_close.set()
-    await asyncio.sleep(0.02)
-
-    # Now verify close failure logs evicted_hostname (not incoming logical_hostname).
-    second_client.aclose = AsyncMock(side_effect=RuntimeError("boom"))
-    with caplog.at_level(logging.ERROR):
-        c3 = await pool.acquire("third.example.com")
-    await pool.release("third.example.com", c3)
-    assert "incoming.example.com" in caplog.text
-    assert "third.example.com" not in caplog.text
+# --- BUG-6: http_delivery cancellation safety ---
 
 
 async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
     response_closed = False
-    client_released = False
-    stream_started = asyncio.Event()
     close_started = asyncio.Event()
     allow_close = asyncio.Event()
 
     class _FakeResponse:
-        is_stream_consumed = False
         status_code = 200
         is_success = True
         headers: dict[str, str] = {}
-
-        async def aiter_raw(self):
-            stream_started.set()
-            await asyncio.sleep(10)
-            yield b""
 
         async def aclose(self) -> None:
             nonlocal response_closed
@@ -453,14 +402,6 @@ async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
 
     fake_client = MagicMock(spec=httpx.AsyncClient)
     fake_client.send = AsyncMock(return_value=_FakeResponse())
-
-    async def acquire(_host: str) -> httpx.AsyncClient:
-        return fake_client
-
-    async def release(_host: str, _client: httpx.AsyncClient) -> None:
-        nonlocal client_released
-        await asyncio.sleep(0)
-        client_released = True
 
     resolved = MagicMock(
         sni_hostname="hooks.example.com",
@@ -472,16 +413,15 @@ async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
         send_webhook_request(
             cfg,
             {"delivery_id": "d-1"},
-            acquire_client=acquire,
-            release_client=release,
+            client=fake_client,
             resolve_url=lambda _url: resolved,
             now_fn=lambda: NOW,
         )
     )
-    await asyncio.wait_for(stream_started.wait(), timeout=2)
-    task.cancel()
     await asyncio.wait_for(close_started.wait(), timeout=2)
-    # Second cancellation during response.aclose() must NOT abort cleanup!
+    # Neither cancellation during response.aclose() may abort cleanup.
+    task.cancel()
+    await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
     allow_close.set()
@@ -489,7 +429,6 @@ async def test_bug6_send_webhook_request_completes_cleanup_on_repeated_cancel():
         await task
 
     assert response_closed is True
-    assert client_released is True
 
 
 # --- ACC-1: reconciliation scan accounting ---
@@ -683,12 +622,9 @@ async def test_perf1_next_pending_wakeup_excludes_inflight_and_avoids_busy_loop(
         now=now,
     )
 
-    assert await store.next_pending_wakeup() == (
-        now - timedelta(seconds=5),
-        now - timedelta(seconds=10),
-    )
-    assert await store.next_pending_wakeup(exclude_ids={"in-flight"}) == (future_due, now)
-    assert await store.next_pending_wakeup(exclude_ids={"in-flight", "later"}) == (None, None)
+    assert await store.next_pending_wakeup() == now - timedelta(seconds=5)
+    assert await store.next_pending_wakeup(exclude_ids={"in-flight"}) == future_due
+    assert await store.next_pending_wakeup(exclude_ids={"in-flight", "later"}) is None
 
     # Verify dispatcher waits without 20Hz busy-loop while 1 delivery is in flight.
     in_flight_started = asyncio.Event()
@@ -726,7 +662,7 @@ async def test_perf1_next_pending_wakeup_excludes_inflight_and_avoids_busy_loop(
 # --- PERF-5, PERF-6, PERF-9, PERF-10 & API fast-path helpers ---
 
 
-async def test_api_fast_path_helpers_and_large_config_offload(tmp_path, monkeypatch):
+async def test_api_fast_path_helpers(tmp_path, monkeypatch):
     await init_db(str(tmp_path / "db"))
     job_store = SQLiteJobStore()
     large_yaml = _sample_yaml("big-job", pad_bytes=20 * 1024)
@@ -770,22 +706,14 @@ async def test_api_fast_path_helpers_and_large_config_offload(tmp_path, monkeypa
 
     with pytest.raises(KeyError):
         await job_store.get_job_with_stats_for_project(
-            "job-big", allowed_projects=frozenset({"other"})
+            "job-big",
+            allowed_projects=frozenset({"other"}),
+            redacted_cache_lookup=lambda _h: None,
         )
     assert reveal_calls == 0
 
-    # First read of job-big must decrypt (offloaded to thread since >= 16 KiB)
-    # to authenticate ciphertext before populating the per-store verified cache.
-    thread_ids: list[int] = []
-    main_tid = threading.get_ident()
-
-    def tracking_reveal(val: str, *, purpose: str) -> str:
-        nonlocal reveal_calls
-        reveal_calls += 1
-        thread_ids.append(threading.get_ident())
-        return real_reveal(val, purpose=purpose)
-
-    monkeypatch.setattr(job_rows_module, "reveal_text", tracking_reveal)
+    # First read of job-big must decrypt to authenticate ciphertext before
+    # populating the per-store verified cache.
     job_first, run_count, last_run_at, runs, cached_first, cfg_hash_first = (
         await job_store.get_job_with_stats_for_project(
             "job-big",
@@ -794,7 +722,6 @@ async def test_api_fast_path_helpers_and_large_config_offload(tmp_path, monkeypa
         )
     )
     assert reveal_calls == 1
-    assert thread_ids and thread_ids[-1] != main_tid
     assert job_first.job_id == "job-big" and job_first.config_yaml == large_yaml
     assert run_count == 0 and last_run_at is None and runs == []
     assert cached_first is None and cfg_hash_first == large_hash
@@ -812,7 +739,7 @@ async def test_api_fast_path_helpers_and_large_config_offload(tmp_path, monkeypa
     assert run_count == 0 and last_run_at is None and runs == []
     assert cached == "redacted-yaml" and cfg_hash == large_hash
 
-    # Redaction cache miss decrypts again (offloaded to thread since >= 16 KiB).
+    # Redaction cache miss decrypts again.
     job2, _, _, _, cached2, cfg_hash2 = await job_store.get_job_with_stats_for_project(
         "job-big",
         allowed_projects=frozenset({"acme"}),
@@ -821,9 +748,8 @@ async def test_api_fast_path_helpers_and_large_config_offload(tmp_path, monkeypa
     assert reveal_calls == 2
     assert job2.config_yaml == large_yaml
     assert cached2 is None and cfg_hash2 == large_hash
-    assert thread_ids[-1] != main_tid
 
-    # claim_run & get_queued_run_config work with large config offloaded.
+    # claim_run & get_queued_run_config work with a large config.
     assert await job_store.get_queued_run_config("job-big", "run-big-1") == large_yaml
     assert await job_store.claim_run("run-big-1", "job-big", "adhoc", large_hash, NOW) is True
 
@@ -978,8 +904,7 @@ async def test_perf6_active_runs_snapshot_used_once_per_batch_and_page(tmp_path)
 async def test_perf9_keyring_caches_ciphers_and_perf10_error_store_and_save_result(
     tmp_path, monkeypatch
 ):
-    keyring = EncryptionKeyring.from_settings(required=True)
-    assert keyring is not None
+    keyring = EncryptionKeyring.from_settings()
     # Two calls reuse the same cipher cleanly and round-trip.
     token = keyring.protect("hello", purpose="test:1")
     assert keyring.reveal(token, purpose="test:1") == "hello"
@@ -1046,11 +971,12 @@ async def test_perf7_outbox_summarize_and_single_update_scrub(tmp_path):
     await seed_webhook_delivery(make_delivery_create("d-fail"), now=NOW)
     await seed_webhook_delivery(make_delivery_create("d-pend"), now=NOW - timedelta(seconds=15))
 
-    await store.mark_delivered("d-del", delivered_at=NOW)
+    await store.mark_delivered("d-del", delivered_at=NOW, expected_attempts=0)
     await store.mark_failed(
         "d-fail",
         failed_at=NOW,
         reason=WebhookFailureReason.permanent_http_response,
+        expected_attempts=0,
         last_error="HTTP 400",
     )
     failed = await fetch_webhook_delivery("d-fail")
@@ -1086,7 +1012,6 @@ def test_dead_code_removals():
     assert not hasattr(HttpWebhookDispatcher, "_drain_response")
     assert not hasattr(HttpWebhookDispatcher, "dispatch_concurrency")
     assert "QueuedWebhookDelivery" not in dispatcher_module.__all__
-    assert "WebhookClientPool" not in dispatcher_module.__all__
     assert not hasattr(storage_pkg, "SaveResultMeta")
     assert hasattr(job_store_module.SQLiteJobStore, "list_active_run_identities")
 
@@ -1245,20 +1170,17 @@ async def test_b1_verified_job_config_cache_enforces_integrity_keys_and_lru_boun
     )
     monkeypatch.setenv("SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID", "test-v1")
     get_settings.cache_clear()
-    bounded_cache: OrderedDict[str, tuple[str, str, str | None]] = OrderedDict()
+    cache = store._verified_job_configs
+    cache.clear()
     limit = job_crud_module.VERIFIED_JOB_CONFIG_CACHE_ENTRIES
-    for idx in range(limit + 5):
-        bounded_cache[f"seed-{idx}"] = ("ct", "pt", "test-v1")
-    async with get_db("jobs.db", readonly=True) as db:
-        row, runs = await job_crud_module.fetch_job_with_stats_and_runs_for_project(
-            db, "j1", allowed_projects=frozenset({"acme"})
-        )
-    await job_crud_module.build_job_with_stats_for_project(
-        row, runs, verified_cache=bounded_cache
+    for idx in range(limit):
+        cache[f"seed-{idx}"] = ("ct", "pt")
+    await store.get_job_with_stats_for_project(
+        "j1", allowed_projects=None, redacted_cache_lookup=redacted_cache.get
     )
-    assert len(bounded_cache) == limit
-    assert "j1" in bounded_cache
-    assert "seed-0" not in bounded_cache
+    assert len(cache) == limit
+    assert "j1" in cache
+    assert "seed-0" not in cache
     await close_db()
 
 
@@ -1323,72 +1245,4 @@ async def test_b2_save_result_restores_previous_payload_on_post_replace_oserror(
     assert exc_info.value.limit_name is BudgetLimitName.serialized_result_bytes
     assert write_bytes_calls == 0
     assert (await store.get_result("job-b2", run_id="run-b2")).data == {"version": 1}
-    await close_db()
-
-
-# --- Adversarial Fix B4: next_pending_wakeup stays under SQLite 999 bind limit ---
-
-
-async def test_b4_next_pending_wakeup_respects_sqlite_bind_variable_limit(
-    tmp_path,
-    monkeypatch,
-):
-    await init_db(str(tmp_path / "db"))
-    store = SQLiteWebhookOutboxStore()
-    base = NOW
-
-    # Seed 252 pending deliveries ordered by both next_attempt_at and created_at.
-    for idx in range(252):
-        ts = base + timedelta(seconds=idx)
-        await seed_webhook_delivery(
-            make_delivery_create(f"d-{idx:03d}", next_attempt_at=ts),
-            now=ts,
-        )
-
-    observed_param_counts: list[int] = []
-    real_get_db = webhook_outbox_module.get_db
-
-    @asynccontextmanager
-    async def spy_get_db(name: str, *, readonly: bool = False):
-        async with real_get_db(name, readonly=readonly) as db:
-            real_execute = db.execute
-
-            async def counting_execute(sql: str, parameters=()):
-                observed_param_counts.append(len(tuple(parameters)))
-                return await real_execute(sql, parameters)
-
-            db.execute = counting_execute  # type: ignore[method-assign]
-            try:
-                yield db
-            finally:
-                db.execute = real_execute  # type: ignore[method-assign]
-
-    monkeypatch.setattr(webhook_outbox_module, "get_db", spy_get_db)
-
-    # 250 excluded IDs -> single SQL query with 2 * 250 == 500 bound parameters.
-    exclude_250 = [f"d-{idx:03d}" for idx in range(250)]
-    observed_param_counts.clear()
-    due_250, created_250 = await store.next_pending_wakeup(exclude_ids=exclude_250)
-    assert due_250 == base + timedelta(seconds=250)
-    assert created_250 == base + timedelta(seconds=250)
-    assert max(observed_param_counts) == 500
-
-    # 251 excluded IDs -> fallback LIMIT path (never binds 2 * 251 == 502).
-    exclude_251 = [f"d-{idx:03d}" for idx in range(251)]
-    observed_param_counts.clear()
-    due_251, created_251 = await store.next_pending_wakeup(exclude_ids=exclude_251)
-    assert due_251 == base + timedelta(seconds=251)
-    assert created_251 == base + timedelta(seconds=251)
-    assert max(observed_param_counts) <= 500
-    assert observed_param_counts == [1, 1]
-
-    # 500 excluded IDs (previously bound 1000 > SQLite's 999 limit!) -> fallback path with 1 param.
-    exclude_500 = exclude_251 + [f"synthetic-{idx:03d}" for idx in range(249)]
-    assert len(exclude_500) == 500
-    observed_param_counts.clear()
-    due_500, created_500 = await store.next_pending_wakeup(exclude_ids=exclude_500)
-    assert due_500 == base + timedelta(seconds=251)
-    assert created_500 == base + timedelta(seconds=251)
-    assert max(observed_param_counts) <= 500
-    assert observed_param_counts == [1, 1]
     await close_db()

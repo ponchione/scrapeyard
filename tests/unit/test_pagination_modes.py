@@ -164,25 +164,18 @@ async def _run_page_param(
     outcomes = iter(pages)
     page_data = {}
 
-    async def fetch_page(*args: Any, **kwargs: Any) -> FetchOutcome:
+    async def fetch_page(url: str) -> FetchOutcome:
         page, data = next(outcomes)
         page_data[id(page)] = data
-        return FetchOutcome(page=page, debug={"final_url": args[2]})
+        return FetchOutcome(page=page, debug={"final_url": url})
 
     fetch = AsyncMock(side_effect=fetch_page)
     await paginate_target(
         page=first_page or _Page(),
         target=target,
         result=result,
-        fetch_target_page=fetch,
-        extract_page_data=lambda page, _target: page_data[id(page)],
-        retry_handler=MagicMock(spec=RetryConfig),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status={500},
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fetch,
+        extract_page=lambda page: page_data[id(page)],
     )
     return result, fetch
 
@@ -197,7 +190,7 @@ async def test_page_param_builds_numbered_urls_until_an_empty_page(monkeypatch: 
         monkeypatch,
     )
 
-    assert [call.args[2] for call in fetch.await_args_list] == [
+    assert [call.args[0] for call in fetch.await_args_list] == [
         "https://shop.example.test/list?cid=7&sort=price+asc&page=2",
         "https://shop.example.test/list?cid=7&sort=price+asc&page=3",
         "https://shop.example.test/list?cid=7&sort=price+asc&page=4",
@@ -217,7 +210,7 @@ async def test_page_param_supports_offsets(monkeypatch: pytest.MonkeyPatch):
         monkeypatch,
     )
 
-    assert [call.args[2].rsplit("start=", 1)[1] for call in fetch.await_args_list] == ["24", "48"]
+    assert [call.args[0].rsplit("start=", 1)[1] for call in fetch.await_args_list] == ["24", "48"]
     assert result.pagination_stop_reason == "max_pages"
     assert result.pages_scraped == 3
 
@@ -263,15 +256,8 @@ async def test_page_param_refuses_unsafe_destinations(monkeypatch: pytest.Monkey
         page=_Page(),
         target=target,
         result=result,
-        fetch_target_page=fetch,
-        extract_page_data=MagicMock(),
-        retry_handler=MagicMock(spec=RetryConfig),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status={500},
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fetch,
+        extract_page=MagicMock(),
     )
 
     fetch.assert_not_awaited()
@@ -301,12 +287,12 @@ def _click_snapshot(title: str) -> ClickSnapshot:
     )
 
 
-def _extract_title(page: Any, _target: TargetConfig) -> list[dict[str, Any]]:
+def _extract_title(page: Any) -> list[dict[str, Any]]:
     return [{"title": page.css("h1::text").get()}]
 
 
 async def _paginate_click_snapshots(
-    snapshots: list[ClickSnapshot], extract_page_data: Any = _extract_title,
+    snapshots: list[ClickSnapshot], extract_page: Any = _extract_title,
 ) -> tuple[TargetResult, AsyncMock]:
     target = _target({"mode": "click", "next": "button.next", "max_pages": 5}, fetcher="dynamic")
     first = _Snapshot("p1")
@@ -322,15 +308,8 @@ async def _paginate_click_snapshots(
         page=first,
         target=target,
         result=result,
-        fetch_target_page=fetch,
-        extract_page_data=extract_page_data,
-        retry_handler=MagicMock(spec=RetryConfig),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status={500},
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fetch,
+        extract_page=extract_page,
     )
     return result, fetch
 
@@ -350,10 +329,10 @@ async def test_click_mode_frees_each_parse_tree_before_parsing_the_next_snapshot
     parsed: list[weakref.ref[Any]] = []
     alive_at_parse: list[int] = []
 
-    def extract(page: Any, target: TargetConfig) -> list[dict[str, Any]]:
+    def extract(page: Any) -> list[dict[str, Any]]:
         alive_at_parse.append(sum(ref() is not None for ref in parsed))
         parsed.append(weakref.ref(page))
-        return _extract_title(page, target)
+        return _extract_title(page)
 
     # Reference counting alone must free each tree: no cyclic collection runs.
     gc.disable()
@@ -374,7 +353,7 @@ async def test_link_pagination_frees_each_fetched_page_without_a_cyclic_collecti
     fetched: list[weakref.ref[Any]] = []
     alive_at_fetch: list[int] = []
 
-    async def fetch(_fetcher_cls, url, _call_kwargs, _debug, **_kwargs):
+    async def fetch(_context, _session, url, *_args):
         alive_at_fetch.append(sum(ref() is not None for ref in fetched))
         number = int(url.rsplit("=", 1)[1])
         next_link = f'<a class="next" href="?page={number + 1}">next</a>' if number < 5 else ""
@@ -432,15 +411,8 @@ async def test_click_mode_without_captured_snapshots_reports_unknown_coverage():
         page=_Snapshot("p1"),
         target=target,
         result=result,
-        fetch_target_page=AsyncMock(),
-        extract_page_data=MagicMock(),
-        retry_handler=MagicMock(spec=RetryConfig),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status={500},
-        adaptive_dir="/tmp/adaptive",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=AsyncMock(),
+        extract_page=MagicMock(),
     )
 
     assert result.pages_scraped == 1
@@ -520,13 +492,9 @@ class _Locator:
     def __init__(self, listing: _Listing) -> None:
         self.listing = listing
 
-    @property
-    def first(self) -> _Locator:
-        return self
-
-    async def count(self) -> int:
+    async def all(self) -> list[_Locator]:
         last = self.listing.index == len(self.listing.pages) - 1
-        return 0 if last and not self.listing.disabled_on_last else 1
+        return [] if last and not self.listing.disabled_on_last else [self]
 
     async def is_visible(self) -> bool:
         return True
@@ -549,18 +517,16 @@ class _Locator:
         listing.index += 1
 
 
-def _session_response_parts() -> tuple[MagicMock, MagicMock, MagicMock]:
-    context = MagicMock()
-    context.cookies = AsyncMock(return_value=[])
-    engine = MagicMock(timeout=300, wait_selector=None, wait=0, adaptor_arguments={})
-    response = MagicMock(status=200, status_text="OK", headers={"content-type": "text/html"})
-    response.all_headers = AsyncMock(return_value={})
-    response.request.all_headers = AsyncMock(return_value={})
-    return context, engine, response
+def _engine_and_response_kwargs() -> tuple[MagicMock, dict[str, Any]]:
+    engine = MagicMock(timeout=300, wait_selector=None, wait=0)
+    return engine, {
+        "status": 200, "reason": "OK", "encoding": "",
+        "cookies": {}, "headers": {}, "request_headers": {},
+    }
 
 
 async def _click_through(listing: _Listing, max_pages: int) -> ClickPaginationResult:
-    context, engine, response = _session_response_parts()
+    engine, response_kwargs = _engine_and_response_kwargs()
     spec = ClickPaginationSpec(
         next_query="button.next",
         next_type="css",
@@ -569,7 +535,7 @@ async def _click_through(listing: _Listing, max_pages: int) -> ClickPaginationRe
         max_pages=max_pages,
     )
     session = BrowserSession(MagicMock())
-    return await session._click_through_pages(listing, context, engine, response, response, None, spec)
+    return await session._click_through_pages(listing, engine, response_kwargs, None, spec)
 
 
 def _titles(result: ClickPaginationResult) -> list[str]:
@@ -673,9 +639,7 @@ class _LivePage(_Listing):
         super().__init__(pages)
         self.frames: list[object] = []
         self.first_response = MagicMock(status=200, status_text="OK", headers={"content-type": "text/html"})
-        self.first_response.all_headers = AsyncMock(return_value={})
-        self.first_response.request.all_headers = AsyncMock(return_value={})
-        self.first_response.request.redirected_from = None
+        self.first_response.request.headers = {}
 
     def set_default_navigation_timeout(self, _timeout: float) -> None:
         return None
@@ -705,7 +669,6 @@ async def test_browser_session_fetch_attaches_click_pagination_snapshots():
     context.unroute = AsyncMock()
     context.set_offline = AsyncMock()
     context.new_page = AsyncMock(return_value=listing)
-    context.cookies = AsyncMock(return_value=[])
     session = BrowserSession(PlayWrightFetcher)
     session._context = context
     spec = ClickPaginationSpec(
@@ -908,7 +871,7 @@ async def _click_through_late_prices(listing: _LatePriceListing) -> tuple[ClickP
         await locator_click(self, timeout)
         loading.append(asyncio.create_task(listing.load_price(listing.index)))
 
-    context, engine, response = _session_response_parts()
+    engine, response_kwargs = _engine_and_response_kwargs()
     engine.wait = 3_000
     spec = ClickPaginationSpec(
         next_query="button.next", next_type="css", item_query="li.card", item_type="css",
@@ -918,7 +881,7 @@ async def _click_through_late_prices(listing: _LatePriceListing) -> tuple[ClickP
         patch.setattr(_Locator, "click", click)
         started = time.monotonic()
         result = await BrowserSession(MagicMock())._click_through_pages(
-            listing, context, engine, response, response, None, spec,
+            listing, engine, response_kwargs, None, spec,
         )
         elapsed = time.monotonic() - started
     for task in loading:

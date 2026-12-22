@@ -203,7 +203,7 @@ async def test_reconciliation_leaves_existing_delivery_state_unchanged(
         await outbox.mark_delivered(
             delivery_id,
             delivered_at=NOW + timedelta(minutes=2),
-            attempts=2,
+            expected_attempts=0,
         )
     elif persistent_status is WebhookDeliveryStatus.failed:
         await outbox.mark_failed(
@@ -211,7 +211,7 @@ async def test_reconciliation_leaves_existing_delivery_state_unchanged(
             failed_at=NOW + timedelta(minutes=2),
             reason=WebhookFailureReason.non_retryable_failure,
             last_error="HTTP 400",
-            attempts=3,
+            expected_attempts=0,
         )
     before = await fetch_webhook_delivery(delivery_id)
 
@@ -338,8 +338,8 @@ async def test_stale_scheduled_run_uses_snapshot_after_future_config_update(
         webhook_url="https://hooks.example.com/future",
     )
     await _claim(store, old_config, trigger="scheduled", schedule_cron="*/5 * * * *")
-    assert await store.recover_stale_run(
-        "job-1", "run-1", NOW + timedelta(seconds=1), NOW + timedelta(minutes=1)
+    assert await store.recover_stale_running_jobs(
+        NOW + timedelta(seconds=1), NOW + timedelta(minutes=1)
     )
     updated = await store.update_scheduled_job(
         "job-1",

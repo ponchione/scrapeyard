@@ -184,7 +184,6 @@ class _RunIdentity:
 class _RemovalCandidate:
     identity: _RunIdentity
     path: Path
-    size: int
     recent: bool = False
 
 
@@ -194,9 +193,7 @@ class _ScannedArtifactEntry:
     run_candidate: _RemovalCandidate | None = None
     temp_candidates: tuple[_RemovalCandidate, ...] = ()
     recent_temp_count: int = 0
-    entries_inspected: int = 1
-    run_dirs_inspected: int = 0
-    malformed_entries: int = 0
+    malformed: bool = False
     scan_failure: ReconciliationOperationFailure | None = None
 
 
@@ -420,19 +417,6 @@ class LocalResultStore:
         paths.extend(self._checked_result_dir(str(path)) for path in additional_paths)
         return list(dict.fromkeys(paths))
 
-    def _matches_candidate_path(
-        self,
-        rows: Sequence[Mapping[str, Any]],
-        candidate_path: Path,
-    ) -> bool:
-        for row in rows:
-            try:
-                if self._checked_result_dir(str(row["file_path"])) == candidate_path:
-                    return True
-            except (OSError, ValueError):
-                continue
-        return False
-
     def _resolve_referenced_paths(
         self,
         rows: Sequence[Mapping[str, Any]],
@@ -495,8 +479,7 @@ class LocalResultStore:
         offset = 0
         inspected = 0
         max_inspected = limit * 2
-        active_snapshot: set[tuple[str, str, str]] | None = None
-        snapshot_loaded = False
+        active_check = self._batch_active_check()
         lookup_error: Exception | None = None
 
         while len(inactive_rows) < limit and inspected < max_inspected:
@@ -525,18 +508,7 @@ class LocalResultStore:
                     inactive_rows.append(row)
                     continue
                 try:
-                    if self._active_runs_snapshot is not None:
-                        if not snapshot_loaded:
-                            active_snapshot = await self._active_runs_snapshot()
-                            snapshot_loaded = True
-                        assert active_snapshot is not None
-                        active = (
-                            identity.project,
-                            identity.job_name,
-                            identity.run_id,
-                        ) in active_snapshot
-                    else:
-                        active = await self._active(identity)
+                    active = await active_check(identity)
                 except Exception as exc:
                     logger.error(
                         "Result retention active-run lookup failed run=%s "
@@ -567,10 +539,7 @@ class LocalResultStore:
             # (recoverable) rather than orphaned metadata rows pointing to
             # missing files. The database context has exited here so filesystem
             # latency cannot block unrelated metadata access.
-            await cleanup_safe_to_thread(
-                remove_directories,
-                removal_paths,
-            )
+            await cleanup_safe_to_thread(self._remove_run_dirs, removal_paths)
         if lookup_error is not None:
             raise lookup_error
         return len(inactive_rows)
@@ -598,7 +567,7 @@ class LocalResultStore:
             rows,
             additional_paths,
         )
-        await cleanup_safe_to_thread(remove_directories, paths)
+        await cleanup_safe_to_thread(self._remove_run_dirs, paths)
         if rows:
             async with get_db("results_meta.db") as db, db_transaction(db):
                 await self._delete_metadata_ids(db, rows)
@@ -1039,11 +1008,11 @@ class LocalResultStore:
     def _tree_snapshot(
         self,
         run_dir: Path,
-        deadline_reached: Callable[[], bool] | None = None,
-    ) -> tuple[int, float, list[tuple[Path, int, float]]]:
+        deadline_reached: Callable[[], bool],
+    ) -> tuple[int, float, list[tuple[Path, float]]]:
         """Return a deadline-, byte-, and entry-bounded non-following snapshot."""
 
-        if deadline_reached is not None and deadline_reached():
+        if deadline_reached():
             raise FilesystemDeadlineReached
         root_stat = run_dir.lstat()
         if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
@@ -1051,16 +1020,16 @@ class LocalResultStore:
         total_bytes = 0
         total_entries = 0
         newest_mtime = root_stat.st_mtime
-        temporary_files: list[tuple[Path, int, float]] = []
+        temporary_files: list[tuple[Path, float]] = []
         pending = [run_dir]
         while pending:
-            if deadline_reached is not None and deadline_reached():
+            if deadline_reached():
                 raise FilesystemDeadlineReached
             directory = pending.pop()
             remaining_entries = self._max_artifact_tree_entries - total_entries
             entries = self._directory_entries(directory, limit=remaining_entries)
             for entry_name, entry_path, entry_stat in entries:
-                if deadline_reached is not None and deadline_reached():
+                if deadline_reached():
                     raise FilesystemDeadlineReached
                 total_entries += 1
                 newest_mtime = max(newest_mtime, entry_stat.st_mtime)
@@ -1076,9 +1045,7 @@ class LocalResultStore:
                             "Artifact tree exceeds the configured byte scan ceiling"
                         )
                     if _ATOMIC_TEMP_PATTERN.fullmatch(entry_name):
-                        temporary_files.append(
-                            (entry_path, entry_stat.st_size, entry_stat.st_mtime)
-                        )
+                        temporary_files.append((entry_path, entry_stat.st_mtime))
         temporary_files.sort(key=lambda item: str(item[0]))
         return total_bytes, newest_mtime, temporary_files
 
@@ -1171,8 +1138,7 @@ class LocalResultStore:
                     scanned_entries.append(
                         _ScannedArtifactEntry(
                             cursor,
-                            entries_inspected=1,
-                            malformed_entries=1 if is_malformed else 0,
+                            malformed=is_malformed,
                             scan_failure=parent_failure,
                         )
                     )
@@ -1181,25 +1147,17 @@ class LocalResultStore:
                 try:
                     if is_malformed:
                         scanned_entries.append(
-                            _ScannedArtifactEntry(
-                                cursor,
-                                entries_inspected=1,
-                                malformed_entries=1,
-                            )
+                            _ScannedArtifactEntry(cursor, malformed=True)
                         )
                         continue
                     run_path = root.joinpath(*parts)
                     run_dir, run_stat = self._checked_result_dir_stat(str(run_path))
                     if run_stat is None or not stat.S_ISDIR(run_stat.st_mode):
                         scanned_entries.append(
-                            _ScannedArtifactEntry(
-                                cursor,
-                                entries_inspected=1,
-                                malformed_entries=1,
-                            )
+                            _ScannedArtifactEntry(cursor, malformed=True)
                         )
                         continue
-                    total_bytes, newest_mtime, temporary_files = self._tree_snapshot(
+                    _size, newest_mtime, temporary_files = self._tree_snapshot(
                         run_dir,
                         deadline_reached,
                     )
@@ -1209,7 +1167,6 @@ class LocalResultStore:
                     scanned_entries.append(
                         _ScannedArtifactEntry(
                             cursor,
-                            entries_inspected=1,
                             scan_failure=ReconciliationOperationFailure(
                                 "scan_run", identity.identifier, type(exc).__name__
                             ),
@@ -1220,29 +1177,31 @@ class LocalResultStore:
                 run_candidate = _RemovalCandidate(
                     identity,
                     run_dir,
-                    total_bytes,
                     recent=run_is_recent,
                 )
                 temp_candidates: list[_RemovalCandidate] = []
                 recent_temp_count = 0
-                for temp_path, temp_size, temp_mtime in temporary_files:
+                for temp_path, temp_mtime in temporary_files:
                     if temp_mtime >= cutoff_timestamp or run_is_recent:
                         recent_temp_count += 1
                         continue
-                    temp_candidates.append(_RemovalCandidate(identity, temp_path, temp_size))
+                    temp_candidates.append(_RemovalCandidate(identity, temp_path))
                 scanned_entries.append(
                     _ScannedArtifactEntry(
                         cursor,
                         run_candidate=run_candidate,
                         temp_candidates=tuple(temp_candidates),
                         recent_temp_count=recent_temp_count,
-                        entries_inspected=1,
-                        run_dirs_inspected=1,
                     )
                 )
         except FilesystemDeadlineReached:
             return scanned_entries, False
         return scanned_entries, True
+
+    def _remove_run_dirs(self, paths: Sequence[Path]) -> None:
+        remove_directories(paths)
+        for job_dir in {path.parent for path in paths}:
+            self._prune_empty_namespace((job_dir.parent.name, job_dir.name))
 
     def _prune_empty_namespace(self, parts: tuple[str, ...]) -> None:
         """Best-effort rmdir of a job/project, without following symlinks."""
@@ -1273,27 +1232,26 @@ class LocalResultStore:
             identity.run_id,
         )
 
-    async def _metadata_references(self, candidate: _RemovalCandidate) -> bool:
-        async with get_db("results_meta.db", readonly=True) as db:
-            cursor = await db.execute(
-                """SELECT file_path FROM results_meta
-                   WHERE project = ? AND run_id = ?""",
-                (candidate.identity.project, candidate.identity.run_id),
-            )
-            rows = cast(list[Mapping[str, Any]], await cursor.fetchall())
-        if not rows:
-            return False
-        return await cleanup_safe_to_thread(
-            self._matches_candidate_path,
-            rows,
-            candidate.path,
-        )
+    def _batch_active_check(self) -> Callable[[_RunIdentity], Awaitable[bool]]:
+        """Return a check of many runs against one snapshot, read at its first use."""
+
+        snapshot: set[tuple[str, str, str]] | None = None
+
+        async def check(identity: _RunIdentity) -> bool:
+            nonlocal snapshot
+            if self._active_runs_snapshot is None:
+                return await self._active(identity)
+            if snapshot is None:
+                snapshot = await self._active_runs_snapshot()
+            return (identity.project, identity.job_name, identity.run_id) in snapshot
+
+        return check
 
     def _remove_run_candidate(
         self,
         candidate: _RemovalCandidate,
         cutoff_timestamp: float,
-        deadline_reached: Callable[[], bool] | None = None,
+        deadline_reached: Callable[[], bool],
     ) -> tuple[str, int]:
         path = self._checked_result_dir(str(candidate.path))
         try:
@@ -1305,7 +1263,7 @@ class LocalResultStore:
             return "missing", 0
         if newest_mtime >= cutoff_timestamp:
             return "recent", 0
-        if deadline_reached is not None and deadline_reached():
+        if deadline_reached():
             raise FilesystemDeadlineReached
         if not shutil.rmtree.avoids_symlink_attacks:
             raise RuntimeError("recursive removal is not symlink-safe")
@@ -1322,7 +1280,7 @@ class LocalResultStore:
         candidates: Sequence[_RemovalCandidate],
         cutoff_timestamp: float,
         state: _ReconciliationState,
-        deadline_reached: Callable[[], bool] | None = None,
+        deadline_reached: Callable[[], bool],
     ) -> None:
         run_dir = self._checked_result_dir(str(run_dir_path))
         try:
@@ -1336,7 +1294,7 @@ class LocalResultStore:
             state.inc("recent_candidates_skipped", len(candidates))
             return
         for candidate in candidates:
-            if deadline_reached is not None and deadline_reached():
+            if deadline_reached():
                 raise FilesystemDeadlineReached
             try:
                 relative = candidate.path.relative_to(run_dir)
@@ -1358,7 +1316,7 @@ class LocalResultStore:
                 if temp_stat.st_mtime >= cutoff_timestamp:
                     state.inc("recent_candidates_skipped")
                     continue
-                if deadline_reached is not None and deadline_reached():
+                if deadline_reached():
                     raise FilesystemDeadlineReached
                 candidate.path.unlink()
                 state.inc("files_removed")
@@ -1385,8 +1343,8 @@ class LocalResultStore:
         dry_run: bool,
         blocking_stop_reached: Callable[[], bool],
         stop_blocking_work: Callable[[], None],
-        referenced_paths: set[Path] | None = None,
-        initial_active_check: Callable[[_RunIdentity], Awaitable[bool]] | None = None,
+        referenced_paths: set[Path],
+        active_check: Callable[[_RunIdentity], Awaitable[bool]],
     ) -> bool:
         """Finish one scanned run entry, returning false on a cooperative stop."""
 
@@ -1399,8 +1357,6 @@ class LocalResultStore:
                 )
             return True
 
-        active_checker = initial_active_check or self._active
-
         async def active_or_failed(
             item: _RemovalCandidate,
             action: str,
@@ -1408,9 +1364,7 @@ class LocalResultStore:
             recheck: bool = False,
         ) -> bool:
             try:
-                if recheck:
-                    return await self._active(item.identity)
-                return await active_checker(item.identity)
+                return await (self._active if recheck else active_check)(item.identity)
             except Exception as exc:
                 state.operation_failures.append(
                     ReconciliationOperationFailure(
@@ -1419,12 +1373,7 @@ class LocalResultStore:
                 )
                 return True
 
-        referenced = (
-            candidate.path in referenced_paths
-            if referenced_paths is not None
-            else await self._metadata_references(candidate)
-        )
-        if referenced:
+        if candidate.path in referenced_paths:
             if not entry.temp_candidates:
                 state.inc("recent_candidates_skipped", entry.recent_temp_count)
                 return True
@@ -1477,7 +1426,7 @@ class LocalResultStore:
         state.inc("directories_would_remove")
         if dry_run:
             return True
-        if await self._metadata_references(candidate):
+        if candidate.path in await self._batch_referenced_paths([candidate]):
             state.inc("metadata_race_candidates_skipped")
             return True
         if await active_or_failed(candidate, "recheck_active_run", recheck=True):
@@ -1618,28 +1567,8 @@ class LocalResultStore:
                 for entry in scanned_entries
                 if entry.run_candidate is not None
             ]
-            referenced_paths = (
-                await self._batch_referenced_paths(run_candidates)
-                if run_candidates
-                else set()
-            )
-            snapshot_value: set[tuple[str, str, str]] | None = None
-            snapshot_loaded = False
-
-            async def initial_active_check(identity: _RunIdentity) -> bool:
-                nonlocal snapshot_value, snapshot_loaded
-                if self._active_runs_snapshot is not None:
-                    if not snapshot_loaded:
-                        snapshot_value = await self._active_runs_snapshot()
-                        snapshot_loaded = True
-                    assert snapshot_value is not None
-                    return (
-                        identity.project,
-                        identity.job_name,
-                        identity.run_id,
-                    ) in snapshot_value
-                return await self._active(identity)
-
+            referenced_paths = await self._batch_referenced_paths(run_candidates)
+            active_check = self._batch_active_check()
             completed_entries = 0
             for index, entry in enumerate(scanned_entries):
                 if index and deadline_reached():
@@ -1655,13 +1584,13 @@ class LocalResultStore:
                     blocking_stop_reached=blocking_stop_reached,
                     stop_blocking_work=stop_requested.set,
                     referenced_paths=referenced_paths,
-                    initial_active_check=initial_active_check,
+                    active_check=active_check,
                 )
                 if not completed:
                     break
-                state.inc("filesystem_entries_inspected", entry.entries_inspected)
-                state.inc("filesystem_run_directories_inspected", entry.run_dirs_inspected)
-                state.inc("malformed_entries_ignored", entry.malformed_entries)
+                state.inc("filesystem_entries_inspected")
+                state.inc("filesystem_run_directories_inspected", entry.run_candidate is not None)
+                state.inc("malformed_entries_ignored", entry.malformed)
                 if entry.scan_failure is not None:
                     state.operation_failures.append(entry.scan_failure)
                 completed_entries += 1

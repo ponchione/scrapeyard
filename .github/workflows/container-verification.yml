@@ -11,6 +11,7 @@ on:
       - poetry.lock
       - pyproject.toml
       - security/**
+      - scripts/check_packaging_toolchain.py
       - scripts/container-entrypoint.sh
       - scripts/install_container_runtime.sh
       - scripts/qualification_backup.py
@@ -33,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Verification scope
+        description: Verification scope ("all" leaves out "full", which takes up to two hours)
         required: true
         default: all
         type: choice
@@ -98,6 +99,7 @@ jobs:
           df -h . /var/lib/docker || true
           free -h
       - name: Build the immutable-input production image once and pre-pull dependencies
+        id: build
         env:
           # Placeholders that let Compose resolve image references; nothing is started.
           SCRAPEYARD_API_CREDENTIALS: "{}"
@@ -148,7 +150,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Generate CycloneDX SBOM and enforce scans
-        if: env.RUN_SECURITY == 'true'
+        # A failed smoke test must not hide what the scan would have found.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.RUN_SECURITY == 'true' }}
         env:
           # Placeholders that let Compose resolve the file; nothing is started.
           SCRAPEYARD_API_CREDENTIALS: "{}"

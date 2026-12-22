@@ -5,13 +5,6 @@ import sys
 from pathlib import Path
 
 
-def test_common_package_exports_settings_lazily() -> None:
-    from scrapeyard.common import ServiceSettings, get_settings
-
-    assert ServiceSettings.__name__ == "ServiceSettings"
-    assert callable(get_settings)
-
-
 def test_url_guard_can_be_imported_first_in_fresh_interpreter() -> None:
     result = subprocess.run(
         [

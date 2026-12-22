@@ -1,9 +1,11 @@
 import asyncio
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from scrapeyard.engine.browser_pool import activate_browser_pool
 from scrapeyard.queue import memory
 from scrapeyard.queue.browser_limiter import BrowserExecutionLimiter
 from scrapeyard.queue.memory import (
@@ -192,6 +194,20 @@ async def test_browser_memory_reservations_wait_resume_and_release_on_cancellati
         await asyncio.wait_for(waiting, timeout=2)
     assert entered.is_set()
     assert limiter.active == 0
+
+
+async def test_a_run_waiting_for_browser_memory_gives_up_its_idle_browsers(monkeypatch):
+    freed = asyncio.Event()
+    monkeypatch.setattr(
+        "scrapeyard.queue.browser_limiter.memory_headroom_mb",
+        lambda _: 1000 if freed.is_set() else 0,
+    )
+    pool = SimpleNamespace(close_idle=AsyncMock(side_effect=freed.set))
+    limiter = BrowserExecutionLimiter(1, memory_limit_mb=1024, memory_reserve_mb=400)
+
+    with activate_browser_pool(pool):
+        async with asyncio.timeout(3), limiter.slot():
+            pool.close_idle.assert_awaited_once()
 
 
 def test_malloc_trim_is_unavailable_off_linux(monkeypatch) -> None:

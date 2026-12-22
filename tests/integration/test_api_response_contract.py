@@ -197,27 +197,16 @@ async def test_sync_and_polling_share_missing_terminal_artifact_semantics(
     job_store = get_job_store()
     captured: dict[str, str] = {}
 
-    class _FailedWithoutArtifact:
-        async def result(self, timeout=None, *, poll_delay=0.5):
-            del timeout, poll_delay
-            await job_store.fail_owned_run(
-                captured["job_id"],
-                captured["run_id"],
-                utc_now(),
-                error_count=1,
-            )
-
     async def _enqueue(
         job_id: str,
         priority: str = "normal",
         *,
-        run_id: str | None = None,
+        run_id: str,
         trigger: str = "adhoc",
-    ):
+    ) -> None:
         del priority, trigger
-        assert run_id is not None
-        captured.update(job_id=job_id, run_id=run_id)
-        return _FailedWithoutArtifact()
+        captured.update(job_id=job_id)
+        await job_store.fail_owned_run(job_id, run_id, utc_now(), error_count=1)
 
     monkeypatch.setattr(get_worker_pool(), "enqueue", _enqueue)
     submitted = await client.post(

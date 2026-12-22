@@ -10,20 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from httpx import ASGITransport, AsyncClient
 from scrapling import PlayWrightFetcher
 
 import scrapeyard.main as main_module
-from scrapeyard.api.dependencies import (
-    get_job_store,
-    get_result_store,
-    get_scheduler,
-    get_worker_pool,
-)
-from scrapeyard.api.scrape_submission import wait_for_persisted_job
+from scrapeyard.api.scrape_submission import wait_for_terminal_status
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.settings import get_settings
 from scrapeyard.config.schema import (
@@ -45,7 +38,7 @@ from scrapeyard.queue.cancellation import (
 )
 from scrapeyard.runtime.health import ProbeResult
 from scrapeyard.runtime.metrics import LAST_SUCCESS, OUTPUT_RECORDS
-from scrapeyard.storage import job_rows, job_store as job_store_module, secret_envelope
+from scrapeyard.storage import job_rows, job_runs, secret_envelope
 from scrapeyard.storage.database import init_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 from scrapeyard.storage.result_store import LocalResultStore
@@ -116,7 +109,7 @@ async def test_scrape_target_propagates_run_ownership_error(monkeypatch, tmp_pat
         )
 
 
-async def test_scrape_target_releases_shared_session_when_prepare_context_fails(
+async def test_scrape_target_releases_shared_session_when_preparing_the_scrape_fails(
     monkeypatch, tmp_path
 ):
     released: list[BrowserSession] = []
@@ -130,7 +123,7 @@ async def test_scrape_target_releases_shared_session_when_prepare_context_fails(
     monkeypatch.setattr(pool, "release", track_release)
     monkeypatch.setattr(
         scraper,
-        "_prepare_scrape_context",
+        "RetryHandler",
         MagicMock(side_effect=RuntimeError("setup boom")),
     )
 
@@ -352,8 +345,8 @@ def test_encryption_keyring_from_settings_caches_and_invalidates(monkeypatch):
 
     monkeypatch.setattr(secret_envelope.json, "loads", counting_loads)
 
-    first = EncryptionKeyring.from_settings(required=True)
-    second = EncryptionKeyring.from_settings(required=True)
+    first = EncryptionKeyring.from_settings()
+    second = EncryptionKeyring.from_settings()
     assert first is second
     assert loads_calls == 1
 
@@ -364,8 +357,8 @@ def test_encryption_keyring_from_settings_caches_and_invalidates(monkeypatch):
     monkeypatch.setenv("SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID", "k2")
     get_settings.cache_clear()
 
-    third = EncryptionKeyring.from_settings(required=True)
-    assert third is not None and third.active_key_id == "k2"
+    third = EncryptionKeyring.from_settings()
+    assert third.active_key_id == "k2"
     assert loads_calls == 2
 
 
@@ -412,6 +405,7 @@ async def test_migrate_persisted_secrets_skips_aesgcm_decrypt_for_active_key_row
         attempted_at=NOW,
         next_attempt_at=NOW,
         last_error="transient timeout",
+        expected_attempts=0,
     )
 
     decrypt_calls = 0
@@ -486,33 +480,29 @@ async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch)
     scheduler = main_module.build_runtime_services().scheduler
     monkeypatch.setattr(scheduler, "_job_store", job_store)
     monkeypatch.setattr(scheduler, "_pool", worker_pool)
-    monkeypatch.setattr(scheduler, "_result_store", result_store)
 
     reveal_calls = _install_reveal_counter(
-        monkeypatch, secret_envelope, job_rows, job_store_module
+        monkeypatch, secret_envelope, job_rows, job_runs
     )
 
-    main_module.app.dependency_overrides[get_job_store] = lambda: job_store
-    main_module.app.dependency_overrides[get_result_store] = lambda: result_store
-    main_module.app.dependency_overrides[get_scheduler] = lambda: scheduler
-    main_module.app.dependency_overrides[get_worker_pool] = lambda: worker_pool
-    try:
-        transport = ASGITransport(app=main_module.app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            for method, path, status, expected_reveals in (
-                ("GET", "/results/job-routes-1", 200, 0),
-                ("POST", "/jobs/job-routes-1/pause", 200, 0),
-                ("POST", "/jobs/job-routes-1/resume", 200, 0),
-                ("POST", "/jobs/job-routes-1/trigger", 202, 1),
-                ("POST", "/jobs/job-routes-1/cancel", 204, 0),
-                ("DELETE", "/jobs/job-routes-1?delete_results=true", 204, 0),
-            ):
-                reveal_calls[0] = 0
-                res = await client.request(method, path)
-                assert res.status_code == status
-                assert reveal_calls[0] == expected_reveals
-    finally:
-        main_module.app.dependency_overrides.clear()
+    monkeypatch.setattr("scrapeyard.api.routes.get_job_store", lambda: job_store)
+    monkeypatch.setattr("scrapeyard.api.routes.get_result_store", lambda: result_store)
+    monkeypatch.setattr("scrapeyard.api.routes.get_scheduler", lambda: scheduler)
+    monkeypatch.setattr("scrapeyard.api.routes.get_worker_pool", lambda: worker_pool)
+    transport = ASGITransport(app=main_module.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        for method, path, status, expected_reveals in (
+            ("GET", "/results/job-routes-1", 200, 0),
+            ("POST", "/jobs/job-routes-1/pause", 200, 0),
+            ("POST", "/jobs/job-routes-1/resume", 200, 0),
+            ("POST", "/jobs/job-routes-1/trigger", 202, 1),
+            ("POST", "/jobs/job-routes-1/cancel", 204, 0),
+            ("DELETE", "/jobs/job-routes-1?delete_results=true", 204, 0),
+        ):
+            reveal_calls[0] = 0
+            res = await client.request(method, path)
+            assert res.status_code == status
+            assert reveal_calls[0] == expected_reveals
 
 
 async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, monkeypatch):
@@ -551,7 +541,7 @@ async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, mo
     assert outcome.current.schedule_enabled is False
 
 
-async def test_wait_for_persisted_job_does_not_decrypt_config(tmp_path, monkeypatch):
+async def test_sync_wait_does_not_decrypt_config(tmp_path, monkeypatch):
     await init_db(str(tmp_path / "db"))
     store = SQLiteJobStore()
     await store.save_job(
@@ -567,14 +557,14 @@ async def test_wait_for_persisted_job_does_not_decrypt_config(tmp_path, monkeypa
 
     reveal_calls = _install_reveal_counter(monkeypatch, job_rows)
 
-    done = await wait_for_persisted_job(
+    status = await wait_for_terminal_status(
         "job-wait",
         job_store=store,
         timeout_seconds=1.0,
         poll_delay_seconds=0.05,
     )
 
-    assert done is True
+    assert status is JobStatus.complete
     assert reveal_calls[0] == 0
 
 
@@ -633,33 +623,6 @@ async def test_webhook_mark_last_success_only_advances_on_delivered(tmp_path):
     assert delivery is not None
     await dispatcher._process_delivery(delivery)
     assert LAST_SUCCESS.labels("webhook")._value.get() > 0.0
-
-
-async def test_webhook_acquire_client_closes_evicted_client_when_factory_fails():
-    first_client = MagicMock(spec=httpx.AsyncClient)
-    first_client.aclose = AsyncMock()
-    calls = 0
-
-    def flaky_factory() -> httpx.AsyncClient:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return first_client
-        raise RuntimeError("factory boom")
-
-    dispatcher = HttpWebhookDispatcher(
-        client_factory=flaky_factory,
-        client_cache_max_size=1,
-    )
-    client = await dispatcher._client_pool.acquire("host-a.example")
-    assert client is first_client
-    await dispatcher._client_pool.release("host-a.example", client)
-
-    with pytest.raises(RuntimeError, match="factory boom"):
-        await dispatcher._client_pool.acquire("host-b.example")
-
-    first_client.aclose.assert_awaited_once()
-    await dispatcher.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -731,8 +694,7 @@ async def test_pagination_records_pre_redirect_next_url_and_offloads_fingerprint
         lambda pg, _sel, **_kw: pg.links,
     )
 
-    async def fake_fetch(*args, **_kwargs):
-        url = args[2]
+    async def fake_fetch(url):
         fetched_urls.append(url)
         return FetchOutcome(
             page=page2,
@@ -755,34 +717,26 @@ async def test_pagination_records_pre_redirect_next_url_and_offloads_fingerprint
         page=page1,
         target=target,
         result=result,
-        fetch_target_page=fake_fetch,
-        extract_page_data=lambda _pg, _t: [{"title": "2"}],
-        retry_handler=object(),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status=set(),
-        adaptive_dir="",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fake_fetch,
+        extract_page=lambda _pg: [{"title": "2"}],
     )
 
     assert fetched_urls == ["https://shop.example/page-2-alias"]
     assert result.pagination_stop_reason == "repeated_url"
 
 
-async def test_page_param_pagination_offloads_fingerprint_via_run_cpu_work(monkeypatch):
+async def test_page_param_pagination_runs_the_fingerprint_on_the_run_threads(monkeypatch):
     monkeypatch.setattr(pagination, "_pagination_url_is_safe", AsyncMock(return_value=True))
     cpu_funcs: list[object] = []
-    real_run_cpu = pagination._run_cpu_work
+    real_run_thread_work = pagination.run_thread_work
 
-    async def spy_run_cpu(fn, *args, **kwargs):
+    async def spy_run_thread_work(fn, *args, **kwargs):
         cpu_funcs.append(fn)
-        return await real_run_cpu(fn, *args, **kwargs)
+        return await real_run_thread_work(fn, *args, **kwargs)
 
-    monkeypatch.setattr(pagination, "_run_cpu_work", spy_run_cpu)
+    monkeypatch.setattr(pagination, "run_thread_work", spy_run_thread_work)
 
-    async def fake_fetch(*args, **_kwargs):
-        url = args[2]
+    async def fake_fetch(url):
         return FetchOutcome(page=object(), debug={"final_url": url})
 
     target = _target(
@@ -801,15 +755,8 @@ async def test_page_param_pagination_offloads_fingerprint_via_run_cpu_work(monke
         page=object(),
         target=target,
         result=result,
-        fetch_target_page=fake_fetch,
-        extract_page_data=lambda _pg, _t: [{"title": "item-2"}],
-        retry_handler=object(),
-        fetcher_cls=object(),
-        adaptive=False,
-        retryable_status=set(),
-        adaptive_dir="",
-        proxy_url=None,
-        artifacts_dir=None,
+        fetch_page=fake_fetch,
+        extract_page=lambda _pg: [{"title": "item-2"}],
     )
 
     assert pagination.page_data_fingerprint in cpu_funcs
@@ -847,7 +794,7 @@ async def test_refresh_metrics_offloads_disk_and_memory_off_event_loop(monkeypat
     monkeypatch.setattr(main_module.shutil, "disk_usage", spy_disk_usage)
     monkeypatch.setattr(main_module, "memory_headroom_mb", spy_memory_headroom)
     monkeypatch.setattr(main_module, "get_worker_pool", lambda: pool)
-    monkeypatch.setattr(main_module.app.state, "webhook_outbox_store", outbox, raising=False)
+    monkeypatch.setattr(main_module, "get_webhook_outbox_store", lambda: outbox)
     monkeypatch.setattr(
         main_module,
         "_background_probes",
@@ -884,37 +831,3 @@ async def test_result_store_offloads_lstat_exists_unlink_rmdir(tmp_path, monkeyp
 
     assert off_loop_checks
     assert all(off_loop_checks)
-
-
-async def test_webhook_acquire_client_closes_evicted_client_when_uniqueness_fails():
-    first_client = MagicMock(spec=httpx.AsyncClient)
-    first_client.aclose = AsyncMock()
-    second_client = MagicMock(spec=httpx.AsyncClient)
-    second_client.aclose = AsyncMock()
-    returns = iter([first_client, second_client, second_client])
-
-    dispatcher = HttpWebhookDispatcher(
-        client_factory=lambda: next(returns),
-        client_cache_max_size=2,
-    )
-    c1 = await dispatcher._client_pool.acquire("host-a.example")
-    c2 = await dispatcher._client_pool.acquire("host-b.example")
-    await dispatcher._client_pool.release("host-a.example", c1)
-
-    with pytest.raises(RuntimeError, match="distinct client"):
-        await dispatcher._client_pool.acquire("host-c.example")
-
-    first_client.aclose.assert_awaited_once()
-    await dispatcher._client_pool.release("host-b.example", c2)
-    await dispatcher.shutdown()
-
-
-async def test_readiness_probe_executor_shuts_down_and_recreates():
-    executor = main_module._ensure_readiness_probe_executor()
-    assert not executor._shutdown
-    main_module._shutdown_readiness_probe_executor()
-    assert executor._shutdown
-    recreated = main_module._ensure_readiness_probe_executor()
-    assert recreated is not executor
-    assert not recreated._shutdown
-

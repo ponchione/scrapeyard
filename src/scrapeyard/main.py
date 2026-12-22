@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,6 +28,7 @@ from scrapeyard.api.dependencies import (
     get_result_response_thread_pool,
     get_result_store,
     get_run_thread_pool,
+    get_webhook_outbox_store,
     get_worker_pool,
     init_domain_guard,
     init_rate_limiter,
@@ -47,16 +48,13 @@ from scrapeyard.api.response_models import (
     LivenessResponse,
 )
 from scrapeyard.api.response_utils import error_content
-from scrapeyard.api.result_responses import ResultResponseSizeExceeded
 from scrapeyard.api.routes import router
 from scrapeyard.common.async_tools import (
     AwaitableCancelled,
     MonotonicDeadline,
-    consume_result_when_done,
-    shield,
 )
 from scrapeyard.common.logging import setup_logging
-from scrapeyard.common.settings import get_settings
+from scrapeyard.common.settings import ServiceSettings, get_settings
 from scrapeyard.common.time import utc_now
 from scrapeyard.engine.url_guard import redact_userinfo_in_text
 from scrapeyard.queue.memory import freeze_startup_heap, memory_headroom_mb, thaw_startup_heap
@@ -69,6 +67,7 @@ from scrapeyard.queue.running_reconciliation import (
     start_running_reconciliation_loop,
 )
 from scrapeyard.queue.terminal_reconciliation import (
+    TerminalIntentReconciliationError,
     reconcile_terminal_webhook_intents,
 )
 from scrapeyard.runtime.background import BackgroundLoopMonitor
@@ -80,7 +79,6 @@ from scrapeyard.runtime.health import (
     SingleFlightSyncProbe,
     probe_background_service,
     probe_disk,
-    probe_redis,
     probe_result_storage,
     probe_sqlite,
 )
@@ -124,11 +122,11 @@ _THREAD_QUIESCE_POLL_SECONDS = 0.05
 _END_PROCESS_MARGIN_SECONDS = 10.0
 _metrics_refresh_lock = asyncio.Lock()
 _metrics_refreshed_at = float("-inf")
-_readiness_probe_executor: ThreadPoolExecutor | None = None
-_result_storage_probe: SingleFlightSyncProbe[ProbeResult] | None = None
-_disk_probe: SingleFlightSyncProbe[ProbeResult] | None = None
-_metrics_disk_probe: SingleFlightSyncProbe[Any] | None = None
-_metrics_memory_probe: SingleFlightSyncProbe[float] | None = None
+_probe_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="scrapeyard-readiness")
+_result_storage_probe = SingleFlightSyncProbe[ProbeResult](_probe_executor)
+_disk_probe = SingleFlightSyncProbe[ProbeResult](_probe_executor)
+_metrics_disk_probe = SingleFlightSyncProbe[Any](_probe_executor)
+_metrics_memory_probe = SingleFlightSyncProbe[float](_probe_executor)
 _BACKGROUND_TASK_ATTRS: tuple[tuple[str, str], ...] = (
     ("cleanup", "cleanup_task"),
     ("queued_reconciliation", "queued_reconciliation_task"),
@@ -148,41 +146,16 @@ def _task_is_live(task: Any) -> bool:
     return task is not None and callable(getattr(task, "done", None)) and not task.done()
 
 
-def _ensure_readiness_probe_executor() -> ThreadPoolExecutor:
-    global _readiness_probe_executor, _result_storage_probe, _disk_probe
-    global _metrics_disk_probe, _metrics_memory_probe
-    if _readiness_probe_executor is None:
-        _readiness_probe_executor = ThreadPoolExecutor(
-            max_workers=4,
-            thread_name_prefix="scrapeyard-readiness",
-        )
-        _result_storage_probe = SingleFlightSyncProbe(_readiness_probe_executor)
-        _disk_probe = SingleFlightSyncProbe(_readiness_probe_executor)
-        _metrics_disk_probe = SingleFlightSyncProbe(_readiness_probe_executor)
-        _metrics_memory_probe = SingleFlightSyncProbe(_readiness_probe_executor)
-    return _readiness_probe_executor
-
-
-def _shutdown_readiness_probe_executor() -> None:
-    global _readiness_probe_executor, _result_storage_probe, _disk_probe
-    global _metrics_disk_probe, _metrics_memory_probe
-    if _readiness_probe_executor is None:
-        return
-    _readiness_probe_executor.shutdown(wait=False, cancel_futures=True)
-    _readiness_probe_executor = None
-    _result_storage_probe = None
-    _disk_probe = None
-    _metrics_disk_probe = None
-    _metrics_memory_probe = None
-
-
 async def _recover_stale_running_jobs() -> None:
-    """Fail stale running jobs/runs before workers and scheduler start."""
-    settings = get_settings()
+    """Fail every run a previous process left running.
+
+    This process holds the instance lock and has started no worker, so a run
+    marked running has no owner, however recent its heartbeat.
+    """
     await recover_stale_running_batch(
         job_store=get_job_store(),
-        heartbeat_timeout_seconds=settings.workers_running_heartbeat_timeout_seconds,
-        batch_size=settings.workers_running_reconciliation_batch_size,
+        heartbeat_timeout_seconds=0,
+        batch_size=get_settings().workers_running_reconciliation_batch_size,
         recovered_at=utc_now(),
         log=logger,
     )
@@ -216,11 +189,26 @@ async def _startup_runtime_services(app: FastAPI) -> None:
     app.state.worker_pool = services.worker_pool
     app.state.scheduler = services.scheduler
     app.state.webhook_dispatcher = services.webhook_dispatcher
-    app.state.webhook_outbox_store = services.webhook_outbox_store
-    await reconcile_terminal_webhook_intents(
-        job_store=job_store,
-        result_store=services.result_store,
+    running_monitor = BackgroundLoopMonitor(
+        "running_reconciliation",
+        interval_seconds=settings.workers_running_reconciliation_interval_seconds,
     )
+    try:
+        await reconcile_terminal_webhook_intents(
+            job_store=job_store,
+            result_store=services.result_store,
+        )
+    except TerminalIntentReconciliationError as exc:
+        # One run whose webhook cannot be worked out must not keep every other
+        # job from running. The periodic pass retries it, and readiness fails
+        # if that fails too.
+        logger.error("Starting with an unresolved terminal webhook: %s", exc)
+        running_monitor.record_failure(exc)
+    else:
+        running_monitor.record_success()
+    # Created here so that their capacity metrics are right before first use.
+    get_run_thread_pool()
+    get_result_response_thread_pool()
     await services.webhook_dispatcher.startup()
     services.worker_pool.on_runner_exit = _end_process_after_worker_loss
     await services.worker_pool.start()
@@ -229,17 +217,12 @@ async def _startup_runtime_services(app: FastAPI) -> None:
     app.state.stop_signal_hook = stop_hook
     init_rate_limiter(redis=services.worker_pool.redis)
     init_domain_guard(redis=services.worker_pool.redis)
-    running_monitor = BackgroundLoopMonitor(
-        "running_reconciliation",
-        interval_seconds=settings.workers_running_reconciliation_interval_seconds,
-    )
-    running_monitor.record_success()
     app.state.running_reconciliation_monitor = running_monitor
     queued_monitor = BackgroundLoopMonitor(
         "queued_reconciliation",
         interval_seconds=settings.workers_queued_reconciliation_interval_seconds,
     )
-    app.state.queued_reconciliation = await reconcile_stale_queued_jobs(
+    await reconcile_stale_queued_jobs(
         job_store=job_store,
         worker_pool=services.worker_pool,
         queued_claim_timeout_seconds=settings.workers_queued_claim_timeout_seconds,
@@ -458,9 +441,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             getattr(settings, "qualification_crash_point", "") or "none",
         )
     try:
-        _ensure_readiness_probe_executor()
         # Validate write capability even when every durable table is empty.
-        EncryptionKeyring.from_settings(required=True)
+        EncryptionKeyring.from_settings()
         await init_db(settings.db_dir)
         await attest_connected_ip_policy(settings)
         await migrate_persisted_secrets()
@@ -488,7 +470,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             release_instance_lock = not _runtime_shutdown_pending(app)
             raise
         finally:
-            _shutdown_readiness_probe_executor()
             if release_instance_lock:
                 instance_lock.release()
                 app.state.instance_lock = None
@@ -552,7 +533,7 @@ app.add_middleware(
     RequestSizeLimitMiddleware,
     max_bytes=_settings_for_middleware.max_request_bytes,
 )
-app.add_middleware(APIVersionHeaderMiddleware, version="1")
+app.add_middleware(APIVersionHeaderMiddleware)
 app.add_middleware(MetricsMiddleware)
 # Outermost: a request for a host the deployment does not name reaches nothing.
 app.add_middleware(
@@ -611,18 +592,6 @@ async def client_disconnect_exception_handler(
     return Response(status_code=499)
 
 
-@app.exception_handler(ResultResponseSizeExceeded)
-async def result_response_size_exceeded_handler(
-    _request: Request,
-    _exc: ResultResponseSizeExceeded,
-) -> JSONResponse:
-    """Return the public JSON error envelope when a result exceeds the size ceiling."""
-    return JSONResponse(
-        status_code=500,
-        content=error_content(500, "Result response exceeds the configured response size ceiling"),
-    )
-
-
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Return the public JSON contract without exposing internal exception text."""
@@ -636,13 +605,12 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         status_code=500,
         content=error_content(500, "Internal server error"),
         # Starlette's outer error middleware sends this response outside the
-        # user-middleware stack. The version middleware deduplicates the field
-        # whenever a response does traverse that stack.
+        # user-middleware stack, so the version middleware never sees it.
         headers={"X-Scrapeyard-API-Version": "1"},
     )
 
 
-async def _timed_async_probe(
+async def _timed_probe(
     name: str,
     awaitable: Awaitable[ProbeResult],
     timeout: float,
@@ -650,28 +618,7 @@ async def _timed_async_probe(
     try:
         return await asyncio.wait_for(awaitable, timeout=timeout)
     except TimeoutError:
-        return ProbeResult(False, f"{name} probe timed out after {timeout:g}s")
-    except Exception as exc:
-        return ProbeResult(False, f"{name} probe failed: {type(exc).__name__}")
-
-
-async def _timed_sync_probe(
-    name: str,
-    function: Callable[[], ProbeResult],
-    timeout: float,
-    single_flight: SingleFlightSyncProbe[ProbeResult],
-) -> ProbeResult:
-    probe = asyncio.wrap_future(single_flight.submit(function))
-    # The probe outlives a response that timed out or was cancelled.
-    consume_result_when_done(probe)
-    try:
-        return await asyncio.wait_for(shield(probe), timeout=timeout)
-    except TimeoutError:
-        logger.warning(
-            "%s readiness probe is still running after the %.3fs response timeout",
-            name,
-            timeout,
-        )
+        logger.warning("%s readiness probe timed out after %gs", name, timeout)
         return ProbeResult(False, f"{name} probe timed out after {timeout:g}s")
     except Exception as exc:
         return ProbeResult(False, f"{name} probe failed: {type(exc).__name__}")
@@ -748,12 +695,9 @@ async def health(
     uptime = _health.uptime
     timeout = settings.health_probe_timeout_seconds
     sqlite_names = ("jobs.db", "errors.db", "results_meta.db")
-    _ensure_readiness_probe_executor()
-    assert _result_storage_probe is not None and _disk_probe is not None
     (
         (projects, project_summary_probe),
-        redis_probe,
-        (queue_depths, queue_depth_probe),
+        (queue_depths, redis_probe),
         sqlite_results,
         artifact_probe,
         disk_probe,
@@ -762,30 +706,24 @@ async def health(
             enabled=settings.health_include_projects,
             timeout=timeout,
         ),
-        _timed_async_probe("redis", probe_redis(pool), timeout),
         _queue_depth_readiness_probe(pool, timeout),
         asyncio.gather(
-            *(_timed_async_probe(name, probe_sqlite(name), timeout) for name in sqlite_names)
+            *(_timed_probe(name, probe_sqlite(name), timeout) for name in sqlite_names)
         ),
-        _timed_sync_probe(
+        _timed_probe(
             "result storage",
-            lambda: probe_result_storage(settings.storage_results_dir),
+            _result_storage_probe.run(lambda: probe_result_storage(settings.storage_results_dir)),
             timeout,
-            _result_storage_probe,
         ),
-        _timed_sync_probe(
+        _timed_probe(
             "disk",
-            lambda: probe_disk(
-                settings.storage_results_dir,
-                settings.health_disk_free_min_mb,
+            _disk_probe.run(
+                lambda: probe_disk(settings.storage_results_dir, settings.health_disk_free_min_mb)
             ),
             timeout,
-            _disk_probe,
         ),
     )
 
-    if not queue_depth_probe.ok:
-        redis_probe = queue_depth_probe
     sqlite_probe = ProbeResult(
         all(result.ok for result in sqlite_results),
         next((result.detail for result in sqlite_results if not result.ok), None),
@@ -866,58 +804,50 @@ async def readiness(request: Request) -> JSONResponse:
     return await health(allowed_projects=caller.projects)
 
 
-async def _refresh_cleanup_backlog(
-    outbox: Any,
-    *,
-    settings: Any,
+async def _metric_probe[T](
+    name: str,
+    start: Callable[[], Awaitable[T]],
     timeout: float,
-) -> None:
-    if outbox is None or not callable(getattr(outbox, "summarize_cleanup_backlog", None)):
-        return
-    observed_at = utc_now()
+) -> T | None:
     try:
-        backlog_groups = await asyncio.wait_for(
-            asyncio.gather(
-                get_result_store().summarize_cleanup_backlog(
-                    expired_before=observed_at - timedelta(days=settings.storage_retention_days),
-                    max_results_per_job=settings.storage_max_results_per_job,
-                ),
-                get_job_store().summarize_cleanup_backlog(
-                    observed_at=observed_at,
-                    adhoc_expired_before=(
-                        observed_at - timedelta(days=settings.history_adhoc_job_retention_days)
-                    ),
-                    scheduled_expired_before=(
-                        observed_at - timedelta(days=settings.history_scheduled_run_retention_days)
-                    ),
-                    tombstone_expired_before=(
-                        observed_at
-                        - timedelta(days=settings.history_webhook_tombstone_retention_days)
-                    ),
-                    max_scheduled_runs_per_job=settings.history_scheduled_run_retention_count,
-                ),
-                get_error_store().summarize_cleanup_backlog(
-                    expired_before=observed_at - timedelta(days=settings.history_error_retention_days),
-                ),
-                outbox.summarize_cleanup_backlog(
-                    delivered_before=(
-                        observed_at - timedelta(days=settings.webhook_delivered_retention_days)
-                    ),
-                    failed_before=(
-                        observed_at - timedelta(days=settings.webhook_failed_retention_days)
-                    ),
-                ),
-            ),
-            timeout=timeout,
-        )
+        return await asyncio.wait_for(start(), timeout=timeout)
     except Exception:
-        METRICS_REFRESH_FAILURES.labels("cleanup_backlog").inc()
-    else:
-        snapshots = {
-            category: snapshot
-            for group in backlog_groups
-            for category, snapshot in group.items()
-        }
+        METRICS_REFRESH_FAILURES.labels(name).inc()
+        return None
+
+
+async def _refresh_cleanup_backlog(settings: ServiceSettings, timeout: float) -> None:
+    observed_at = utc_now()
+
+    def before(days: int) -> datetime:
+        return observed_at - timedelta(days=days)
+
+    groups = await _metric_probe(
+        "cleanup_backlog",
+        lambda: asyncio.gather(
+            get_result_store().summarize_cleanup_backlog(
+                expired_before=before(settings.storage_retention_days),
+                max_results_per_job=settings.storage_max_results_per_job,
+            ),
+            get_job_store().summarize_cleanup_backlog(
+                observed_at=observed_at,
+                adhoc_expired_before=before(settings.history_adhoc_job_retention_days),
+                scheduled_expired_before=before(settings.history_scheduled_run_retention_days),
+                tombstone_expired_before=before(settings.history_webhook_tombstone_retention_days),
+                max_scheduled_runs_per_job=settings.history_scheduled_run_retention_count,
+            ),
+            get_error_store().summarize_cleanup_backlog(
+                expired_before=before(settings.history_error_retention_days),
+            ),
+            get_webhook_outbox_store().summarize_cleanup_backlog(
+                delivered_before=before(settings.webhook_delivered_retention_days),
+                failed_before=before(settings.webhook_failed_retention_days),
+            ),
+        ),
+        timeout,
+    )
+    if groups is not None:
+        snapshots = {category: snapshot for group in groups for category, snapshot in group.items()}
         set_cleanup_backlog(snapshots, observed_at=observed_at)
 
 
@@ -934,76 +864,41 @@ async def _refresh_metrics() -> None:
         started = time.perf_counter()
         pool = get_worker_pool()
         timeout = settings.health_probe_timeout_seconds
-        outbox = getattr(app.state, "webhook_outbox_store", None)
         ACTIVE_WORK.labels("jobs").set(pool.active_tasks)
         ACTIVE_WORK.labels("browsers").set(pool.active_browsers)
         WORK_CAPACITY.labels("jobs").set(pool.max_concurrent)
         WORK_CAPACITY.labels("browsers").set(pool.max_browsers)
-        _ensure_readiness_probe_executor()
-
-        async def _probe_queue() -> None:
-            try:
-                queue_snapshot = await asyncio.wait_for(
-                    pool.queue_operational_snapshot(), timeout=timeout
-                )
-            except Exception:
-                METRICS_REFRESH_FAILURES.labels("queue").inc()
-            else:
-                for priority, (depth, age_seconds) in queue_snapshot.items():
-                    QUEUE_DEPTH.labels(priority).set(depth)
-                    QUEUE_OLDEST_AGE.labels(priority).set(age_seconds)
-
-        async def _probe_webhook() -> None:
-            if outbox is None:
-                METRICS_REFRESH_FAILURES.labels("webhook").inc()
-                return
-            try:
-                summary = await asyncio.wait_for(outbox.summarize(), timeout=timeout)
-            except Exception:
-                METRICS_REFRESH_FAILURES.labels("webhook").inc()
-            else:
-                WEBHOOK_BACKLOG.labels("pending").set(summary.pending)
-                WEBHOOK_BACKLOG.labels("delivered").set(summary.delivered)
-                WEBHOOK_BACKLOG.labels("failed").set(summary.failed)
-                WEBHOOK_OLDEST_AGE.set(summary.oldest_pending_age_seconds or 0.0)
-
-        async def _probe_disk() -> None:
-            assert _metrics_disk_probe is not None
-            probe = asyncio.wrap_future(
-                _metrics_disk_probe.submit(
+        queue_snapshot, webhooks, disk_usage, _, _ = await asyncio.gather(
+            _metric_probe("queue", lambda: pool.queue_operational_snapshot(), timeout),
+            _metric_probe("webhook", lambda: get_webhook_outbox_store().summarize(), timeout),
+            _metric_probe(
+                "result_storage",
+                lambda: _metrics_disk_probe.run(
                     lambda: shutil.disk_usage(settings.storage_results_dir)
-                )
-            )
-            consume_result_when_done(probe)
-            try:
-                disk_usage = await asyncio.wait_for(shield(probe), timeout=timeout)
-            except Exception:
-                METRICS_REFRESH_FAILURES.labels("result_storage").inc()
-            else:
-                DISK_FREE_BYTES.set(disk_usage.free)
-
-        # The worker samples memory only when it could start work, so a full
-        # worker would otherwise leave the headroom gauge stale.
-        async def _probe_memory() -> None:
-            assert _metrics_memory_probe is not None
-            probe = asyncio.wrap_future(
-                _metrics_memory_probe.submit(
+                ),
+                timeout,
+            ),
+            # The worker samples memory only when it could start work, so a full
+            # worker would otherwise leave the headroom gauge stale.
+            _metric_probe(
+                "memory",
+                lambda: _metrics_memory_probe.run(
                     lambda: memory_headroom_mb(settings.workers_memory_limit_mb)
-                )
-            )
-            consume_result_when_done(probe)
-            try:
-                await asyncio.wait_for(shield(probe), timeout=timeout)
-            except Exception:
-                METRICS_REFRESH_FAILURES.labels("memory").inc()
-
-        await asyncio.gather(
-            _probe_queue(),
-            _probe_webhook(),
-            _refresh_cleanup_backlog(outbox, settings=settings, timeout=timeout),
-            _probe_disk(),
-            _probe_memory(),
+                ),
+                timeout,
+            ),
+            _refresh_cleanup_backlog(settings, timeout),
         )
+        for priority, (depth, age_seconds) in (queue_snapshot or {}).items():
+            QUEUE_DEPTH.labels(priority).set(depth)
+            QUEUE_OLDEST_AGE.labels(priority).set(age_seconds)
+        if webhooks is not None:
+            WEBHOOK_BACKLOG.labels("pending").set(webhooks.pending)
+            WEBHOOK_BACKLOG.labels("delivered").set(webhooks.delivered)
+            WEBHOOK_BACKLOG.labels("failed").set(webhooks.failed)
+            WEBHOOK_OLDEST_AGE.set(webhooks.oldest_pending_age_seconds or 0.0)
+        if disk_usage is not None:
+            DISK_FREE_BYTES.set(disk_usage.free)
         for name, probe in _background_probes().items():
             BACKGROUND_TASK.labels(name).set(1 if probe.ok else 0)
         _metrics_refreshed_at = time.monotonic()

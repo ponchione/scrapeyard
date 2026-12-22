@@ -15,7 +15,7 @@ import httpx
 import pytest
 import zstandard
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from scrapling import Fetcher, PlayWrightFetcher
+from scrapling import PlayWrightFetcher
 
 from scrapeyard.config.schema import BrowserConfig, FetcherType, PageCacheMode, TargetConfig
 from scrapeyard.engine import (
@@ -33,9 +33,9 @@ from scrapeyard.engine.basic_fetch import BasicSession, fetch_streaming_response
 from scrapeyard.engine.browser_debug import (
     BrowserPageActionError,
     BrowserTransportTimeout,
-    capture_browser_state,
     default_debug_blob,
     fetch_browser_response,
+    register_page_capture,
 )
 from scrapeyard.engine.browser_pool import BrowserPool
 from scrapeyard.engine.browser_session import BrowserSession
@@ -52,7 +52,6 @@ from scrapeyard.engine.url_guard import (
     URLResolutionError,
     activate_deployment_secret_redaction,
     canonical_url_origin,
-    redact_sensitive_config_text,
     redact_sensitive_mapping,
     reset_deployment_secret_redaction,
     resolve_public_url,
@@ -92,12 +91,11 @@ def _make_mock_browser_page(
         status=200,
         status_text="OK",
         headers={"content-type": content_type},
-        all_headers=AsyncMock(return_value={"content-type": content_type}),
         request=MagicMock(
             resource_type="document",
             is_navigation_request=MagicMock(return_value=True),
-            all_headers=AsyncMock(return_value={}),
-            redirected_from=None,
+            frame=MagicMock(parent_frame=None),
+            headers={},
         ),
     )
 
@@ -127,7 +125,6 @@ def _make_mock_browser_page(
     context.unroute = AsyncMock()
     context.set_offline = AsyncMock()
     context.new_page = AsyncMock(return_value=page)
-    context.cookies = AsyncMock(return_value=[])
     return context, page, page_listeners
 
 
@@ -192,11 +189,11 @@ async def test_basic_fetch_always_parses_decoded_text_as_utf8(
                 await writer.wait_closed()
 
     server, url = await _start_server(handler)
+    session = BasicSession()
     try:
-        response = await fetch_streaming_response(
-            Fetcher, url, {"timeout": 5, "stealthy_headers": False}, budget=None,
-        )
+        response = await fetch_streaming_response(session, url, {"timeout": 5}, budget=None)
     finally:
+        await session.aclose()
         server.close()
         await server.wait_closed()
 
@@ -209,43 +206,8 @@ async def test_basic_fetch_always_parses_decoded_text_as_utf8(
 # ---------------------------------------------------------------------------
 
 
-def test_basic_fetch_request_headers_skips_fingerprint_generation_when_unneeded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-
-    def spy_generate_headers(*, browser_mode: bool = False) -> dict[str, str]:
-        nonlocal calls
-        calls += 1
-        return {"User-Agent": "SpyUA"}
-
-    monkeypatch.setattr(basic_fetch, "generate_headers", spy_generate_headers)
-
-    headers = basic_fetch._request_headers(
-        "https://example.com/", {"User-Agent": "CustomUA"}, stealthy=False,
-    )
-    assert headers == {"User-Agent": "CustomUA"}
-    assert calls == 0
-
-    headers_no_ua = basic_fetch._request_headers("https://example.com/", {}, stealthy=False)
-    assert headers_no_ua["User-Agent"] == "SpyUA"
-    assert calls == 1
-
-
-def test_basic_fetch_apply_cookie_jar_skips_strict_jar_when_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_cookie_jar(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("CookieJar should not be allocated when cookie_jar is empty")
-
-    monkeypatch.setattr(basic_fetch, "CookieJar", fail_cookie_jar)
-    headers: dict[str, str] = {}
-    basic_fetch._apply_cookie_jar(httpx.Cookies(), "https://example.com/", headers)
-    assert "Cookie" not in headers
-
-
 @pytest.mark.asyncio
-async def test_basic_fetch_retains_ip_pinned_domain_cookie_in_metadata() -> None:
+async def test_basic_fetch_keeps_an_ip_pinned_responses_domain_cookie() -> None:
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await reader.readuntil(b"\r\n\r\n")
@@ -261,27 +223,20 @@ async def test_basic_fetch_retains_ip_pinned_domain_cookie_in_metadata() -> None
                 await writer.wait_closed()
 
     server, ip_url = await _start_server(handler)
-    jar = httpx.Cookies()
+    session = BasicSession()
     try:
-        response = await fetch_streaming_response(
-            Fetcher,
+        await fetch_streaming_response(
+            session,
             ip_url,
-            {
-                "timeout": 5,
-                "stealthy_headers": False,
-                "cookie_jar": jar,
-                "cookie_url": "http://origin.example/",
-                "header_url": "http://origin.example/",
-                "headers": {"Host": "origin.example"},
-            },
+            {"timeout": 5, "headers": {"Host": "origin.example"}},
+            logical_url="http://origin.example/",
             budget=None,
         )
+        assert session.cookies.get("sid", domain=".origin.example") == "pinned-ok"
     finally:
+        await session.aclose()
         server.close()
         await server.wait_closed()
-
-    assert response.cookies == {"sid": "pinned-ok"}
-    assert jar.get("sid", domain=".origin.example") == "pinned-ok"
 
 
 @pytest.mark.asyncio
@@ -346,13 +301,8 @@ class _ClickNavPage:
         page = self
 
         class _Loc:
-            first = None
-
-            def __init__(self) -> None:
-                self.first = self
-
-            async def count(self) -> int:
-                return 0 if page.index >= len(page._urls) - 1 else 1
+            async def all(self) -> list[Any]:
+                return [] if page.index >= len(page._urls) - 1 else [self]
 
             async def is_visible(self) -> bool:
                 return True
@@ -400,21 +350,12 @@ async def test_click_pagination_refuses_unsafe_post_click_destination() -> None:
         ["https://example.com/page1", "http://127.0.0.1/private"],
         ["p1", "p2"],
     )
-    context = MagicMock()
-    context.cookies = AsyncMock(return_value=[])
-    engine = MagicMock(timeout=300, wait_selector=None, wait=0, adaptor_arguments={})
-    resp = MagicMock(
-        status=200,
-        status_text="OK",
-        headers={"content-type": "text/html"},
-        all_headers=AsyncMock(return_value={}),
-        request=MagicMock(all_headers=AsyncMock(return_value={})),
-    )
+    engine = MagicMock(timeout=300, wait_selector=None, wait=0)
     spec = ClickPaginationSpec("button.next", "css", "li.card", "css", max_pages=3)
 
     with pytest.raises(UnsafeURLError, match="non-public"):
         await BrowserSession(MagicMock())._click_through_pages(
-            page, context, engine, resp, resp, None, spec,
+            page, engine, {}, None, spec,
         )
 
     assert page.snapshots == 0
@@ -432,21 +373,12 @@ async def test_click_pagination_respects_page_one_dns_requirement(
         ["https://example.com/page1", "https://unresolved.example/page2"],
         ["p1", "p2"],
     )
-    context = MagicMock()
-    context.cookies = AsyncMock(return_value=[])
-    engine = MagicMock(timeout=300, wait_selector=None, wait=0, adaptor_arguments={})
-    resp = MagicMock(
-        status=200,
-        status_text="OK",
-        headers={"content-type": "text/html"},
-        all_headers=AsyncMock(return_value={}),
-        request=MagicMock(all_headers=AsyncMock(return_value={})),
-    )
+    engine = MagicMock(timeout=300, wait_selector=None, wait=0)
     spec = ClickPaginationSpec("button.next", "css", "li.card", "css", max_pages=3)
 
     with pytest.raises(URLResolutionError, match="could not be resolved"):
         await BrowserSession(MagicMock())._click_through_pages(
-            page, context, engine, resp, resp, None, spec, allow_unresolved_dns=False,
+            page, engine, {}, None, spec, allow_unresolved_dns=False,
         )
     assert page.snapshots == 0
 
@@ -578,13 +510,7 @@ async def test_request_failure_capture_handles_playwright_string_failure_propert
     handlers: dict[str, Any] = {}
     page.on.side_effect = lambda event, fn: handlers.__setitem__(event, fn)
 
-    await capture_browser_state(
-        page,
-        browser=target.browser,
-        fetcher_type=FetcherType.dynamic,
-        artifacts_dir=None,
-        capture=capture,
-    )
+    register_page_capture(page, capture)
 
     # Real Playwright Request exposes `.failure` as a `@property -> str | None`.
     req_with_str = SimpleNamespace(
@@ -712,7 +638,9 @@ async def test_route_guard_fails_closed_when_target_origin_is_none_and_skips_ori
         request=SimpleNamespace(
             url="https://8.8.8.8/resource",
             resource_type="script",
-            headers={"Accept": "*/*", "Authorization": "Bearer secret"},
+            all_headers=AsyncMock(
+                return_value={"Accept": "*/*", "Authorization": "Bearer secret"}
+            ),
             is_navigation_request=lambda: False,
             frame=SimpleNamespace(parent_frame=None),
         ),
@@ -721,16 +649,7 @@ async def test_route_guard_fails_closed_when_target_origin_is_none_and_skips_ori
     )
 
     # Case 1: scoped headers active, target_origin is None -> fail closed (strip headers).
-    t_res = browser_debug._BROWSER_BLOCK_RESOURCES.set(False)
-    t_org = browser_debug._BROWSER_TARGET_ORIGIN.set(None)
-    t_hdr = browser_debug._BROWSER_ORIGIN_SCOPED_HEADERS.set(frozenset({"authorization"}))
-    try:
-        await browser_debug._guarded_async_intercept_route(route)
-    finally:
-        browser_debug._BROWSER_ORIGIN_SCOPED_HEADERS.reset(t_hdr)
-        browser_debug._BROWSER_TARGET_ORIGIN.reset(t_org)
-        browser_debug._BROWSER_BLOCK_RESOURCES.reset(t_res)
-
+    await browser_debug.RouteGuard(scoped_headers=frozenset({"authorization"}))(route)
     assert continued_headers == [{"Accept": "*/*"}]
 
     # Case 2: no scoped headers -> canonical_url_origin is not called at all.
@@ -738,13 +657,7 @@ async def test_route_guard_fails_closed_when_target_origin_is_none_and_skips_ori
         raise AssertionError("canonical_url_origin should not be called without scoped headers")
 
     monkeypatch.setattr(browser_debug, "canonical_url_origin", fail_origin)
-    t_res2 = browser_debug._BROWSER_BLOCK_RESOURCES.set(False)
-    t_hdr2 = browser_debug._BROWSER_ORIGIN_SCOPED_HEADERS.set(frozenset())
-    try:
-        await browser_debug._guarded_async_intercept_route(route)
-    finally:
-        browser_debug._BROWSER_ORIGIN_SCOPED_HEADERS.reset(t_hdr2)
-        browser_debug._BROWSER_BLOCK_RESOURCES.reset(t_res2)
+    await browser_debug.RouteGuard()(route)
 
 
 # ---------------------------------------------------------------------------
@@ -1095,19 +1008,6 @@ def test_secret_container_redaction_covers_keys_and_invalid_yaml_blocks() -> Non
     assert redacted["headers"] == {"X-<redacted>": "<redacted>", "X-<redacted>#2": "<redacted>"}
     assert redacted["extra_headers"] == {"<redacted>": "<redacted>"}
 
-    invalid_yaml = (
-        "headers: {X-Custom: top-secret}\n"
-        "extra_headers:\n"
-        "  X-Another: also-secret\n"
-        "keep: ok\n"
-        "copy: &copy [1]\n"
-        "ref: *copy\n"
-    )
-    redacted_yaml = redact_sensitive_config_text(invalid_yaml)
-    assert "top-secret" not in redacted_yaml
-    assert "also-secret" not in redacted_yaml
-    assert "keep: ok" in redacted_yaml
-
 
 def test_url_guard_removed_dead_logger_and_wrapper() -> None:
     assert not hasattr(url_guard, "logger")
@@ -1238,7 +1138,7 @@ async def test_basic_fetch_repeated_cancel_completes_inner_cleanup() -> None:
     server, url = await _start_server(stall_handler)
     budget = make_budget(max_duration_seconds=5)
     task = asyncio.create_task(
-        fetch_streaming_response(Fetcher, url, {"timeout": 5, "stealthy_headers": False}, budget=budget)
+        fetch_streaming_response(BasicSession(), url, {"timeout": 5}, budget=budget)
     )
     try:
         await asyncio.sleep(0.05)

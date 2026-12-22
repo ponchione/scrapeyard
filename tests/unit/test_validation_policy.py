@@ -202,7 +202,7 @@ async def test_apply_validation_retry_returns_failed_result_after_second_invalid
     assert scrape.await_count == 1
     assert scrape.await_args.kwargs["rate_limiter"] is rate_limiter
     assert scrape.await_args.kwargs["domain_rate_limit"] == 4
-    circuit_breaker.record_success.assert_called_once_with("example.com")
+    circuit_breaker.record_success.assert_called_once_with("example.com", None)
     assert [record.action_taken for record in pending_errors] == [
         ActionTaken.retry,
         ActionTaken.fail,

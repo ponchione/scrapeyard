@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Mapping
 from datetime import datetime
@@ -13,7 +12,6 @@ import aiosqlite
 from scrapeyard.common.dt import fmt_dt, parse_dt
 from scrapeyard.common.qualification import qualification_checkpoint
 from scrapeyard.models.job import JobStatus
-from scrapeyard.storage.job_lifecycle import OFFLOAD_CRYPTO_THRESHOLD_CHARS
 from scrapeyard.storage.job_rows import _JobStoreBase
 from scrapeyard.storage.secret_envelope import reveal_text
 from scrapeyard.storage.types import (
@@ -256,7 +254,6 @@ def _terminal_webhook_candidates(
                 run_id=cast(str, row["run_id"]),
                 status=JobStatus(cast(str, row["status"])),
                 config_yaml=config_yaml,
-                has_config_snapshot=stored_snapshot is not None,
                 config_hash=cast(str, row["config_hash"]),
                 started_at=started_at,
                 heartbeat_at=heartbeat_at,
@@ -271,78 +268,6 @@ def _terminal_webhook_candidates(
             )
         )
     return candidates
-
-
-async def _fetch_terminal_webhook_config_row(
-    db: aiosqlite.Connection,
-    candidate: TerminalWebhookCandidate,
-) -> tuple[str, str] | None:
-    """Pre-read stored ciphertext on a readonly connection before BEGIN IMMEDIATE."""
-
-    cursor = await db.execute(
-        """SELECT job_runs.status AS run_status,
-                  job_runs.config_hash,
-                  job_runs.config_yaml AS run_config_yaml,
-                  jobs.status AS parent_status,
-                  jobs.config_yaml AS parent_config_yaml
-           FROM job_runs
-           JOIN jobs ON jobs.job_id = job_runs.job_id
-           WHERE job_runs.job_id = ? AND job_runs.run_id = ?""",
-        (candidate.job_id, candidate.run_id),
-    )
-    row = await cursor.fetchone()
-    if (
-        row is None
-        or row["run_status"] != candidate.status.value
-        or row["run_status"] not in TERMINAL_RUN_STATUSES
-        or row["config_hash"] != candidate.config_hash
-        or row["parent_status"] == JobStatus.deleting.value
-    ):
-        return None
-    stored_snapshot = cast(str | None, row["run_config_yaml"])
-    if candidate.has_config_snapshot:
-        if stored_snapshot is None:
-            return None
-        return ("run", stored_snapshot)
-    if stored_snapshot is not None:
-        return None
-    return ("parent", cast(str, row["parent_config_yaml"]))
-
-
-def _compare_revealed_config(ciphertext: str, *, purpose: str, expected_yaml: str) -> bool:
-    return reveal_text(ciphertext, purpose=purpose) == expected_yaml
-
-
-async def _verify_terminal_webhook_config_async(
-    candidate: TerminalWebhookCandidate,
-    fetched: tuple[str, str] | None,
-) -> tuple[str, str, bool] | None:
-    """Decrypt and compare candidate config outside the write transaction."""
-
-    if fetched is None:
-        return None
-    source, ciphertext = fetched
-    if candidate.config_ciphertext and ciphertext == candidate.config_ciphertext:
-        return source, ciphertext, True
-    purpose = (
-        f"job_runs.config_yaml:{candidate.run_id}"
-        if source == "run"
-        else f"jobs.config_yaml:{candidate.job_id}"
-    )
-    if len(ciphertext) >= OFFLOAD_CRYPTO_THRESHOLD_CHARS:
-        matches = await asyncio.to_thread(
-            _compare_revealed_config,
-            ciphertext,
-            purpose=purpose,
-            expected_yaml=candidate.config_yaml,
-        )
-    else:
-        matches = _compare_revealed_config(
-            ciphertext,
-            purpose=purpose,
-            expected_yaml=candidate.config_yaml,
-        )
-    return source, ciphertext, matches
 
 
 class _JobMaintenanceMixin(_JobStoreBase):
@@ -505,7 +430,6 @@ class _JobMaintenanceMixin(_JobStoreBase):
                 ),
             )
             if await cursor.fetchone() is None:
-                await db.rollback()
                 return HistoryPruneResult(False)
             tombstones = await db.execute(
                 """DELETE FROM webhook_deliveries
@@ -542,14 +466,8 @@ class _JobMaintenanceMixin(_JobStoreBase):
                           job_runs.completed_at,
                           job_runs.record_count,
                           job_runs.error_count,
-                          job_runs.webhook_reconciliation_failed_at,
-                          jobs.project,
-                          jobs.name,
                           jobs.config_yaml AS parent_config_yaml,
-                          jobs.status AS parent_status,
-                          jobs.current_run_id,
                           webhook_deliveries.delivery_id AS existing_delivery_id,
-                          webhook_deliveries.status AS existing_delivery_status,
                           webhook_deliveries.scrubbed_at AS existing_delivery_scrubbed_at
                    FROM (
                        SELECT run_id FROM job_runs
@@ -614,17 +532,14 @@ class _JobMaintenanceMixin(_JobStoreBase):
         candidate: TerminalWebhookCandidate,
         webhook_delivery: WebhookDeliveryCreate | None,
     ) -> TerminalIntentReconcileResult:
-        async with self._read_db() as db:
-            fetched = await _fetch_terminal_webhook_config_row(db, candidate)
-        verified_config = await _verify_terminal_webhook_config_async(candidate, fetched)
         async with self._write_tx(immediate=True) as db:
             cursor = await db.execute(
                 """SELECT job_runs.status AS run_status,
                           job_runs.config_hash,
-                          job_runs.config_yaml AS run_config_yaml,
+                          COALESCE(job_runs.config_yaml, jobs.config_yaml)
+                              AS config_ciphertext,
                           jobs.status AS parent_status,
-                          jobs.current_run_id,
-                          jobs.config_yaml AS parent_config_yaml
+                          jobs.current_run_id
                    FROM job_runs
                    JOIN jobs ON jobs.job_id = job_runs.job_id
                    WHERE job_runs.job_id = ? AND job_runs.run_id = ?""",
@@ -637,37 +552,9 @@ class _JobMaintenanceMixin(_JobStoreBase):
                 or row["run_status"] not in TERMINAL_RUN_STATUSES
                 or row["config_hash"] != candidate.config_hash
                 or row["parent_status"] == JobStatus.deleting.value
+                # The config the delivery was built from; each encryption differs.
+                or row["config_ciphertext"] != candidate.config_ciphertext
             ):
-                await db.rollback()
-                return TerminalIntentReconcileResult(TerminalIntentAction.race_noop)
-
-            stored_snapshot = cast(str | None, row["run_config_yaml"])
-            if (stored_snapshot is not None) != candidate.has_config_snapshot:
-                config_matches = False
-            else:
-                source = "run" if stored_snapshot is not None else "parent"
-                current_ciphertext = (
-                    stored_snapshot
-                    if stored_snapshot is not None
-                    else cast(str, row["parent_config_yaml"])
-                )
-                purpose = (
-                    f"job_runs.config_yaml:{candidate.run_id}"
-                    if stored_snapshot is not None
-                    else f"jobs.config_yaml:{candidate.job_id}"
-                )
-                if verified_config is not None and verified_config[:2] == (
-                    source,
-                    current_ciphertext,
-                ):
-                    config_matches = verified_config[2]
-                else:
-                    config_matches = (
-                        bool(candidate.config_ciphertext)
-                        and current_ciphertext == candidate.config_ciphertext
-                    ) or reveal_text(current_ciphertext, purpose=purpose) == candidate.config_yaml
-            if not config_matches:
-                await db.rollback()
                 return TerminalIntentReconcileResult(TerminalIntentAction.race_noop)
 
             parent_converged = False
@@ -689,7 +576,6 @@ class _JobMaintenanceMixin(_JobStoreBase):
                     ),
                 )
                 if cursor.rowcount != 1:
-                    await db.rollback()
                     return TerminalIntentReconcileResult(TerminalIntentAction.race_noop)
                 parent_converged = True
 

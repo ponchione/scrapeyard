@@ -23,7 +23,6 @@ from scrapeyard.storage.cleanup import (
 )
 from scrapeyard.storage.types import (
     DeletionFinalizationAction,
-    DeletionFinalizationOutcome,
     DeletionReservationAction,
     DeletionReservationOutcome,
     HistoryPruneResult,
@@ -253,17 +252,11 @@ async def test_adhoc_history_cleanup_drains_error_batches_without_deleting_resul
     result_store, job_store, error_store = _history_cleanup_mocks()
     job_store.list_adhoc_jobs_for_retention.return_value = ["old-job"]
     job_store.reserve_job_deletion.side_effect = [
-        DeletionReservationOutcome(
-            DeletionReservationAction.created, "old-job", "run", JobStatus.complete, False
-        ),
-        DeletionReservationOutcome(
-            DeletionReservationAction.resumed, "old-job", "run", JobStatus.deleting, False
-        ),
+        DeletionReservationOutcome(DeletionReservationAction.created, "run", JobStatus.complete),
+        DeletionReservationOutcome(DeletionReservationAction.resumed, "run", JobStatus.deleting),
     ]
     error_store.delete_errors_for_job_batch.side_effect = [(25, True), (2, False)]
-    job_store.finalize_job_deletion.return_value = DeletionFinalizationOutcome(
-        DeletionFinalizationAction.deleted, "old-job"
-    )
+    job_store.finalize_job_deletion.return_value = DeletionFinalizationAction.deleted
     now = datetime(2026, 7, 14, 12, 0, tzinfo=timezone.utc)
 
     await run_cleanup(
@@ -288,17 +281,13 @@ async def test_adhoc_history_finalization_failure_retries_persisted_reservation(
     result_store, job_store, error_store = _history_cleanup_mocks()
     job_store.list_adhoc_jobs_for_retention.return_value = ["old-job"]
     job_store.reserve_job_deletion.side_effect = [
-        DeletionReservationOutcome(
-            DeletionReservationAction.created, "old-job", "run", JobStatus.complete, False
-        ),
-        DeletionReservationOutcome(
-            DeletionReservationAction.resumed, "old-job", "run", JobStatus.deleting, False
-        ),
+        DeletionReservationOutcome(DeletionReservationAction.created, "run", JobStatus.complete),
+        DeletionReservationOutcome(DeletionReservationAction.resumed, "run", JobStatus.deleting),
     ]
     error_store.delete_errors_for_job_batch.return_value = (0, False)
     job_store.finalize_job_deletion.side_effect = [
         RuntimeError("database unavailable"),
-        DeletionFinalizationOutcome(DeletionFinalizationAction.deleted, "old-job"),
+        DeletionFinalizationAction.deleted,
     ]
     cfg = _config(history_policy=_history_policy())
 

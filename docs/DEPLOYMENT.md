@@ -344,12 +344,13 @@ liveness port, attempts the challenge from its own network namespace, then
 verifies liveness again. A reachable challenge, a merely closed/unroutable
 helper, or helper death during attestation aborts lifespan startup. Export the
 operator proxy (and public proxy CIDR when needed), then run the wrapper as
-root:
+root. `sudo` drops every variable it is not told to keep, so name the
+credentials and keys too unless a root-owned `.env` file holds them:
 
 ```bash
 export SCRAPEYARD_PROXY_URL=https://scrape-proxy.example:8443
 export SCRAPEYARD_EGRESS_ALLOW_CIDRS=203.0.113.10/32
-sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS \
+sudo --preserve-env=SCRAPEYARD_PROXY_URL,SCRAPEYARD_EGRESS_ALLOW_CIDRS,SCRAPEYARD_API_CREDENTIALS,SCRAPEYARD_ENCRYPTION_KEYS,SCRAPEYARD_ENCRYPTION_ACTIVE_KEY_ID \
   security/deploy-secure-compose.sh
 ```
 
@@ -396,8 +397,9 @@ Two things follow from that chain having no exceptions:
 - An operator proxy cannot run on the Docker host itself.
   `SCRAPEYARD_EGRESS_ALLOW_CIDRS` opens only the forwarded policy.
 
-Nothing checks that the `INPUT` jump stays in place between deployments: the
-application's startup check tests forwarded traffic only. The jump is lost,
+Only the policy watch checks that the `INPUT` jump stays in place between
+deployments: the application's startup check tests forwarded traffic only. The
+jump is lost,
 until the policy is installed again, by `iptables -F`, `nft flush ruleset`
 (and so `systemctl restart nftables`, which also empties `DOCKER-USER`),
 `iptables-restore` without `-n` (as `netfilter-persistent` runs it), and
@@ -650,10 +652,10 @@ in isolation, then switch the deployment to the recovered volumes. Never try
 to downgrade by editing the migration ledger or restore over live writers.
 
 The artifact's fixture qualification does not qualify production proxy,
-capacity, ingress, monitoring or off-host backup installation. TD-22 remains
-open until candidate deployment, failed-candidate rejection and compatible
-rollback pass under the intended deployment controls without build-network
-access. Keep this operator evidence separately from automated fixture reports.
+capacity, ingress, monitoring or off-host backup installation. On a new host,
+candidate deployment, failed-candidate rejection and compatible rollback must
+each pass under the intended deployment controls without build-network access.
+Keep this operator evidence separately from automated fixture reports.
 
 ## Boot service and promotion
 
@@ -851,9 +853,8 @@ refusal. What it then does:
 - **Missing:** it installs the policy again with the same installer, checks
   once more, and leaves the application running. The journal gets a warning
   that names what was missing, and `/var/lib/scrapeyard/policy-restored.log`
-  gets a line with the time and the same text. Until an alert reads that
-  file (TD-20), it is the record that the policy was gone, for a minute or
-  so if the watch was running.
+  gets a line with the time and the same text. It is the record that the
+  policy was gone, for a minute or so if the watch was running.
 - **Missing, and it cannot be put back:** it stops the application, writes a
   `NOT PUT BACK` line to the same file, restarts `scrapeyard.service` and
   fails. The boot service installs the policy before it starts the
@@ -1171,8 +1172,9 @@ the promoted release (`scripts/qualification_backup.py`, described in
    stream compressed with zstd and encrypted with `age` to every recipient in
    `/etc/scrapeyard/backup-recipients`. The stream goes from `tar` straight
    into `age`. The unencrypted copy is removed as soon as it is packed.
-8. **Keeps the newest seven archives** on the host, hands the new one to
-   the upload hook if one is installed, and writes
+8. **Hands the new archive to the upload hook** if one is installed, then
+   keeps the newest seven archives on the host and the newest one of each of
+   the last seven UTC days, and writes
    `/var/lib/scrapeyard/backup-status.json`.
 
 The application is down from step 4 to step 6: the stop, the copy and the
@@ -1853,8 +1855,7 @@ idle application, so normally there are none.
 
 - **Off-host copies**, until an upload hook is installed and has been seen to
   work against the chosen store.
-- **Alerts.** Nothing tells the operator that a backup failed or that the
-  last one is old until monitoring reads the unit's state and
+- **Alerts**, until the host check is installed: it reads the unit's state and
   `completed_at` in the status file ([MONITORING.md](MONITORING.md)).
 - **The keyring and credentials**, which are kept by hand as described above.
 - **The store's own retention and access**, which are settings of the store.
@@ -1913,8 +1914,6 @@ Set limits to match host capacity:
 - `SCRAPEYARD_WEBHOOK_MAX_DELIVERY_AGE_SECONDS` (default `86400`, at most 30 days)
 - `SCRAPEYARD_WEBHOOK_DISPATCH_CONCURRENCY` (default `4`)
 - `SCRAPEYARD_WEBHOOK_DISPATCH_BATCH_SIZE` (default `100`, and no smaller than concurrency)
-- `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_MAX_SIZE` (default `64`)
-- `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_IDLE_TTL_SECONDS` (default `300`)
 - `SCRAPEYARD_WEBHOOK_DELIVERED_RETENTION_DAYS` (default `7`)
 - `SCRAPEYARD_WEBHOOK_FAILED_RETENTION_DAYS` (default `30`)
 - `SCRAPEYARD_IDEMPOTENCY_KEY_MAX_BYTES` (default `128`)
@@ -1940,10 +1939,11 @@ Set limits to match host capacity:
 Queued delivery replacement and running execution recovery use independent
 clocks. `SCRAPEYARD_WORKERS_QUEUED_CLAIM_TIMEOUT_SECONDS` applies only while a
 delivery has not been claimed. Once a worker atomically claims a run, its
-persisted `heartbeat_at` is authoritative and the scheduler may recover it only
-after `SCRAPEYARD_WORKERS_RUNNING_HEARTBEAT_TIMEOUT_SECONDS` without a
-successful refresh. The heartbeat interval must be no more than one third of
-the running timeout.
+persisted `heartbeat_at` is authoritative and periodic reconciliation may
+recover it only after `SCRAPEYARD_WORKERS_RUNNING_HEARTBEAT_TIMEOUT_SECONDS`
+without a successful refresh. A restart does not wait for that timeout: startup
+fails every run the previous process left running. The heartbeat interval must
+be no more than one third of the running timeout.
 
 ### Scheduled-job lifecycle and timezones
 
@@ -2289,9 +2289,9 @@ of names plus lookahead in memory. Empty and malformed parents also consume the
 filesystem page budget, so they cannot prevent progress to later runs. Selecting
 a page still enumerates the parent directory's names, with cooperative deadline
 checks; allow enough cleanup time for that enumeration on very large directories.
-Destructive reconciliation opportunistically removes empty job/project parents
-with non-following `rmdir` calls, including parents left by retention. Nonempty
-or racing parents remain for a later pass; the results root is never removed.
+Retention, result deletion and destructive reconciliation remove job/project
+parents they leave empty, with non-following `rmdir` calls. Nonempty or racing
+parents remain for a later destructive reconciliation; the results root is never removed.
 These empty-parent removals do not count as removed run artifacts.
 
 An unreferenced directory is eligible only when the run directory and every
@@ -2399,8 +2399,9 @@ but before the request starts can conservatively consume an attempt.
 Delivery age comes only from persisted `created_at`, never process uptime. The
 deadline is `created_at + SCRAPEYARD_WEBHOOK_MAX_DELIVERY_AGE_SECONDS`; the
 exact boundary is closed, so `now >= deadline` becomes `age_exhausted` without
-another request. Age is checked by the coordinator, immediately before attempt
-reservation, after a retryable response, and before saving the next retry.
+another request. Age is checked immediately before attempt reservation, after a
+retryable response, and before saving the next retry. If an operator lowers
+either limit, a row already waiting for a retry fails at its next due time.
 A request that started below the boundary may still record its success or
 permanent response after the boundary, but it cannot schedule another retry.
 A next retry time at or beyond the deadline fails immediately with
@@ -2417,17 +2418,14 @@ exception strings.
 
 Each attempt resolves and validates the destination once, pins the socket URL
 to that public address, and retains the logical hostname for `Host` and TLS
-SNI. HTTP connection pools are isolated by that logical hostname, so hosts
+SNI. Each attempt opens its own connection and closes it afterwards, so hosts
 sharing one address can never reuse each other's authenticated TLS session.
 Resolver availability failures are retryable transport failures; a concrete
 private or otherwise non-public address remains a permanent safety rejection.
-Response handling streams the status and headers, then reads at most 64 KiB of
-the unused body, undecoded and discarded, so the connection can be reused; a
-longer body closes the connection. Destination-controlled response content is
-never buffered. The webhook `timeout` bounds each connect, write and read, and
-also the whole exchange: a receiver that trickles bytes fails the attempt as a
-retryable transport timeout. A status that arrived in time keeps its outcome
-even if the body is still arriving at the deadline.
+Response handling reads the status and headers, then closes the connection
+without reading the body. The webhook `timeout` bounds each connect, write and
+read, and also the whole exchange up to the end of the headers: a receiver that
+trickles bytes fails the attempt as a retryable transport timeout.
 
 For 429 and 503 only, `Retry-After` accepts either non-negative integer delta
 seconds (ASCII digits) or a future timezone-aware HTTP date. Malformed, negative, past, or
@@ -2439,7 +2437,7 @@ Raw `Retry-After` data is not logged.
 The dispatcher owns one coordinator task, exactly
 `SCRAPEYARD_WEBHOOK_DISPATCH_CONCURRENCY` worker tasks, and a queue bounded by
 `SCRAPEYARD_WEBHOOK_DISPATCH_BATCH_SIZE`. The coordinator queries only bounded
-due/exhausted batches and the next pending due/age time. A future row owns no
+due batches and the next pending due time. A future row owns no
 sleeping task. Thus asyncio task count is `concurrency + 1`, independent of
 outbox size, and simultaneous HTTP calls cannot exceed concurrency. A local
 scheduled-ID set and the durable attempt compare-and-set prevent two workers
@@ -2516,7 +2514,7 @@ the run plus its scrubbed tombstones. API `run_count` is a lifetime counter and
 compaction therefore does not change either value or require a full-history
 aggregation for `GET /jobs`.
 
-At startup Scrapeyard first repairs stale running state, then scans terminal
+At startup Scrapeyard first fails interrupted runs, then scans terminal
 runs in deterministic retry/completion/job/run order. Every accepted run owns
 an encrypted immutable `job_runs.config_yaml` snapshot whose SHA-256 must match
 the run's persisted configuration hash; webhook applicability is parsed from
@@ -2527,12 +2525,13 @@ a still-current parent left as `running`, and inserts a missing deterministic
 intent. A config parse or hash mismatch fails closed rather than silently
 guessing, but the candidate receives a durable retry timestamp and processing
 continues through the batch. Untouched candidates sort ahead on the next
-bounded pass, so one damaged row cannot indefinitely block later repair.
-Repaired rows
+bounded pass, so one damaged row cannot indefinitely block later repair. Nor
+does it stop startup: the service starts, retries the row on each periodic
+pass, and reports not ready while those passes fail. Repaired rows
 are committed before webhook dispatcher startup reads and schedules pending
 deliveries. Redis then connects, stale queued deliveries are reconciled, and
-only then does APScheduler start. Scheduler-triggered stale-running recovery
-also invokes terminal-intent repair before replacing the run.
+only then does APScheduler start. A trigger never replaces an active run; the
+two reconciliation loops free a stalled one, and the next trigger then runs.
 
 Result data has unavoidable cross-system boundaries. `results.json` is written
 on the filesystem before `results_meta.db` commits, and both precede the
@@ -2572,25 +2571,20 @@ kills, volume inode exhaustion, and host/network policy outside the process.
 
 ## Preflight Checks
 
-Run these before promoting a new deployment:
+Run these before promoting a new deployment. Production publishes no host port,
+so from the host use the application's fixed bridge address. If
+`SCRAPEYARD_ALLOWED_HOSTS` is set, it must include that address:
 
 ```bash
-curl -fsS http://127.0.0.1:8420/health
-```
-
-For deployments where Eyebox reaches Scrapeyard through the Docker host
-gateway, verify the same path from a container:
-
-```bash
-docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl \
-  -fsS http://host.docker.internal:8420/health
+SCRAPEYARD=http://172.30.0.250:8420
+curl -fsS "$SCRAPEYARD/health"
 ```
 
 Unauthenticated protected requests should fail when `SCRAPEYARD_API_CREDENTIALS` is
 set:
 
 ```bash
-curl -i http://127.0.0.1:8420/jobs
+curl -i "$SCRAPEYARD/jobs"
 ```
 
 Authenticated requests should work from Eyebox's network path:
@@ -2598,7 +2592,7 @@ Authenticated requests should work from Eyebox's network path:
 ```bash
 curl -fsS \
   -H "X-API-Key: $SCRAPEYARD_API_KEY" \
-  http://127.0.0.1:8420/jobs
+  "$SCRAPEYARD/jobs"
 ```
 
 Detailed monitoring requires its own least-privilege credential:
@@ -2606,7 +2600,7 @@ Detailed monitoring requires its own least-privilege credential:
 ```bash
 curl -fsS \
   -H "X-API-Key: $SCRAPEYARD_MONITOR_API_KEY" \
-  http://127.0.0.1:8420/health/ready
+  "$SCRAPEYARD/health/ready"
 ```
 
 Private target URLs should be rejected by config validation:
@@ -2625,7 +2619,7 @@ curl -i \
   -H "X-API-Key: $SCRAPEYARD_API_KEY" \
   -H "Content-Type: application/x-yaml" \
   --data-binary @/tmp/private-target.yaml \
-  http://127.0.0.1:8420/scrape
+  "$SCRAPEYARD/scrape"
 ```
 
 The expected response is `422` with an unsafe URL validation error.

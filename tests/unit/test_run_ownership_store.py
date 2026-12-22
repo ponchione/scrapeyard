@@ -168,8 +168,9 @@ async def test_stale_recovery_is_conditional_and_idempotent(
     cutoff = NOW + timedelta(minutes=10)
     recovered_at = NOW + timedelta(minutes=11)
 
-    assert await store.recover_stale_run("job-1", "run-1", cutoff, recovered_at)
-    assert not await store.recover_stale_run("job-1", "run-1", cutoff, recovered_at)
+    [recovery] = await store.recover_stale_running_jobs(cutoff, recovered_at)
+    assert recovery.action == "failed_stale_heartbeat"
+    assert await store.recover_stale_running_jobs(cutoff, recovered_at) == []
 
     job = await store.get_job("job-1")
     run = await store.get_job_run("job-1", "run-1")
@@ -185,14 +186,12 @@ async def test_fresh_heartbeat_prevents_recovery(store: SQLiteJobStore) -> None:
     fresh_at = NOW + timedelta(minutes=9)
     await store.heartbeat_run("job-1", "run-1", fresh_at)
 
-    recovered = await store.recover_stale_run(
-        "job-1",
-        "run-1",
+    recovered = await store.recover_stale_running_jobs(
         NOW + timedelta(minutes=8),
         NOW + timedelta(minutes=10),
     )
 
-    assert recovered is False
+    assert recovered == []
     assert (await store.get_job("job-1")).status == JobStatus.running
 
 
@@ -226,9 +225,7 @@ async def test_heartbeat_and_recovery_race_has_one_consistent_winner(
     fresh_at = NOW + timedelta(minutes=9)
 
     results = await asyncio.gather(
-        store.recover_stale_run(
-            "job-1",
-            "run-1",
+        store.recover_stale_running_jobs(
             NOW + timedelta(minutes=8),
             NOW + timedelta(minutes=10),
         ),
@@ -239,11 +236,11 @@ async def test_heartbeat_and_recovery_race_has_one_consistent_winner(
     job = await store.get_job("job-1")
     run = await store.get_job_run("job-1", "run-1")
     assert run is not None
-    if results[0] is True:
+    if results[0]:
         assert isinstance(results[1], RunOwnershipError)
         assert job.status == run.status == JobStatus.failed
     else:
-        assert results == [False, None]
+        assert results == [[], None]
         assert job.status == run.status == JobStatus.running
         assert run.heartbeat_at == fresh_at
 
@@ -289,9 +286,7 @@ async def test_recovery_and_finalization_race_has_one_terminal_winner(
     await _claim(store)
 
     results = await asyncio.gather(
-        store.recover_stale_run(
-            "job-1",
-            "run-1",
+        store.recover_stale_running_jobs(
             NOW + timedelta(seconds=1),
             NOW + timedelta(seconds=10),
         ),
@@ -310,9 +305,9 @@ async def test_recovery_and_finalization_race_has_one_terminal_winner(
     job = await store.get_job("job-1")
     run = await store.get_job_run("job-1", "run-1")
     assert run is not None
-    if results[0] is True:
+    if results[0]:
         assert isinstance(results[1], RunOwnershipError)
         assert job.status == run.status == JobStatus.failed
     else:
-        assert results == [False, None]
+        assert results == [[], None]
         assert job.status == run.status == JobStatus.complete

@@ -35,14 +35,8 @@ _OLD_TERMINAL_CANDIDATES = """SELECT job_runs.job_id,
        job_runs.completed_at,
        job_runs.record_count,
        job_runs.error_count,
-       job_runs.webhook_reconciliation_failed_at,
-       jobs.project,
-       jobs.name,
        jobs.config_yaml AS parent_config_yaml,
-       jobs.status AS parent_status,
-       jobs.current_run_id,
        webhook_deliveries.delivery_id AS existing_delivery_id,
-       webhook_deliveries.status AS existing_delivery_status,
        webhook_deliveries.scrubbed_at AS existing_delivery_scrubbed_at
 FROM job_runs
 JOIN jobs ON jobs.job_id = job_runs.job_id
@@ -83,8 +77,7 @@ _OLD_STALE_QUEUED = """SELECT jobs.job_id, jobs.current_run_id,
        jobs.current_trigger,
        jobs.config_yaml AS parent_config_yaml,
        queued_run_snapshots.config_yaml AS queued_config_yaml,
-       jobs.updated_at, jobs.schedule_cron,
-       jobs.schedule_enabled
+       jobs.updated_at, jobs.schedule_cron
 FROM jobs
 LEFT JOIN queued_run_snapshots
   ON queued_run_snapshots.job_id = jobs.job_id
@@ -156,7 +149,8 @@ AND NOT EXISTS (
 )
 """
 
-_OLD_STALE_RUNNING = """SELECT jobs.job_id, jobs.current_run_id
+_OLD_STALE_RUNNING = """SELECT jobs.job_id, jobs.current_run_id,
+       job_runs.status AS run_status, job_runs.heartbeat_at
 FROM jobs
 LEFT JOIN job_runs
   ON job_runs.job_id = jobs.job_id
@@ -300,7 +294,7 @@ async def test_terminal_candidates_use_partial_indexes_and_keep_results(statemen
         ]
         assert [row[:2] for row in new_rows] == expected[:limit]
         if limit is None:
-            assert new_rows[2][16] == "d-early"
+            assert new_rows[2][11] == "d-early"
 
         plan = await _plan("jobs.db", sql, params)
         assert any(
@@ -376,11 +370,11 @@ async def test_stale_running_recovery_uses_indexes_and_keeps_results(statements,
     ])
     recovered: list[tuple[str, str | None]] = []
 
-    async def record_recovery(_db, *, job_id, expected_run_id, **_kwargs):
-        recovered.append((job_id, expected_run_id))
+    async def record_recovery(_db, row, _recovered_at):
+        recovered.append((row["job_id"], row["current_run_id"]))
         return None
 
-    monkeypatch.setattr(job_recovery_module, "_recover_current_run", record_recovery)
+    monkeypatch.setattr(job_recovery_module, "_recover_running_job", record_recovery)
     expected = [
         ("missing-run", "m-run"),
         ("stale-tie", "st-run"),
@@ -401,7 +395,7 @@ async def test_stale_running_recovery_uses_indexes_and_keeps_results(statements,
 
         new_rows = await _rows("jobs.db", sql, params)
         assert new_rows == await _rows("jobs.db", old_sql, params)
-        assert new_rows == expected[:limit]
+        assert [row[:2] for row in new_rows] == expected[:limit]
         assert recovered == expected[:limit]
 
         plan = await _plan("jobs.db", sql, params)

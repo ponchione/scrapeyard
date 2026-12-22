@@ -23,11 +23,11 @@ def build_run_paths(
     settings: ServiceSettings,
     project: str,
     job_name: str,
-    run_id: str | None,
+    run_id: str,
 ) -> tuple[str, str | None]:
     adaptive_dir = str(safe_join(settings.adaptive_dir, project))
     browser_debug_enabled = bool(getattr(settings, "browser_debug_enabled", False))
-    run_artifacts_dir = None if run_id is None or not browser_debug_enabled else str(
+    run_artifacts_dir = None if not browser_debug_enabled else str(
         safe_join(settings.storage_results_dir, project, job_name, run_id) / "artifacts"
     )
     return adaptive_dir, run_artifacts_dir
@@ -36,7 +36,7 @@ def build_run_paths(
 async def save_run_result(
     *,
     job_id: str,
-    run_id: str | None,
+    run_id: str,
     config_hash: str,
     result_store: ResultStore,
     output_data: dict[str, Any],
@@ -83,7 +83,7 @@ async def dispatch_webhook(
 
 async def handle_crash(
     job_id: str,
-    run_id: str | None,
+    run_id: str,
     job_store: JobStore,
     *,
     failed_at: datetime | None = None,
@@ -92,12 +92,6 @@ async def handle_crash(
     webhook_delivery: WebhookDeliveryCreate | None = None,
 ) -> bool:
     """Best-effort crash recovery guarded by the expected active run."""
-    if run_id is None:
-        logger.warning(
-            "Cannot conditionally fail delivery without run ownership job_id=%s",
-            job_id,
-        )
-        return False
     try:
         await job_store.fail_owned_run(
             job_id,

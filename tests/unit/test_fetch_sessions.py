@@ -197,7 +197,6 @@ def _mock_browser_session(
     context.unroute = AsyncMock(side_effect=unroute_side_effect)
     context.set_offline = AsyncMock(side_effect=offline_side_effect)
     context.new_page = AsyncMock(return_value=page)
-    context.cookies = AsyncMock(return_value=[])
     session = BrowserSession(PlayWrightFetcher)
     session._context = context
     stop_driver = AsyncMock()
@@ -429,11 +428,10 @@ async def test_page_close_still_raises_when_the_page_cannot_close() -> None:
         status=200,
         status_text="OK",
         headers={"content-type": "text/html"},
-        all_headers=AsyncMock(return_value={"content-type": "text/html"}),
         request=MagicMock(
             resource_type="document",
             is_navigation_request=MagicMock(return_value=True),
-            all_headers=AsyncMock(return_value={}),
+            headers={},
         ),
     )
     page.goto = AsyncMock(return_value=nav_response)

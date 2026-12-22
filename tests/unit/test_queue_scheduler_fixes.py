@@ -30,7 +30,7 @@ from scrapeyard.engine.browser_pool import BrowserPool
 from scrapeyard.engine.rate_limiter import LocalDomainRateLimiter
 from scrapeyard.engine.resilience import CircuitBreaker
 from scrapeyard.engine.scraper import TargetResult, TargetStatus
-from scrapeyard.models.job import ActionTaken, ErrorType, Job, JobRun, JobStatus
+from scrapeyard.models.job import ActionTaken, ErrorType, JobRun, JobStatus
 from scrapeyard.queue import worker as worker_module
 from scrapeyard.queue.browser_limiter import BrowserExecutionLimiter
 from scrapeyard.queue.cancellation import QueueCancellationOutcome
@@ -49,7 +49,6 @@ from scrapeyard.queue.worker import scrape_task
 from scrapeyard.queue.worker_context import PersistedJobResult
 from scrapeyard.queue.worker_output import format_output, materialize_output_artifact
 from scrapeyard.queue.worker_recovery import RunRecovery, handle_worker_cancellation
-from scrapeyard.scheduler.cron import SchedulerService
 from scrapeyard.storage.types import (
     SaveResultMeta,
     TerminalIntentAction,
@@ -76,135 +75,9 @@ target:
 """
 
 
-def _scheduled_job(
-    *,
-    status: JobStatus = JobStatus.running,
-    run_id: str | None = "run-stale",
-    schedule_enabled: bool = True,
-) -> Job:
-    return Job(
-        job_id="job-1",
-        project="test",
-        name="scheduled-job",
-        status=status,
-        config_yaml=CONFIG_YAML,
-        updated_at=NOW,
-        schedule_cron="*/5 * * * *",
-        schedule_enabled=schedule_enabled,
-        current_run_id=run_id,
-        current_trigger="scheduled" if run_id is not None else None,
-    )
-
-
-def _stale_run(run_id: str = "run-stale") -> JobRun:
-    return JobRun(
-        run_id=run_id,
-        job_id="job-1",
-        status=JobStatus.running,
-        trigger="scheduled",
-        config_hash="hash",
-        started_at=NOW - timedelta(minutes=30),
-        heartbeat_at=NOW - timedelta(seconds=601),
-    )
-
-
 # ---------------------------------------------------------------------------
 # BUG-1, BUG-2, PERF-6, PERF-7: Scheduler & Reconciliation
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("post_recovery", "expect_removed"),
-    [
-        ("deleted", True),
-        (JobStatus.cancelled, True),
-        (JobStatus.deleting, True),
-        ("disabled", False),
-        (JobStatus.queued, False),
-        (JobStatus.running, False),
-    ],
-)
-async def test_scheduler_post_stale_recovery_rechecks_lifecycle_and_active_state(
-    post_recovery: str | JobStatus,
-    expect_removed: bool,
-) -> None:
-    job_store = AsyncMock()
-    stale = _scheduled_job(status=JobStatus.running, run_id="run-stale")
-    if post_recovery == "deleted":
-        job_store.get_job.side_effect = [stale, KeyError("job-1")]
-    elif post_recovery == "disabled":
-        job_store.get_job.side_effect = [
-            stale,
-            _scheduled_job(status=JobStatus.failed, run_id="run-stale", schedule_enabled=False),
-        ]
-    else:
-        assert isinstance(post_recovery, JobStatus)
-        job_store.get_job.side_effect = [
-            stale,
-            _scheduled_job(status=post_recovery, run_id="run-other"),
-        ]
-    job_store.get_job_run.return_value = _stale_run()
-    job_store.recover_stale_run.return_value = True
-    pool = MagicMock(enqueue=AsyncMock())
-    svc = SchedulerService(worker_pool=pool, job_store=job_store, jitter_max_seconds=0)
-    svc.register_job("job-1", "*/5 * * * *")
-
-    with patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW):
-        result = await svc._trigger_job("job-1")
-
-    assert result is None
-    job_store.queue_run.assert_not_awaited()
-    pool.enqueue.assert_not_awaited()
-    if expect_removed:
-        assert svc._scheduler.get_job("job-1") is None
-    else:
-        assert svc._scheduler.get_job("job-1") is not None
-
-
-@pytest.mark.asyncio
-async def test_scheduler_contains_terminal_reconciliation_error_and_notifies_repaired() -> None:
-    job_store = AsyncMock()
-    stale = _scheduled_job(status=JobStatus.running, run_id="run-stale")
-    recovered = _scheduled_job(status=JobStatus.failed, run_id="run-stale")
-    job_store.get_job.side_effect = [stale, recovered]
-    job_store.get_job_run.return_value = _stale_run()
-    job_store.recover_stale_run.return_value = True
-    job_store.queue_run.return_value = True
-    pool = MagicMock(enqueue=AsyncMock())
-    result_store = AsyncMock()
-    notifier = AsyncMock()
-    svc = SchedulerService(
-        worker_pool=pool,
-        job_store=job_store,
-        result_store=result_store,
-        webhook_notifier=notifier,
-        reconcile_batch_size=25,
-        jitter_max_seconds=0,
-    )
-    partial_error = TerminalIntentReconciliationError(
-        "unrelated broken candidate",
-        summary=TerminalIntentReconciliationSummary(inspected=2, repaired=1),
-    )
-
-    with (
-        patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW),
-        patch("scrapeyard.scheduler.cron.generate_run_id", return_value="run-healthy"),
-        patch(
-            "scrapeyard.scheduler.cron.reconcile_terminal_webhook_intents",
-            new=AsyncMock(side_effect=partial_error),
-        ) as reconcile_mock,
-    ):
-        outcome = await svc._trigger_job("job-1")
-
-    assert outcome is not None and outcome[0] == "run-healthy"
-    reconcile_mock.assert_awaited_once_with(
-        job_store=job_store,
-        result_store=result_store,
-        batch_size=25,
-    )
-    notifier.notify.assert_awaited_once_with()
-    pool.enqueue.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -246,7 +119,6 @@ async def test_terminal_reconciliation_attaches_summary_and_skips_load_config_wi
         status=JobStatus.complete,
         config_yaml=no_webhook_yaml,
         config_hash=hashlib.sha256(no_webhook_yaml.encode()).hexdigest(),
-        has_config_snapshot=True,
         started_at=NOW,
         heartbeat_at=NOW,
         completed_at=NOW,
@@ -262,7 +134,6 @@ async def test_terminal_reconciliation_attaches_summary_and_skips_load_config_wi
         status=JobStatus.complete,
         config_yaml=broken_yaml,
         config_hash=hashlib.sha256(broken_yaml.encode()).hexdigest(),
-        has_config_snapshot=True,
         started_at=NOW,
         heartbeat_at=NOW,
         completed_at=NOW,
@@ -301,28 +172,6 @@ async def test_terminal_reconciliation_attaches_summary_and_skips_load_config_wi
     assert called_with == [broken_yaml]
     assert exc_info.value.summary.inspected == 2
     assert exc_info.value.summary.not_required == 1
-
-
-@pytest.mark.asyncio
-async def test_manual_trigger_avoids_duplicate_active_run_query() -> None:
-    job_store = AsyncMock()
-    stale = _scheduled_job(status=JobStatus.running, run_id="run-stale")
-    recovered = _scheduled_job(status=JobStatus.failed, run_id="run-stale")
-    job_store.get_job.side_effect = [stale, recovered]
-    job_store.get_job_run.return_value = _stale_run()
-    job_store.recover_stale_run.return_value = True
-    job_store.queue_run.return_value = True
-    pool = MagicMock(enqueue=AsyncMock())
-    svc = SchedulerService(worker_pool=pool, job_store=job_store, jitter_max_seconds=0)
-
-    with (
-        patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW),
-        patch("scrapeyard.scheduler.cron.generate_run_id", return_value="run-manual"),
-    ):
-        run_id, _ = await svc.trigger_job_now("job-1")
-
-    assert run_id == "run-manual"
-    job_store.get_job_run.assert_awaited_once_with("job-1", "run-stale")
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +411,7 @@ async def test_pool_start_closes_redis_when_cancelled_during_abandoned_release(m
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
     )
     entered = asyncio.Event()
     closed = asyncio.Event()
@@ -597,6 +447,7 @@ async def test_pool_stop_cancels_runner_without_main_task_and_handles_late_tasks
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
     )
     late_task_holder: list[asyncio.Task[None]] = []
 
@@ -645,6 +496,7 @@ async def test_priority_worker_respects_allow_pick_jobs_during_poll_and_start_jo
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
     )
 
     def _discard_task(coro, *_args, **_kwargs):
@@ -703,6 +555,7 @@ async def test_cancel_run_handles_in_progress_without_queue_and_consumes_cancell
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
         cancellation_grace_seconds=1.0,
     )
     # In-progress with queue_name=None (all queue zscores are None).

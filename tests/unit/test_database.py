@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import shutil
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 
 import aiosqlite
@@ -19,7 +18,6 @@ from scrapeyard.storage.database import (
     init_db,
 )
 from scrapeyard.storage.job_store import SQLiteJobStore
-from scrapeyard.storage.secret_envelope import migrate_persisted_secrets
 
 _SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
 
@@ -592,154 +590,6 @@ async def test_db_transaction_accepts_explicit_early_rollback(tmp_path):
         cursor = await db.execute("SELECT COUNT(*) FROM values_table")
         assert (await cursor.fetchone())[0] == 0
         assert not db.in_transaction
-
-
-async def test_init_db_upgrades_existing_job_runs_heartbeat_idempotently(tmp_path):
-    db_dir = tmp_path / "db"
-    db_dir.mkdir()
-    async with aiosqlite.connect(db_dir / "jobs.db") as db:
-        await db.executescript(
-            """CREATE TABLE jobs (
-                   job_id TEXT PRIMARY KEY,
-                   project TEXT NOT NULL,
-                   name TEXT NOT NULL,
-                   status TEXT NOT NULL DEFAULT 'queued',
-                   config_yaml TEXT NOT NULL,
-                   created_at TEXT NOT NULL,
-                   updated_at TEXT,
-                   schedule_cron TEXT,
-                   schedule_enabled INTEGER NOT NULL DEFAULT 1,
-                   current_run_id TEXT,
-                   UNIQUE (project, name)
-               );
-               CREATE TABLE job_runs (
-                   run_id TEXT PRIMARY KEY,
-                   job_id TEXT NOT NULL,
-                   status TEXT NOT NULL DEFAULT 'running',
-                   trigger TEXT NOT NULL,
-                   config_hash TEXT NOT NULL,
-                   started_at TEXT NOT NULL,
-                   completed_at TEXT,
-                   record_count INTEGER,
-                   error_count INTEGER NOT NULL DEFAULT 0
-               );
-               INSERT INTO job_runs
-                   (run_id, job_id, status, trigger, config_hash, started_at)
-               VALUES
-                   ('old-run', 'old-job', 'running', 'adhoc', 'hash',
-                    '2026-07-10T12:00:00+00:00');
-               INSERT INTO jobs
-                   (job_id, project, name, status, config_yaml, created_at,
-                    updated_at, schedule_cron, schedule_enabled, current_run_id)
-               VALUES
-                   ('old-job', 'legacy', 'adhoc', 'running', '{}',
-                    '2026-07-10T12:00:00+00:00',
-                    '2026-07-10T12:00:00+00:00', NULL, 1, 'old-run'),
-                   ('old-scheduled-job', 'legacy', 'scheduled', 'queued', '{}',
-                    '2026-07-10T12:00:00+00:00',
-                    '2026-07-10T12:00:00+00:00', '*/5 * * * *', 1,
-                    'old-scheduled-run');"""
-        )
-        await db.commit()
-
-    await init_db(str(db_dir))
-    await init_db(str(db_dir))
-    await migrate_persisted_secrets()
-
-    async with get_db("jobs.db") as db:
-        cursor = await db.execute("PRAGMA table_info(jobs)")
-        job_columns = [row[1] for row in await cursor.fetchall()]
-        cursor = await db.execute("PRAGMA table_info(job_runs)")
-        columns = [row[1] for row in await cursor.fetchall()]
-        cursor = await db.execute("SELECT heartbeat_at FROM job_runs WHERE run_id = 'old-run'")
-        row = await cursor.fetchone()
-        cursor = await db.execute(
-            "SELECT job_id, current_trigger FROM jobs ORDER BY job_id"
-        )
-        trigger_rows = [tuple(item) for item in await cursor.fetchall()]
-
-    assert columns.count("heartbeat_at") == 1
-    assert job_columns.count("deletion_requested_at") == 1
-    assert job_columns.count("delete_results_on_delete") == 1
-    assert job_columns.count("current_trigger") == 1
-    assert row is not None
-    assert row["heartbeat_at"] == "2026-07-10T12:00:00+00:00"
-    assert trigger_rows == [
-        ("old-job", "adhoc"),
-        ("old-scheduled-job", None),
-    ]
-
-    store = SQLiteJobStore()
-    assert await store.claim_run(
-        "old-scheduled-run",
-        "old-scheduled-job",
-        "manual",
-        hashlib.sha256(b"{}").hexdigest(),
-        datetime(2026, 7, 10, 12, 1, tzinfo=timezone.utc),
-    )
-    claimed = await store.get_job("old-scheduled-job")
-    run = await store.get_job_run("old-scheduled-job", "old-scheduled-run")
-    assert claimed.current_trigger == "manual"
-    assert run is not None
-    assert run.trigger == "manual"
-
-
-async def test_init_db_upgrades_existing_webhook_outbox_item06_columns(tmp_path):
-    db_dir = tmp_path / "db"
-    db_dir.mkdir()
-    async with aiosqlite.connect(db_dir / "jobs.db") as db:
-        await db.executescript(
-            """CREATE TABLE webhook_deliveries (
-                   delivery_id TEXT PRIMARY KEY,
-                   job_id TEXT NOT NULL,
-                   run_id TEXT,
-                   event TEXT NOT NULL,
-                   url TEXT NOT NULL,
-                   headers_json TEXT NOT NULL DEFAULT '{}',
-                   timeout_seconds REAL NOT NULL DEFAULT 10,
-                   payload_json TEXT NOT NULL,
-                   status TEXT NOT NULL DEFAULT 'pending',
-                   attempts INTEGER NOT NULL DEFAULT 0,
-                   next_attempt_at TEXT NOT NULL,
-                   last_attempt_at TEXT,
-                   delivered_at TEXT,
-                   last_error TEXT,
-                   created_at TEXT NOT NULL,
-                   updated_at TEXT NOT NULL
-               );
-               INSERT INTO webhook_deliveries
-                   (delivery_id, job_id, run_id, event, url, payload_json,
-                    status, attempts, next_attempt_at, last_attempt_at,
-                    last_error, created_at, updated_at)
-               VALUES
-                   ('legacy-failed', 'job-1', 'run-1', 'job.failed',
-                    'https://hooks.example.com', '{}', 'failed', 1,
-                    '2026-07-10T12:00:00+00:00',
-                    '2026-07-10T12:00:01+00:00', 'HTTP 400',
-                    '2026-07-10T12:00:00+00:00',
-                    '2026-07-10T12:00:01+00:00');"""
-        )
-        await db.commit()
-
-    await init_db(str(db_dir))
-    await init_db(str(db_dir))
-
-    async with get_db("jobs.db") as db:
-        cursor = await db.execute("PRAGMA table_info(webhook_deliveries)")
-        columns = [row[1] for row in await cursor.fetchall()]
-        cursor = await db.execute(
-            """SELECT failed_at, failure_reason, scrubbed_at
-               FROM webhook_deliveries WHERE delivery_id = 'legacy-failed'"""
-        )
-        row = await cursor.fetchone()
-
-    assert columns.count("failed_at") == 1
-    assert columns.count("failure_reason") == 1
-    assert columns.count("scrubbed_at") == 1
-    assert row is not None
-    assert row["failed_at"] == "2026-07-10T12:00:01+00:00"
-    assert row["failure_reason"] == "non_retryable_failure"
-    assert row["scrubbed_at"] is None
 
 
 async def test_init_db_deduplicates_result_meta_before_unique_index(tmp_path):

@@ -57,17 +57,19 @@ async def test_enqueue_delivery_and_list_pending(outbox_store):
 
 
 async def test_mark_delivered_records_success_and_attempt_count(outbox_store):
+    attempted_at = NOW + timedelta(seconds=1)
     delivered_at = NOW + timedelta(seconds=3)
     await seed_webhook_delivery(_delivery(), now=NOW)
+    await outbox_store.begin_attempt("delivery-1", expected_attempts=0, attempted_at=attempted_at)
 
-    await outbox_store.mark_delivered("delivery-1", delivered_at=delivered_at, attempts=2)
+    await outbox_store.mark_delivered("delivery-1", delivered_at=delivered_at, expected_attempts=1)
 
     delivery = await fetch_webhook_delivery("delivery-1")
     assert delivery is not None
     assert delivery.status is WebhookDeliveryStatus.delivered
-    assert delivery.attempts == 2
+    assert delivery.attempts == 1
     assert delivery.delivered_at == delivered_at
-    assert delivery.last_attempt_at == delivered_at
+    assert delivery.last_attempt_at == attempted_at
     assert delivery.last_error is None
 
 
@@ -75,13 +77,14 @@ async def test_mark_retryable_failure_keeps_delivery_pending_with_backoff(outbox
     attempted_at = NOW + timedelta(seconds=1)
     next_attempt_at = NOW + timedelta(minutes=1)
     await seed_webhook_delivery(_delivery(), now=NOW)
+    await outbox_store.begin_attempt("delivery-1", expected_attempts=0, attempted_at=attempted_at)
 
     await outbox_store.mark_retryable_failure(
         "delivery-1",
         attempted_at=attempted_at,
         next_attempt_at=next_attempt_at,
         last_error="timeout",
-        attempts=1,
+        expected_attempts=1,
     )
 
     delivery = await fetch_webhook_delivery("delivery-1")
@@ -101,14 +104,13 @@ async def test_mark_failed_is_inspectable_and_not_due(outbox_store):
         "delivery-1",
         failed_at=NOW + timedelta(seconds=1),
         reason=WebhookFailureReason.non_retryable_failure,
+        expected_attempts=0,
         last_error="HTTP 404",
-        attempts=1,
     )
 
     delivery = await fetch_webhook_delivery("delivery-1")
     assert delivery is not None
     assert delivery.status is WebhookDeliveryStatus.failed
-    assert delivery.attempts == 1
     assert delivery.last_error == "HTTP 404"
     assert await outbox_store.list_due_pending_headers(now=_FAR_FUTURE, limit=10) == []
 
@@ -116,10 +118,13 @@ async def test_mark_failed_is_inspectable_and_not_due(outbox_store):
 async def test_duplicate_enqueue_does_not_reset_terminal_delivery(outbox_store):
     delivery = _delivery()
     await seed_webhook_delivery(delivery, now=NOW)
+    await outbox_store.begin_attempt(
+        delivery.delivery_id, expected_attempts=0, attempted_at=NOW
+    )
     await outbox_store.mark_delivered(
         delivery.delivery_id,
         delivered_at=NOW + timedelta(seconds=1),
-        attempts=2,
+        expected_attempts=1,
     )
 
     await seed_webhook_delivery(delivery, now=NOW + timedelta(minutes=1))
@@ -127,7 +132,7 @@ async def test_duplicate_enqueue_does_not_reset_terminal_delivery(outbox_store):
     persisted = await fetch_webhook_delivery(delivery.delivery_id)
     assert persisted is not None
     assert persisted.status is WebhookDeliveryStatus.delivered
-    assert persisted.attempts == 2
+    assert persisted.attempts == 1
     assert persisted.delivered_at == NOW + timedelta(seconds=1)
 
 
@@ -199,7 +204,7 @@ async def test_due_query_is_bounded_and_excludes_future_rows(outbox_store):
     due = await outbox_store.list_due_pending_headers(now=NOW, limit=1)
 
     assert [row.delivery_id for row in due] == ["due-1"]
-    assert await outbox_store.next_pending_wakeup() == (NOW - timedelta(seconds=2), NOW)
+    assert await outbox_store.next_pending_wakeup() == NOW - timedelta(seconds=2)
 
 
 async def test_malformed_header_rows_filling_batch_are_scrubbed_without_starving_valid_due_row(
@@ -218,10 +223,12 @@ async def test_malformed_header_rows_filling_batch_are_scrubbed_without_starving
         )
         await db.commit()
 
+    # The dispatcher asks again while a row is due, so the next batch has it.
+    assert await outbox_store.list_due_pending_headers(now=NOW, limit=2) == []
     due = await outbox_store.list_due_pending_headers(now=NOW, limit=2)
 
     assert [header.delivery_id for header in due] == ["good"]
-    assert await outbox_store.next_pending_wakeup() == (NOW - timedelta(seconds=1), NOW)
+    assert await outbox_store.next_pending_wakeup() == NOW - timedelta(seconds=1)
     for delivery_id in ("bad-1", "bad-2"):
         await _assert_quarantined(delivery_id)
     async with get_db("jobs.db") as db:
@@ -246,14 +253,7 @@ async def test_malformed_exhausted_row_is_quarantined_and_transition_is_idempote
         )
         await db.commit()
 
-    assert (
-        await outbox_store.list_exhausted_pending_headers(
-            attempts_gte=5,
-            created_at_lte=NOW - timedelta(days=1),
-            limit=1,
-        )
-        == []
-    )
+    assert await outbox_store.list_due_pending_headers(now=_FAR_FUTURE, limit=1) == []
     assert not await outbox_store.quarantine_malformed_delivery(
         "bad-exhausted",
         failed_at=NOW,
@@ -331,6 +331,7 @@ async def test_outbox_write_rolls_back_on_fault(
                 "delivery-1",
                 failed_at=NOW + timedelta(seconds=1),
                 reason=WebhookFailureReason.non_retryable_failure,
+                expected_attempts=0,
                 last_error="failure",
             )
 
@@ -347,6 +348,7 @@ async def test_terminal_transitions_cannot_return_to_pending(outbox_store):
     assert await outbox_store.mark_delivered(
         "delivery-1",
         delivered_at=NOW + timedelta(seconds=1),
+        expected_attempts=0,
     )
 
     assert not await outbox_store.mark_retryable_failure(
@@ -354,11 +356,13 @@ async def test_terminal_transitions_cannot_return_to_pending(outbox_store):
         attempted_at=NOW + timedelta(seconds=2),
         next_attempt_at=NOW + timedelta(seconds=3),
         last_error="timeout",
+        expected_attempts=0,
     )
     assert not await outbox_store.mark_failed(
         "delivery-1",
         failed_at=NOW + timedelta(seconds=2),
         reason=WebhookFailureReason.non_retryable_failure,
+        expected_attempts=0,
         last_error="should not replace delivered state",
     )
     persisted = await fetch_webhook_delivery("delivery-1")
@@ -375,13 +379,14 @@ async def test_outbox_summary_counts_oldest_age_and_attempt_distribution(outbox_
         attempted_at=NOW - timedelta(seconds=5),
     )
     await seed_webhook_delivery(_delivery("delivered"), now=NOW)
-    await outbox_store.mark_delivered("delivered", delivered_at=NOW)
+    await outbox_store.mark_delivered("delivered", delivered_at=NOW, expected_attempts=0)
     await seed_webhook_delivery(_delivery("failed"), now=NOW)
     await outbox_store.mark_failed(
         "failed",
         failed_at=NOW,
         last_error="HTTP 404",
         reason=WebhookFailureReason.permanent_http_response,
+        expected_attempts=0,
     )
 
     summary = await outbox_store.summarize(now=NOW)
@@ -398,12 +403,13 @@ async def test_outbox_summary_counts_oldest_age_and_attempt_distribution(outbox_
 async def test_terminal_retention_scrubs_secrets_but_keeps_tombstones(outbox_store):
     for delivery_id in ("delivered", "failed", "pending"):
         await seed_webhook_delivery(_delivery(delivery_id), now=NOW)
-    await outbox_store.mark_delivered("delivered", delivered_at=NOW + timedelta(seconds=1))
+    await outbox_store.mark_delivered("delivered", delivered_at=NOW + timedelta(seconds=1), expected_attempts=0)
     await outbox_store.mark_failed(
         "failed",
         failed_at=NOW + timedelta(seconds=1),
         last_error="HTTP 400 with sensitive context",
         reason=WebhookFailureReason.permanent_http_response,
+        expected_attempts=0,
     )
 
     before_retention = await outbox_store.scrub_terminal_deliveries(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,12 @@ _TRANSIENT_TRANSPORT_ERRORS = (
     httpx.ProxyError,
     httpx.TimeoutException,
 )
+# Browser errors have no type per cause, and each Playwright build has its own
+# class. These name the connection failures that httpx.NetworkError covers.
+_BROWSER_CONNECTION_FAILURE = re.compile(
+    r"net::ERR_(?:CONNECTION_[A-Z_]+|EMPTY_RESPONSE|NETWORK_CHANGED)\b"
+    r"|NS_ERROR_(?:NET_RESET|NET_INTERRUPT|CONNECTION_REFUSED)\b"
+)
 _INVALID_LOCATION_HEADER_MARKER = "invalid url in location header"
 
 
@@ -45,6 +52,17 @@ def is_invalid_location_protocol_error(exc: BaseException) -> bool:
     return (
         isinstance(exc, httpx.RemoteProtocolError)
         and _INVALID_LOCATION_HEADER_MARKER in str(exc).lower()
+    )
+
+
+def _is_transient(exc: Exception) -> bool:
+    if isinstance(exc, RetryableError):
+        return exc.status not in {401, 403, 407}
+    if is_invalid_location_protocol_error(exc):
+        return False
+    return (
+        isinstance(exc, (URLResolutionError, *_TRANSIENT_TRANSPORT_ERRORS))
+        or _BROWSER_CONNECTION_FAILURE.search(str(exc)) is not None
     )
 
 
@@ -110,14 +128,8 @@ class RetryHandler:
                     "after_retry_attempt",
                 )
                 return result
-            except (
-                RetryableError,
-                URLResolutionError,
-                *_TRANSIENT_TRANSPORT_ERRORS,
-            ) as exc:
-                if isinstance(exc, RetryableError) and exc.status in {401, 403, 407}:
-                    raise
-                if is_invalid_location_protocol_error(exc):
+            except Exception as exc:
+                if not _is_transient(exc):
                     raise
                 if attempt == self._max_attempts - 1:
                     RETRIES.labels("scrape", "exhausted").inc()
