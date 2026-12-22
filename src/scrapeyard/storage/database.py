@@ -148,193 +148,6 @@ async def _ensure_migration_table(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
-async def _table_exists(db: aiosqlite.Connection, name: str) -> bool:
-    cursor = await db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (name,),
-    )
-    return await cursor.fetchone() is not None
-
-
-async def _index_exists(
-    db: aiosqlite.Connection,
-    name: str,
-    *,
-    unique: bool | None = None,
-) -> bool:
-    cursor = await db.execute(
-        "SELECT 1, sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-        (name,),
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return False
-    if unique is None:
-        return True
-    sql = str(row[1] or "").upper()
-    return ("CREATE UNIQUE INDEX" in sql) is unique
-
-
-async def _columns_include(
-    db: aiosqlite.Connection,
-    table: str,
-    required: set[str],
-) -> bool:
-    cursor = await db.execute(f"PRAGMA table_info({table})")
-    columns = {str(row[1]) for row in await cursor.fetchall()}
-    return required <= columns
-
-
-async def _migration_is_reflected(
-    db: aiosqlite.Connection,
-    migration_id: str,
-) -> bool:
-    """Recognize a completed pre-ledger migration without replaying it."""
-
-    if migration_id == "001":
-        return await _columns_include(
-            db,
-            "jobs",
-            {
-                "job_id",
-                "project",
-                "name",
-                "status",
-                "config_yaml",
-                "created_at",
-                "updated_at",
-                "schedule_cron",
-                "schedule_enabled",
-                "current_run_id",
-                "deletion_requested_at",
-                "delete_results_on_delete",
-            },
-        )
-    if migration_id == "002":
-        return await _table_exists(db, "errors")
-    if migration_id == "003":
-        return await _table_exists(db, "results_meta")
-    if migration_id == "004":
-        return await _columns_include(db, "job_runs", {"heartbeat_at"})
-    if migration_id == "005":
-        return await _index_exists(db, "idx_jobs_project") and await _index_exists(
-            db, "idx_job_runs_job_started"
-        )
-    if migration_id == "006":
-        return await _index_exists(db, "idx_results_meta_job_created") and await _index_exists(
-            db, "idx_results_meta_job_run"
-        )
-    if migration_id == "007":
-        return await _index_exists(db, "idx_errors_job_timestamp") and await _index_exists(
-            db, "idx_errors_project_timestamp"
-        )
-    if migration_id == "008":
-        return await _index_exists(db, "idx_results_meta_job_run", unique=True)
-    if migration_id == "009":
-        return await _columns_include(
-            db,
-            "webhook_deliveries",
-            {"failed_at", "failure_reason", "scrubbed_at"},
-        )
-    if migration_id == "010":
-        return await _columns_include(db, "job_runs", {"webhook_reconciled_at"})
-    if migration_id == "011":
-        return await _index_exists(db, "idx_results_meta_project_run")
-    if migration_id == "012":
-        return await _columns_include(
-            db,
-            "scrape_idempotency",
-            {
-                "caller_scope",
-                "key_digest",
-                "request_hash",
-                "job_id",
-                "run_id",
-                "response_mode",
-                "created_at",
-                "expires_at",
-            },
-        ) and await _index_exists(db, "idx_scrape_idempotency_expires")
-    if migration_id == "013":
-        return await _columns_include(db, "jobs", {"schedule_timezone"})
-    if migration_id == "014":
-        return await _columns_include(db, "jobs", {"config_hash"})
-    if migration_id == "015":
-        return await _columns_include(db, "jobs", {"current_trigger"})
-    if migration_id == "020":
-        return await _table_exists(db, "result_reconciliation_state")
-    return False
-
-
-async def _add_missing_columns(
-    db: aiosqlite.Connection,
-    table: str,
-    additions: dict[str, str],
-) -> set[str]:
-    """Add any columns absent from *table* and return the added column names."""
-
-    cursor = await db.execute(f"PRAGMA table_info({table})")
-    existing = {str(row[1]) for row in await cursor.fetchall()}
-    added: set[str] = set()
-    for column, declaration in additions.items():
-        if column not in existing:
-            await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
-            added.add(column)
-    return added
-
-
-async def _prepare_legacy_schema(
-    db_name: str,
-    db: aiosqlite.Connection,
-) -> None:
-    """Bring known pre-ledger compatibility columns to their final old shape."""
-
-    if db_name != "jobs.db":
-        return
-    if await _table_exists(db, "job_runs"):
-        added = await _add_missing_columns(db, "job_runs", {"heartbeat_at": "TEXT"})
-        if "heartbeat_at" in added:
-            await db.execute(
-                "UPDATE job_runs SET heartbeat_at = started_at WHERE heartbeat_at IS NULL"
-            )
-    if await _table_exists(db, "webhook_deliveries"):
-        await _add_missing_columns(
-            db,
-            "webhook_deliveries",
-            {
-                "failed_at": "TEXT",
-                "failure_reason": "TEXT",
-                "scrubbed_at": "TEXT",
-            },
-        )
-        await db.execute(
-            """UPDATE webhook_deliveries
-               SET failed_at = COALESCE(failed_at, last_attempt_at, updated_at),
-                   failure_reason = COALESCE(failure_reason, 'non_retryable_failure')
-               WHERE status = 'failed'
-                 AND (failed_at IS NULL OR failure_reason IS NULL)"""
-        )
-        await db.execute(
-            """CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_terminal_cleanup
-               ON webhook_deliveries (status, scrubbed_at, delivered_at, failed_at)"""
-        )
-    if await _table_exists(db, "jobs"):
-        await _add_missing_columns(
-            db,
-            "jobs",
-            {
-                "deletion_requested_at": "TEXT",
-                "delete_results_on_delete": "INTEGER",
-            },
-        )
-        if await _table_exists(db, "webhook_deliveries"):
-            await db.execute(
-                """CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_job_status
-                   ON webhook_deliveries (job_id, status)"""
-            )
-    await db.commit()
-
-
 async def _apply_migration(
     db: aiosqlite.Connection,
     migration: Migration,
@@ -385,38 +198,11 @@ async def _apply_migration(
         await await_cleanup(db.execute("PRAGMA foreign_keys = ON"))
 
 
-async def _record_baseline(
-    db: aiosqlite.Connection,
-    migration: Migration,
-) -> None:
-    await db.execute("BEGIN IMMEDIATE")
-    try:
-        await db.execute(
-            f"""INSERT INTO {_MIGRATION_TABLE}
-                (migration_id, filename, checksum, applied_at)
-                VALUES (?, ?, ?, ?)""",
-            (
-                migration.migration_id,
-                migration.filename,
-                migration.checksum,
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        await db.commit()
-    except BaseException:
-        if db.in_transaction:
-            await db.rollback()
-        raise
-
-
 async def _migrate_database(
     db_name: str,
     db: aiosqlite.Connection,
     migrations: tuple[Migration, ...],
 ) -> None:
-    had_ledger = await _table_exists(db, _MIGRATION_TABLE)
-    if not had_ledger:
-        await _prepare_legacy_schema(db_name, db)
     await _ensure_migration_table(db)
 
     cursor = await db.execute(
@@ -449,10 +235,7 @@ async def _migrate_database(
         )
 
     for migration in migrations[len(recorded_ids) :]:
-        if not had_ledger and await _migration_is_reflected(db, migration.migration_id):
-            await _record_baseline(db, migration)
-        else:
-            await _apply_migration(db, migration)
+        await _apply_migration(db, migration)
 
 
 def _resolve_sql_dir() -> Path:

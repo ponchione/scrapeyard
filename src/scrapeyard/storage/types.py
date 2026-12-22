@@ -207,7 +207,6 @@ class TerminalWebhookCandidate:
     run_id: str
     status: JobStatus
     config_yaml: str
-    has_config_snapshot: bool
     config_hash: str
     started_at: datetime
     heartbeat_at: datetime

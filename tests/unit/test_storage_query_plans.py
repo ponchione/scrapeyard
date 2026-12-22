@@ -35,14 +35,8 @@ _OLD_TERMINAL_CANDIDATES = """SELECT job_runs.job_id,
        job_runs.completed_at,
        job_runs.record_count,
        job_runs.error_count,
-       job_runs.webhook_reconciliation_failed_at,
-       jobs.project,
-       jobs.name,
        jobs.config_yaml AS parent_config_yaml,
-       jobs.status AS parent_status,
-       jobs.current_run_id,
        webhook_deliveries.delivery_id AS existing_delivery_id,
-       webhook_deliveries.status AS existing_delivery_status,
        webhook_deliveries.scrubbed_at AS existing_delivery_scrubbed_at
 FROM job_runs
 JOIN jobs ON jobs.job_id = job_runs.job_id
@@ -300,7 +294,7 @@ async def test_terminal_candidates_use_partial_indexes_and_keep_results(statemen
         ]
         assert [row[:2] for row in new_rows] == expected[:limit]
         if limit is None:
-            assert new_rows[2][16] == "d-early"
+            assert new_rows[2][11] == "d-early"
 
         plan = await _plan("jobs.db", sql, params)
         assert any(
