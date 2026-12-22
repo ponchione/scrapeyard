@@ -338,8 +338,8 @@ async def test_stale_scheduled_run_uses_snapshot_after_future_config_update(
         webhook_url="https://hooks.example.com/future",
     )
     await _claim(store, old_config, trigger="scheduled", schedule_cron="*/5 * * * *")
-    assert await store.recover_stale_run(
-        "job-1", "run-1", NOW + timedelta(seconds=1), NOW + timedelta(minutes=1)
+    assert await store.recover_stale_running_jobs(
+        NOW + timedelta(seconds=1), NOW + timedelta(minutes=1)
     )
     updated = await store.update_scheduled_job(
         "job-1",

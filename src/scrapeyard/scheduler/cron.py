@@ -8,7 +8,6 @@ import logging
 import random
 from contextlib import suppress
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -23,37 +22,20 @@ from scrapeyard.common.ids import generate_run_id
 from scrapeyard.common.time import utc_now
 from scrapeyard.config.loader import load_config
 from scrapeyard.models.job import Job, JobStatus
-from scrapeyard.queue.job_state import run_lease_is_active
 from scrapeyard.queue.pool import WorkerPool
-from scrapeyard.queue.reconciliation import (
-    QueuedReconciliationError,
-    reconcile_stale_queued_job,
-)
-from scrapeyard.queue.terminal_reconciliation import (
-    TerminalIntentReconciliationError,
-    reconcile_terminal_webhook_intents,
-)
 from scrapeyard.runtime.metrics import mark_last_success
 from scrapeyard.storage.job_store import AdmissionCapacityError
-from scrapeyard.storage.protocols import JobStore, ResultStore
+from scrapeyard.storage.protocols import JobStore
 from scrapeyard.storage.secret_envelope import (
     SecretDecryptionError,
     SecretKeyConfigurationError,
 )
-from scrapeyard.storage.types import StaleQueuedJob
-
-if TYPE_CHECKING:
-    from scrapeyard.webhook.dispatcher import WebhookNotifier
 
 logger = logging.getLogger(__name__)
 
 
 class ManualTriggerConflictError(RuntimeError):
     """Raised when an accepted/current run prevents a manual trigger."""
-
-
-class SchedulerUnavailableError(RuntimeError):
-    """Raised when authoritative queue state cannot be inspected safely."""
 
 
 class ScheduledJobLifecycleError(RuntimeError):
@@ -99,22 +81,12 @@ class SchedulerService:
         worker_pool: WorkerPool,
         job_store: JobStore,
         jitter_max_seconds: int = 120,
-        queued_claim_timeout_seconds: int = 300,
-        running_heartbeat_timeout_seconds: int = 600,
-        result_store: ResultStore | None = None,
         misfire_grace_seconds: int = 60,
-        webhook_notifier: WebhookNotifier | None = None,
-        reconcile_batch_size: int = 100,
     ) -> None:
         self._pool = worker_pool
         self._job_store = job_store
         self._jitter_max = jitter_max_seconds
-        self._queued_claim_timeout_seconds = queued_claim_timeout_seconds
-        self._running_heartbeat_timeout_seconds = running_heartbeat_timeout_seconds
-        self._result_store = result_store
         self._misfire_grace_seconds = misfire_grace_seconds
-        self._webhook_notifier = webhook_notifier
-        self._reconcile_batch_size = reconcile_batch_size
         self._scheduler = AsyncIOScheduler()
         self._schedule_failures: dict[str, str] = {}
 
@@ -231,8 +203,6 @@ class SchedulerService:
     def _failure_code(exc: Exception) -> str:
         if isinstance(exc, AdmissionCapacityError):
             return f"admission_{exc.reason}"
-        if isinstance(exc, SchedulerUnavailableError):
-            return "queue_state_unavailable"
         if isinstance(exc, MemoryError):
             return "enqueue_resource_exhausted"
         if isinstance(exc, (SecretDecryptionError, SecretKeyConfigurationError)):
@@ -315,14 +285,9 @@ class SchedulerService:
             raise ScheduledJobLifecycleError(
                 f"Job lifecycle state {job.status.value!r} cannot be triggered"
             )
-        if await self._job_has_active_run(job, now=utc_now()):
+        if self._job_has_active_run(job):
             raise ManualTriggerConflictError("Job already has a queued or active run")
-        result = await self._trigger_job(
-            job_id,
-            trigger="manual",
-            job=job,
-            active_checked=True,
-        )
+        result = await self._trigger_job(job_id, trigger="manual", job=job)
         if result is None:
             raise ManualTriggerConflictError(
                 "Job state changed before the manual run could be queued"
@@ -336,7 +301,6 @@ class SchedulerService:
         trigger: str = "scheduled",
         new_run_id: str | None = None,
         job: Job | None = None,
-        active_checked: bool = False,
     ) -> tuple[str, str] | None:
         """Called by APScheduler when a cron trigger fires.
 
@@ -368,94 +332,14 @@ class SchedulerService:
             )
             return None
 
-        now = utc_now()
-        if not active_checked and await self._job_has_active_run(job, now=now):
-            return None
-
-        if job.status == JobStatus.running:
-            run_id = job.current_run_id
-            if run_id is None:
-                logger.warning(
-                    "Recovering running job without run ownership job_id=%s run_id=None",
-                    job_id,
-                )
-            recovered = await self._job_store.recover_stale_run(
+        if self._job_has_active_run(job):
+            logger.info(
+                "Skipping trigger because a run is active job_id=%s run_id=%s status=%s",
                 job_id,
-                run_id,
-                now - timedelta(seconds=self._running_heartbeat_timeout_seconds),
-                now,
+                job.current_run_id,
+                job.status.value,
             )
-            if not recovered:
-                if run_id is not None:
-                    logger.info(
-                        "Scheduled stale recovery became a no-op job_id=%s run_id=%s "
-                        "timeout_seconds=%s recovery_action=no_op",
-                        job_id,
-                        run_id,
-                        self._running_heartbeat_timeout_seconds,
-                    )
-                return None
-            if run_id is not None:
-                logger.warning(
-                    "Recovered stale scheduled run job_id=%s run_id=%s "
-                    "timeout_seconds=%s recovery_action=failed_stale_run",
-                    job_id,
-                    run_id,
-                    self._running_heartbeat_timeout_seconds,
-                )
-            if self._result_store is not None:
-                repaired = 0
-                try:
-                    summary = await reconcile_terminal_webhook_intents(
-                        job_store=self._job_store,
-                        result_store=self._result_store,
-                        batch_size=self._reconcile_batch_size,
-                    )
-                    repaired = summary.repaired
-                except TerminalIntentReconciliationError as exc:
-                    repaired = exc.summary.repaired
-                    logger.error(
-                        "Terminal webhook intent reconciliation failed after stale run recovery "
-                        "job_id=%s run_id=%s repaired_count=%s error_type=%s "
-                        "recovery_action=continue_trigger",
-                        job_id,
-                        run_id,
-                        repaired,
-                        type(exc).__name__,
-                    )
-                if self._webhook_notifier is not None and repaired > 0:
-                    await self._webhook_notifier.notify()
-            try:
-                job = await self._job_store.get_job(job_id)
-            except KeyError:
-                self.remove_job(job_id)
-                return None
-            if job.status in {JobStatus.cancelled, JobStatus.deleting}:
-                logger.info(
-                    "Scheduled trigger blocked by lifecycle state after stale recovery "
-                    "job_id=%s run_id=%s status=%s recovery_action=remove_local_schedule",
-                    job_id,
-                    job.current_run_id,
-                    job.status.value,
-                )
-                self.remove_job(job_id)
-                return None
-            if trigger == "scheduled" and not job.schedule_enabled:
-                logger.info(
-                    "Ignoring disabled scheduled trigger after stale recovery "
-                    "job_id=%s recovery_action=no_op",
-                    job_id,
-                )
-                return None
-            if job.status in {JobStatus.queued, JobStatus.running}:
-                logger.info(
-                    "Skipping trigger after stale recovery because another run is active "
-                    "job_id=%s run_id=%s status=%s recovery_action=no_op",
-                    job_id,
-                    job.current_run_id,
-                    job.status.value,
-                )
-                return None
+            return None
 
         config = await asyncio.to_thread(load_config, job.config_yaml)
         run_id = new_run_id or generate_run_id()
@@ -465,8 +349,7 @@ class SchedulerService:
             expected_run_id=job.current_run_id,
             new_run_id=run_id,
             new_trigger=trigger,
-            queued_at=now,
-            stale_before=None,
+            queued_at=utc_now(),
             expected_config_yaml=job.config_yaml,
             require_schedule_enabled=trigger == "scheduled",
         )
@@ -509,96 +392,10 @@ class SchedulerService:
         aps_job = self._scheduler.get_job(job_id)
         return aps_job.next_run_time if aps_job else None
 
-    async def _job_has_active_run(self, job: Job, *, now: datetime) -> bool:
-        status = job.status
-        if status not in {JobStatus.queued, JobStatus.running}:
-            return False
-        if status == JobStatus.queued and job.current_run_id is None:
-            return False
-        if status == JobStatus.queued:
-            if job.updated_at is None:
-                logger.error(
-                    "Queued delivery lacks a persisted timestamp; failing closed "
-                    "job_id=%s run_id=%s recovery_action=skip_trigger",
-                    job.job_id,
-                    job.current_run_id,
-                )
-                return True
-            active = run_lease_is_active(
-                job.updated_at,
-                lease_seconds=self._queued_claim_timeout_seconds,
-                now=now,
-            )
-            if active:
-                logger.info(
-                    "Skipping scheduled trigger for queued delivery job_id=%s run_id=%s "
-                    "queued_timeout_seconds=%s",
-                    job.job_id,
-                    job.current_run_id,
-                    self._queued_claim_timeout_seconds,
-                )
-                return True
-            await self._reconcile_stale_queued_run(job, now=now)
-            return True
+    @staticmethod
+    def _job_has_active_run(job: Job) -> bool:
+        """Whether a run holds the job; the reconciliation loops free a stalled one."""
 
-        run_id = job.current_run_id
-        if run_id is None:
-            return False
-        run = await self._job_store.get_job_run(job.job_id, run_id)
-        if run is None or run.status != JobStatus.running:
-            return False
-        active = run_lease_is_active(
-            run.heartbeat_at,
-            lease_seconds=self._running_heartbeat_timeout_seconds,
-            now=now,
+        return job.status is JobStatus.running or (
+            job.status is JobStatus.queued and job.current_run_id is not None
         )
-        if active:
-            logger.info(
-                "Skipping scheduled trigger for healthy run job_id=%s run_id=%s "
-                "last_heartbeat=%s timeout_seconds=%s recovery_action=skip",
-                job.job_id,
-                run_id,
-                run.heartbeat_at.isoformat(),
-                self._running_heartbeat_timeout_seconds,
-            )
-        return active
-
-    async def _reconcile_stale_queued_run(self, job: Job, *, now: datetime) -> None:
-        """Recover one stale queued owner without changing its accepted run ID."""
-
-        run_id = job.current_run_id
-        queued_at = job.updated_at
-        if run_id is None or queued_at is None:
-            return
-        trigger = job.current_trigger
-        if trigger is None:
-            trigger = "scheduled" if job.schedule_cron is not None else "adhoc"
-        stale_before = now - timedelta(seconds=self._queued_claim_timeout_seconds)
-        queued_job = StaleQueuedJob(
-            job_id=job.job_id,
-            run_id=run_id,
-            config_yaml=job.config_yaml,
-            queued_at=queued_at,
-            trigger=trigger,
-            schedule_cron=job.schedule_cron,
-            schedule_enabled=job.schedule_enabled,
-        )
-        try:
-            await reconcile_stale_queued_job(
-                queued_job,
-                job_store=self._job_store,
-                worker_pool=self._pool,
-                queued_claim_timeout_seconds=self._queued_claim_timeout_seconds,
-                stale_before=stale_before,
-                inspected_at=now,
-            )
-        except QueuedReconciliationError as exc:
-            logger.error(
-                "Scheduled trigger could not inspect authoritative Redis state "
-                "job_id=%s run_id=%s recovery_action=fail_closed",
-                job.job_id,
-                run_id,
-            )
-            raise SchedulerUnavailableError(
-                "Authoritative queue state is temporarily unavailable"
-            ) from exc

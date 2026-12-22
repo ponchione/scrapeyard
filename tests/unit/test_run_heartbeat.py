@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 from scrapeyard.queue.heartbeat import RunHeartbeat
-from scrapeyard.queue.job_state import run_lease_is_active
 from scrapeyard.storage.types import RunOwnershipError
 
 
@@ -154,24 +153,3 @@ async def test_stop_swallows_cleanup_failure() -> None:
     await heartbeat.stop()
 
     assert heartbeat.task is None
-
-
-def test_run_lease_is_active_for_recent_timestamp() -> None:
-    now = datetime(2026, 4, 9, 12, 10, tzinfo=timezone.utc)
-    updated_at = datetime(2026, 4, 9, 12, 6, tzinfo=timezone.utc)
-
-    assert run_lease_is_active(updated_at, lease_seconds=300, now=now) is True
-
-
-def test_run_lease_is_not_active_for_stale_or_missing_timestamp() -> None:
-    now = datetime(2026, 4, 9, 12, 10, tzinfo=timezone.utc)
-
-    assert run_lease_is_active(None, lease_seconds=300, now=now) is False
-    assert (
-        run_lease_is_active(
-            datetime(2026, 4, 9, 12, 4, tzinfo=timezone.utc),
-            lease_seconds=300,
-            now=now,
-        )
-        is False
-    )

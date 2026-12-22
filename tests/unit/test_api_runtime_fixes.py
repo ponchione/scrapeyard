@@ -37,7 +37,6 @@ from scrapeyard.api.dependencies import (
     get_job_store,
     get_result_store,
     get_scheduler,
-    get_webhook_dispatcher,
     get_worker_pool,
     reset_cached_dependencies,
 )
@@ -863,7 +862,7 @@ async def test_version_header_skips_non_http_and_dead_symbols_removed() -> None:
 # --- ACC-5 + Wave 1 wiring: dependencies.py ---
 
 
-def test_dependencies_wire_domain_guard_max_domains_scheduler_notifier_and_active_snapshot(
+def test_dependencies_wire_domain_guard_max_domains_and_active_snapshot(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("SCRAPEYARD_DOMAIN_RATE_LIMIT_MAX_DOMAINS", "321")
@@ -874,9 +873,6 @@ def test_dependencies_wire_domain_guard_max_domains_scheduler_notifier_and_activ
         guard = get_domain_guard()
         assert isinstance(guard, LocalDomainGuard)
         assert guard._max_domains == 321
-
-        scheduler = get_scheduler()
-        assert scheduler._webhook_notifier is get_webhook_dispatcher()
 
         result_store = get_result_store()
         assert isinstance(result_store, LocalResultStore)

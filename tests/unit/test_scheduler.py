@@ -8,9 +8,8 @@ import pytest
 import yaml
 
 from scrapeyard.common.settings import get_settings
-from scrapeyard.models.job import Job, JobRun, JobStatus
-from scrapeyard.queue.pool import QueueDeliveryState
-from scrapeyard.scheduler.cron import SchedulerService, SchedulerUnavailableError
+from scrapeyard.models.job import Job, JobStatus
+from scrapeyard.scheduler.cron import ManualTriggerConflictError, SchedulerService
 from scrapeyard.storage.database import get_db, init_db
 from scrapeyard.storage.job_store import SQLiteJobStore
 
@@ -41,23 +40,6 @@ def _job(
         schedule_cron="*/5 * * * *",
         current_run_id=run_id,
         current_trigger="scheduled" if run_id is not None else None,
-    )
-
-
-def _run(
-    *,
-    run_id: str,
-    heartbeat_at: datetime,
-    status: JobStatus = JobStatus.running,
-) -> JobRun:
-    return JobRun(
-        run_id=run_id,
-        job_id="job-1",
-        status=status,
-        trigger="scheduled",
-        config_hash="config-hash",
-        started_at=heartbeat_at - timedelta(minutes=30),
-        heartbeat_at=heartbeat_at,
     )
 
 
@@ -213,29 +195,6 @@ async def test_running_scheduler_next_run_time_pause_and_shutdown():
         svc._scheduler.shutdown(wait=False)
 
 
-async def test_trigger_job_skips_if_running_heartbeat_is_fresh():
-    job_store = AsyncMock()
-    job_store.get_job.return_value = _job(
-        status=JobStatus.running,
-        run_id="run-active",
-        updated_at=NOW - timedelta(hours=1),
-    )
-    job_store.get_job_run.return_value = _run(
-        run_id="run-active",
-        heartbeat_at=NOW - timedelta(seconds=599),
-    )
-    pool = MagicMock(enqueue=AsyncMock(), inspect_delivery=AsyncMock())
-    svc = _make_service(worker_pool=pool, job_store=job_store)
-
-    with patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW):
-        await svc._run_scheduled_callback("job-1")
-
-    job_store.get_job_run.assert_awaited_once_with("job-1", "run-active")
-    job_store.recover_stale_run.assert_not_awaited()
-    job_store.queue_run.assert_not_awaited()
-    pool.enqueue.assert_not_awaited()
-
-
 @pytest.mark.parametrize("status", [JobStatus.cancelled, JobStatus.deleting])
 async def test_trigger_job_removes_cancelled_or_deleting_schedule(status):
     job_store = AsyncMock()
@@ -251,236 +210,20 @@ async def test_trigger_job_removes_cancelled_or_deleting_schedule(status):
     pool.enqueue.assert_not_awaited()
 
 
-async def test_trigger_job_recovers_and_requeues_stale_running_run():
-    job_store = AsyncMock()
-    stale_job = _job(status=JobStatus.running, run_id="run-stale")
-    recovered_job = _job(status=JobStatus.failed, run_id="run-stale", updated_at=NOW)
-    job_store.get_job.side_effect = [stale_job, recovered_job]
-    job_store.get_job_run.return_value = _run(
-        run_id="run-stale",
-        heartbeat_at=NOW - timedelta(seconds=601),
-    )
-    job_store.recover_stale_run.return_value = True
-    job_store.queue_run.return_value = True
-    pool = MagicMock(enqueue=AsyncMock())
-    result_store = AsyncMock()
-    svc = _make_service(
-        worker_pool=pool,
-        job_store=job_store,
-        result_store=result_store,
-    )
-    terminal_reconciliation = AsyncMock()
-
-    with (
-        patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW),
-        patch("scrapeyard.scheduler.cron.generate_run_id", return_value="run-new"),
-        patch(
-            "scrapeyard.scheduler.cron.reconcile_terminal_webhook_intents",
-            terminal_reconciliation,
-        ),
-    ):
-        await svc._trigger_job("job-1")
-
-    job_store.recover_stale_run.assert_awaited_once_with(
-        "job-1",
-        "run-stale",
-        NOW - timedelta(seconds=600),
-        NOW,
-    )
-    terminal_reconciliation.assert_awaited_once_with(
-        job_store=job_store,
-        result_store=result_store,
-        batch_size=100,
-    )
-    job_store.queue_run.assert_awaited_once_with(
-        "job-1",
-        expected_status=JobStatus.failed.value,
-        expected_run_id="run-stale",
-        new_run_id="run-new",
-        new_trigger="scheduled",
-        queued_at=NOW,
-        stale_before=None,
-        expected_config_yaml=CONFIG_YAML,
-        require_schedule_enabled=True,
-    )
-    pool.enqueue.assert_awaited_once_with(
-        "job-1",
-        priority="normal",
-        run_id="run-new",
-        trigger="scheduled",
-    )
-
-
-async def test_trigger_job_does_not_queue_when_stale_recovery_loses_race():
+@pytest.mark.parametrize("status", [JobStatus.queued, JobStatus.running])
+async def test_a_trigger_never_replaces_an_active_run_however_old(status):
     job_store = AsyncMock()
     job_store.get_job.return_value = _job(
-        status=JobStatus.running,
-        run_id="run-stale",
+        status=status, run_id="run-active", updated_at=NOW - timedelta(days=1),
     )
-    job_store.get_job_run.return_value = _run(
-        run_id="run-stale",
-        heartbeat_at=NOW - timedelta(seconds=601),
-    )
-    job_store.recover_stale_run.return_value = False
     pool = MagicMock(enqueue=AsyncMock())
     svc = _make_service(worker_pool=pool, job_store=job_store)
 
-    with patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW):
-        await svc._trigger_job("job-1")
-
-    job_store.recover_stale_run.assert_awaited_once()
-    job_store.queue_run.assert_not_awaited()
-    pool.enqueue.assert_not_awaited()
-
-
-async def test_trigger_job_skips_if_run_already_queued():
-    job_store = AsyncMock()
-    job_store.get_job.return_value = _job(
-        status=JobStatus.queued,
-        run_id="run-queued",
-        updated_at=NOW - timedelta(seconds=299),
-    )
-    pool = MagicMock(enqueue=AsyncMock(), inspect_delivery=AsyncMock())
-    svc = _make_service(worker_pool=pool, job_store=job_store)
-
-    with patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW):
-        await svc._trigger_job("job-1")
-
-    job_store.get_job_run.assert_not_awaited()
-    job_store.queue_run.assert_not_awaited()
-    pool.inspect_delivery.assert_not_awaited()
-    pool.enqueue.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "delivery_state",
-    [
-        QueueDeliveryState.queued,
-        QueueDeliveryState.deferred,
-        QueueDeliveryState.in_progress,
-    ],
-)
-async def test_trigger_job_preserves_stale_queued_run_present_in_redis(
-    delivery_state,
-):
-    job_store = AsyncMock()
-    job_store.get_job.return_value = _job(
-        status=JobStatus.queued,
-        run_id="run-stale",
-        updated_at=NOW - timedelta(seconds=121),
-    )
-    pool = MagicMock(
-        enqueue=AsyncMock(),
-        inspect_delivery=AsyncMock(return_value=delivery_state),
-    )
-    svc = _make_service(
-        worker_pool=pool,
-        job_store=job_store,
-        queued_claim_timeout_seconds=120,
-        running_heartbeat_timeout_seconds=600,
-    )
-
-    with patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW):
-        await svc._trigger_job("job-1")
-
-    pool.inspect_delivery.assert_awaited_once_with("run-stale")
-    job_store.reserve_queued_run_recovery.assert_not_awaited()
-    job_store.queue_run.assert_not_awaited()
-    pool.enqueue.assert_not_awaited()
-
-
-async def test_trigger_job_recovers_missing_delivery_with_original_run_id():
-    queued_at = NOW - timedelta(seconds=121)
-    job_store = AsyncMock()
-    job_store.get_job.return_value = _job(
-        status=JobStatus.queued,
-        run_id="run-stale",
-        updated_at=queued_at,
-    )
-    job_store.reserve_queued_run_recovery.return_value = True
-    pool = MagicMock(
-        enqueue=AsyncMock(),
-        inspect_delivery=AsyncMock(return_value=QueueDeliveryState.missing),
-    )
-    svc = _make_service(
-        worker_pool=pool,
-        job_store=job_store,
-        queued_claim_timeout_seconds=120,
-        running_heartbeat_timeout_seconds=600,
-    )
-
-    with patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW):
-        await svc._trigger_job("job-1")
-
-    job_store.reserve_queued_run_recovery.assert_awaited_once_with(
-        "job-1",
-        "run-stale",
-        expected_queued_at=queued_at,
-        stale_before=NOW - timedelta(seconds=120),
-        reserved_at=NOW,
-    )
-    pool.enqueue.assert_awaited_once_with(
-        "job-1",
-        priority="normal",
-        run_id="run-stale",
-        trigger="scheduled",
-    )
-    job_store.queue_run.assert_not_awaited()
-
-
-async def test_scheduled_trigger_fails_closed_and_records_redis_inspection_error():
-    job_store = AsyncMock()
-    job_store.get_job.return_value = _job(
-        status=JobStatus.queued,
-        run_id="run-stale",
-        updated_at=NOW - timedelta(seconds=301),
-    )
-    pool = MagicMock(
-        enqueue=AsyncMock(),
-        inspect_delivery=AsyncMock(side_effect=ConnectionError("redis unavailable")),
-    )
-    svc = _make_service(worker_pool=pool, job_store=job_store)
-
-    with (
-        patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW),
-        patch("scrapeyard.scheduler.cron.generate_run_id", return_value="failed-fire"),
-    ):
-        assert await svc._run_scheduled_callback("job-1") is None
-
-    assert svc.background_ok is False
-    assert svc.background_detail == (
-        "scheduled callback failures: count=1 "
-        "job_id=job-1 code=queue_state_unavailable"
-    )
-    job_store.record_scheduled_trigger_failure.assert_awaited_once_with(
-        "job-1",
-        "failed-fire",
-        failed_at=NOW,
-        failure_code="queue_state_unavailable",
-    )
-    job_store.queue_run.assert_not_awaited()
-    pool.enqueue.assert_not_awaited()
-
-
-async def test_manual_trigger_raises_unavailable_when_redis_inspection_fails():
-    job_store = AsyncMock()
-    job_store.get_job.return_value = _job(
-        status=JobStatus.queued,
-        run_id="run-stale",
-        updated_at=NOW - timedelta(seconds=301),
-    )
-    pool = MagicMock(
-        enqueue=AsyncMock(),
-        inspect_delivery=AsyncMock(side_effect=ConnectionError("redis unavailable")),
-    )
-    svc = _make_service(worker_pool=pool, job_store=job_store)
-
-    with (
-        patch("scrapeyard.scheduler.cron.utc_now", return_value=NOW),
-        pytest.raises(SchedulerUnavailableError, match="temporarily unavailable"),
-    ):
+    await svc._run_scheduled_callback("job-1")
+    with pytest.raises(ManualTriggerConflictError):
         await svc.trigger_job_now("job-1")
 
+    assert svc._schedule_failures == {}
     job_store.queue_run.assert_not_awaited()
     pool.enqueue.assert_not_awaited()
 
@@ -581,7 +324,6 @@ async def test_trigger_job_enqueues_queued_job():
         new_run_id="run-new",
         new_trigger="scheduled",
         queued_at=NOW,
-        stale_before=None,
         expected_config_yaml=CONFIG_YAML,
         require_schedule_enabled=True,
     )

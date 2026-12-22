@@ -23,7 +23,6 @@ from scrapeyard.storage.types import RunOwnershipError, RunRecovery, StaleQueued
 
 # Keep the job_store logger name for continuity of operational log lines.
 logger = logging.getLogger("scrapeyard.storage.job_store")
-_BATCH_IN_SIZE = 500
 
 
 async def insert_failed_queued_run(
@@ -200,106 +199,38 @@ def _stale_queued_jobs(rows: list[Mapping[str, object]]) -> list[StaleQueuedJob]
     return stale_jobs
 
 
-def _heartbeat_is_stale(value: str | None, cutoff: datetime) -> bool:
-    heartbeat = parse_dt(value)
-    if heartbeat is None:
-        return True
-    comparable_cutoff = cutoff.replace(tzinfo=None) if heartbeat.tzinfo is None else cutoff
-    return heartbeat <= comparable_cutoff
-
-
-async def _recover_current_run(
+async def _recover_running_job(
     db: aiosqlite.Connection,
-    *,
-    job_id: str,
-    expected_run_id: str | None,
-    heartbeat_cutoff: datetime,
+    row: Mapping[str, object],
     recovered_at: datetime,
-    prefetched: Mapping[str, object] | None = None,
 ) -> RunRecovery | None:
-    if prefetched is not None:
-        row: Mapping[str, object] | None = prefetched
-    else:
-        cursor = await db.execute(
-            """SELECT jobs.status AS job_status,
-                      jobs.current_run_id AS current_run_id,
-                      job_runs.status AS run_status,
-                      job_runs.heartbeat_at AS heartbeat_at
-               FROM jobs
-               LEFT JOIN job_runs
-                 ON job_runs.job_id = jobs.job_id
-                AND job_runs.run_id = jobs.current_run_id
-               WHERE jobs.job_id = ?""",
-            (job_id,),
-        )
-        fetched = await cursor.fetchone()
-        row = None if fetched is None else cast(Mapping[str, object], fetched)
-    if (
-        row is None
-        or row["job_status"] != JobStatus.running.value
-        or row["current_run_id"] != expected_run_id
-    ):
-        return None
+    """Repair one job selected as stale, inside the transaction that selected it."""
 
-    run_id = expected_run_id
+    job_id = cast(str, row["job_id"])
+    run_id = cast(str | None, row["current_run_id"])
     run_status = cast(str | None, row["run_status"])
-    heartbeat_text = cast(str | None, row["heartbeat_at"])
-    last_heartbeat = parse_dt(heartbeat_text)
     recovered_text = fmt_dt(recovered_at)
-
-    if run_id is None or run_status is None:
-        cursor = await db.execute(
-            """UPDATE jobs
-               SET status = 'failed', updated_at = ?
-               WHERE job_id = ?
-                 AND status = 'running'
-                 AND current_run_id IS ?""",
-            (recovered_text, job_id, run_id),
+    job_status = JobStatus.failed.value
+    if run_status is None:
+        action = "failed_missing_run"
+    elif run_status in TERMINAL_RUN_STATUSES:
+        job_status = run_status
+        action = "reconciled_terminal_run"
+    elif run_status == JobStatus.running.value:
+        await db.execute(
+            "UPDATE job_runs SET status = 'failed', completed_at = ? WHERE run_id = ?",
+            (recovered_text, run_id),
         )
-        if cursor.rowcount != 1:
-            return None
-        return RunRecovery(job_id, run_id, "failed_missing_run", last_heartbeat)
-
-    if run_status in TERMINAL_RUN_STATUSES:
-        cursor = await db.execute(
-            """UPDATE jobs
-               SET status = ?, updated_at = ?
-               WHERE job_id = ?
-                 AND status = 'running'
-                 AND current_run_id = ?""",
-            (run_status, recovered_text, job_id, run_id),
-        )
-        if cursor.rowcount != 1:
-            return None
-        return RunRecovery(job_id, run_id, "reconciled_terminal_run", last_heartbeat)
-
-    if run_status != JobStatus.running.value or not _heartbeat_is_stale(
-        heartbeat_text,
-        heartbeat_cutoff,
-    ):
+        action = "failed_stale_heartbeat"
+    else:
         return None
-
-    cursor = await db.execute(
-        """UPDATE job_runs
-           SET status = 'failed', completed_at = ?
-           WHERE job_id = ?
-             AND run_id = ?
-             AND status = 'running'""",
-        (recovered_text, job_id, run_id),
+    await db.execute(
+        "UPDATE jobs SET status = ?, updated_at = ? WHERE job_id = ?",
+        (job_status, recovered_text, job_id),
     )
-    if cursor.rowcount != 1:
-        return None
-    cursor = await db.execute(
-        """UPDATE jobs
-           SET status = 'failed', updated_at = ?
-           WHERE job_id = ?
-             AND status = 'running'
-             AND current_run_id = ?""",
-        (recovered_text, job_id, run_id),
+    return RunRecovery(
+        job_id, run_id, action, parse_dt(cast(str | None, row["heartbeat_at"]))
     )
-    if cursor.rowcount != 1:
-        raise RuntimeError("Stale recovery lost job ownership inside transaction")
-    return RunRecovery(job_id, run_id, "failed_stale_heartbeat", last_heartbeat)
 
 
 class _JobRecoveryMixin(_JobStoreBase):
@@ -383,32 +314,16 @@ class _JobRecoveryMixin(_JobStoreBase):
                 expected_queued_at=expected_queued_at,
             )
 
-    async def recover_stale_run(
-        self,
-        job_id: str,
-        run_id: str | None,
-        heartbeat_cutoff: datetime,
-        recovered_at: datetime,
-    ) -> bool:
-        async with self._write_tx(immediate=True) as db:
-            recovery = await _recover_current_run(
-                db,
-                job_id=job_id,
-                expected_run_id=run_id,
-                heartbeat_cutoff=heartbeat_cutoff,
-                recovered_at=recovered_at,
-            )
-            return recovery is not None
-
     async def recover_stale_running_jobs(
         self, cutoff: datetime, recovered_at: datetime, limit: int | None = None
     ) -> list[RunRecovery]:
         # Owned running jobs come from the partial idx_jobs_admission, which the
         # redundant status IN (...) lets apply, and running jobs without a current
         # run from idx_jobs_running_unowned, so neither branch scans every job.
-        query = """SELECT job_id, current_run_id
+        query = """SELECT job_id, current_run_id, run_status, heartbeat_at
                    FROM (
                        SELECT jobs.job_id, jobs.current_run_id,
+                              job_runs.status AS run_status, job_runs.heartbeat_at,
                               COALESCE(job_runs.heartbeat_at, jobs.updated_at)
                                   AS recovery_order
                        FROM jobs
@@ -425,7 +340,7 @@ class _JobRecoveryMixin(_JobStoreBase):
                              OR job_runs.heartbeat_at <= ?
                          )
                        UNION ALL
-                       SELECT jobs.job_id, jobs.current_run_id,
+                       SELECT jobs.job_id, jobs.current_run_id, NULL, NULL,
                               jobs.updated_at AS recovery_order
                        FROM jobs
                        WHERE jobs.status = 'running'
@@ -440,41 +355,10 @@ class _JobRecoveryMixin(_JobStoreBase):
             parameters = (*parameters, limit)
         async with self._write_tx(immediate=True) as db:
             cursor = await db.execute(query, parameters)
-            rows = await cursor.fetchall()
-            if not rows:
-                return []
-            job_ids = [cast(str, row["job_id"]) for row in rows]
-            prefetched_by_id: dict[str, Mapping[str, object]] = {}
-            for start in range(0, len(job_ids), _BATCH_IN_SIZE):
-                batch = job_ids[start : start + _BATCH_IN_SIZE]
-                placeholders = ",".join("?" for _ in batch)
-                state_cursor = await db.execute(
-                    f"""SELECT jobs.job_id,
-                               jobs.status AS job_status,
-                               jobs.current_run_id AS current_run_id,
-                               job_runs.status AS run_status,
-                               job_runs.heartbeat_at AS heartbeat_at
-                        FROM jobs
-                        LEFT JOIN job_runs
-                          ON job_runs.job_id = jobs.job_id
-                         AND job_runs.run_id = jobs.current_run_id
-                        WHERE jobs.job_id IN ({placeholders})""",
-                    batch,
-                )
-                for state_row in await state_cursor.fetchall():
-                    mapped = cast(Mapping[str, object], state_row)
-                    prefetched_by_id[cast(str, mapped["job_id"])] = mapped
+            rows = cast(list[Mapping[str, object]], await cursor.fetchall())
             recoveries: list[RunRecovery] = []
             for row in rows:
-                job_id = cast(str, row["job_id"])
-                recovery = await _recover_current_run(
-                    db,
-                    job_id=job_id,
-                    expected_run_id=cast(str | None, row["current_run_id"]),
-                    heartbeat_cutoff=cutoff,
-                    recovered_at=recovered_at,
-                    prefetched=prefetched_by_id.get(job_id),
-                )
+                recovery = await _recover_running_job(db, row, recovered_at)
                 if recovery is not None:
                     recoveries.append(recovery)
             return recoveries

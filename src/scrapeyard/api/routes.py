@@ -94,7 +94,6 @@ from scrapeyard.scheduler.cron import (
     ManualTriggerConflictError,
     ScheduledJobLifecycleError,
     SchedulerService,
-    SchedulerUnavailableError,
 )
 from scrapeyard.storage.job_store import AdmissionCapacityError, DuplicateJobError
 from scrapeyard.storage.protocols import ErrorStore, JobStore, ResultStore
@@ -648,8 +647,6 @@ async def trigger_job(
         raise_json_error(404, f"Job {job_id!r} not found")
     except (AdmissionCapacityError, MemoryError):
         raise_json_error(503, "Server at capacity — try again later", headers={"Retry-After": "5"})
-    except SchedulerUnavailableError as exc:
-        raise_json_error(503, str(exc))
     except (ManualTriggerConflictError, ScheduledJobLifecycleError) as exc:
         raise_json_error(409, str(exc))
     except SecretKeyConfigurationError:

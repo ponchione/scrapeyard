@@ -665,7 +665,6 @@ class _JobRunsMixin(_JobStoreBase):
         new_run_id: str,
         new_trigger: str,
         queued_at: datetime,
-        stale_before: datetime | None = None,
         expected_config_yaml: str | None = None,
         require_schedule_enabled: bool = False,
     ) -> bool:
@@ -687,10 +686,6 @@ class _JobRunsMixin(_JobStoreBase):
             expected_status,
             expected_run_id,
         ]
-        stale_clause = ""
-        if stale_before is not None:
-            stale_clause = " AND (updated_at IS NULL OR updated_at <= ?)"
-            params.append(fmt_dt(stale_before))
         config_clause = ""
         if expected_hash is not None:
             config_clause = " AND config_hash = ?"
@@ -704,7 +699,6 @@ class _JobRunsMixin(_JobStoreBase):
                    WHERE job_id = ?
                      AND status = ?
                      AND current_run_id IS ?"""
-                + stale_clause
                 + config_clause
                 + schedule_clause,
                 params,

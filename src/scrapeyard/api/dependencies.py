@@ -328,13 +328,7 @@ def get_scheduler() -> SchedulerService:
         worker_pool=get_worker_pool(),
         job_store=get_job_store(),
         jitter_max_seconds=settings.scheduler_jitter_max_seconds,
-        queued_claim_timeout_seconds=settings.workers_queued_claim_timeout_seconds,
-        running_heartbeat_timeout_seconds=(
-            settings.workers_running_heartbeat_timeout_seconds
-        ),
-        result_store=get_result_store(),
         misfire_grace_seconds=settings.scheduler_misfire_grace_seconds,
-        webhook_notifier=get_webhook_dispatcher(),
     )
 
 

@@ -1939,11 +1939,11 @@ Set limits to match host capacity:
 Queued delivery replacement and running execution recovery use independent
 clocks. `SCRAPEYARD_WORKERS_QUEUED_CLAIM_TIMEOUT_SECONDS` applies only while a
 delivery has not been claimed. Once a worker atomically claims a run, its
-persisted `heartbeat_at` is authoritative and the scheduler may recover it only
-after `SCRAPEYARD_WORKERS_RUNNING_HEARTBEAT_TIMEOUT_SECONDS` without a
-successful refresh. A restart does not wait for that timeout: startup fails
-every run the previous process left running. The heartbeat interval must be no more than one third of
-the running timeout.
+persisted `heartbeat_at` is authoritative and periodic reconciliation may
+recover it only after `SCRAPEYARD_WORKERS_RUNNING_HEARTBEAT_TIMEOUT_SECONDS`
+without a successful refresh. A restart does not wait for that timeout: startup
+fails every run the previous process left running. The heartbeat interval must
+be no more than one third of the running timeout.
 
 ### Scheduled-job lifecycle and timezones
 
@@ -2530,8 +2530,8 @@ does it stop startup: the service starts, retries the row on each periodic
 pass, and reports not ready while those passes fail. Repaired rows
 are committed before webhook dispatcher startup reads and schedules pending
 deliveries. Redis then connects, stale queued deliveries are reconciled, and
-only then does APScheduler start. Scheduler-triggered stale-running recovery
-also invokes terminal-intent repair before replacing the run.
+only then does APScheduler start. A trigger never replaces an active run; the
+two reconciliation loops free a stalled one, and the next trigger then runs.
 
 Result data has unavoidable cross-system boundaries. `results.json` is written
 on the filesystem before `results_meta.db` commits, and both precede the

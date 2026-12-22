@@ -150,7 +150,8 @@ AND NOT EXISTS (
 )
 """
 
-_OLD_STALE_RUNNING = """SELECT jobs.job_id, jobs.current_run_id
+_OLD_STALE_RUNNING = """SELECT jobs.job_id, jobs.current_run_id,
+       job_runs.status AS run_status, job_runs.heartbeat_at
 FROM jobs
 LEFT JOIN job_runs
   ON job_runs.job_id = jobs.job_id
@@ -370,11 +371,11 @@ async def test_stale_running_recovery_uses_indexes_and_keeps_results(statements,
     ])
     recovered: list[tuple[str, str | None]] = []
 
-    async def record_recovery(_db, *, job_id, expected_run_id, **_kwargs):
-        recovered.append((job_id, expected_run_id))
+    async def record_recovery(_db, row, _recovered_at):
+        recovered.append((row["job_id"], row["current_run_id"]))
         return None
 
-    monkeypatch.setattr(job_recovery_module, "_recover_current_run", record_recovery)
+    monkeypatch.setattr(job_recovery_module, "_recover_running_job", record_recovery)
     expected = [
         ("missing-run", "m-run"),
         ("stale-tie", "st-run"),
@@ -395,7 +396,7 @@ async def test_stale_running_recovery_uses_indexes_and_keeps_results(statements,
 
         new_rows = await _rows("jobs.db", sql, params)
         assert new_rows == await _rows("jobs.db", old_sql, params)
-        assert new_rows == expected[:limit]
+        assert [row[:2] for row in new_rows] == expected[:limit]
         assert recovered == expected[:limit]
 
         plan = await _plan("jobs.db", sql, params)

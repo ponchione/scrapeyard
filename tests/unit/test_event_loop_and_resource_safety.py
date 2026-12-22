@@ -486,7 +486,6 @@ async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch)
     scheduler = main_module.build_runtime_services().scheduler
     monkeypatch.setattr(scheduler, "_job_store", job_store)
     monkeypatch.setattr(scheduler, "_pool", worker_pool)
-    monkeypatch.setattr(scheduler, "_result_store", result_store)
 
     reveal_calls = _install_reveal_counter(
         monkeypatch, secret_envelope, job_rows, job_store_module
