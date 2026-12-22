@@ -69,6 +69,7 @@ from scrapeyard.queue.running_reconciliation import (
     start_running_reconciliation_loop,
 )
 from scrapeyard.queue.terminal_reconciliation import (
+    TerminalIntentReconciliationError,
     reconcile_terminal_webhook_intents,
 )
 from scrapeyard.runtime.background import BackgroundLoopMonitor
@@ -177,12 +178,15 @@ def _shutdown_readiness_probe_executor() -> None:
 
 
 async def _recover_stale_running_jobs() -> None:
-    """Fail stale running jobs/runs before workers and scheduler start."""
-    settings = get_settings()
+    """Fail every run a previous process left running.
+
+    This process holds the instance lock and has started no worker, so a run
+    marked running has no owner, however recent its heartbeat.
+    """
     await recover_stale_running_batch(
         job_store=get_job_store(),
-        heartbeat_timeout_seconds=settings.workers_running_heartbeat_timeout_seconds,
-        batch_size=settings.workers_running_reconciliation_batch_size,
+        heartbeat_timeout_seconds=0,
+        batch_size=get_settings().workers_running_reconciliation_batch_size,
         recovered_at=utc_now(),
         log=logger,
     )
@@ -217,10 +221,23 @@ async def _startup_runtime_services(app: FastAPI) -> None:
     app.state.scheduler = services.scheduler
     app.state.webhook_dispatcher = services.webhook_dispatcher
     app.state.webhook_outbox_store = services.webhook_outbox_store
-    await reconcile_terminal_webhook_intents(
-        job_store=job_store,
-        result_store=services.result_store,
+    running_monitor = BackgroundLoopMonitor(
+        "running_reconciliation",
+        interval_seconds=settings.workers_running_reconciliation_interval_seconds,
     )
+    try:
+        await reconcile_terminal_webhook_intents(
+            job_store=job_store,
+            result_store=services.result_store,
+        )
+    except TerminalIntentReconciliationError as exc:
+        # One run whose webhook cannot be worked out must not keep every other
+        # job from running. The periodic pass retries it, and readiness fails
+        # if that fails too.
+        logger.error("Starting with an unresolved terminal webhook: %s", exc)
+        running_monitor.record_failure(exc)
+    else:
+        running_monitor.record_success()
     await services.webhook_dispatcher.startup()
     services.worker_pool.on_runner_exit = _end_process_after_worker_loss
     await services.worker_pool.start()
@@ -229,11 +246,6 @@ async def _startup_runtime_services(app: FastAPI) -> None:
     app.state.stop_signal_hook = stop_hook
     init_rate_limiter(redis=services.worker_pool.redis)
     init_domain_guard(redis=services.worker_pool.redis)
-    running_monitor = BackgroundLoopMonitor(
-        "running_reconciliation",
-        interval_seconds=settings.workers_running_reconciliation_interval_seconds,
-    )
-    running_monitor.record_success()
     app.state.running_reconciliation_monitor = running_monitor
     queued_monitor = BackgroundLoopMonitor(
         "queued_reconciliation",

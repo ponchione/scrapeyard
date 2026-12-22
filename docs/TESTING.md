@@ -466,7 +466,7 @@ asserts convergence before removing only that scenario's Compose volumes.
 | Crash point | Persisted boundary | Required result after restart/reconciliation |
 | --- | --- | --- |
 | `after_enqueue_before_claim` | SQLite queued job and Redis priority payload exist; no claim | The same run is redelivered once and completes with its result. |
-| `after_claim_run_creation` | Parent and `job_runs` row are running | After the six-second qualification lease expires, startup fails the stale run and reconciles its failed webhook intent. |
+| `after_claim_run_creation` | Parent and `job_runs` row are running | Startup fails the interrupted run and reconciles its failed webhook intent. |
 | `during_target_execution` | Run owns execution but no terminal state | Startup fails the stale run; no second run row or concurrent owner appears. |
 | `after_result_artifact_write` | Atomic result file replacement completed; metadata insert has not | Startup fails the stale run; cleanup removes the unindexed orphan run directory after its one-second qualification grace; `/results` returns 404. |
 | `during_run_finalization` | Result file/metadata exist; terminal transaction has not started | Startup fails the stale run. The indexed result remains recoverable and queryable while job/run truth is terminal failed. |

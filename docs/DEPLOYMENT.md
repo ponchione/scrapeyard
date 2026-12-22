@@ -1940,7 +1940,8 @@ clocks. `SCRAPEYARD_WORKERS_QUEUED_CLAIM_TIMEOUT_SECONDS` applies only while a
 delivery has not been claimed. Once a worker atomically claims a run, its
 persisted `heartbeat_at` is authoritative and the scheduler may recover it only
 after `SCRAPEYARD_WORKERS_RUNNING_HEARTBEAT_TIMEOUT_SECONDS` without a
-successful refresh. The heartbeat interval must be no more than one third of
+successful refresh. A restart does not wait for that timeout: startup fails
+every run the previous process left running. The heartbeat interval must be no more than one third of
 the running timeout.
 
 ### Scheduled-job lifecycle and timezones
@@ -2512,7 +2513,7 @@ the run plus its scrubbed tombstones. API `run_count` is a lifetime counter and
 compaction therefore does not change either value or require a full-history
 aggregation for `GET /jobs`.
 
-At startup Scrapeyard first repairs stale running state, then scans terminal
+At startup Scrapeyard first fails interrupted runs, then scans terminal
 runs in deterministic retry/completion/job/run order. Every accepted run owns
 an encrypted immutable `job_runs.config_yaml` snapshot whose SHA-256 must match
 the run's persisted configuration hash; webhook applicability is parsed from
@@ -2523,8 +2524,9 @@ a still-current parent left as `running`, and inserts a missing deterministic
 intent. A config parse or hash mismatch fails closed rather than silently
 guessing, but the candidate receives a durable retry timestamp and processing
 continues through the batch. Untouched candidates sort ahead on the next
-bounded pass, so one damaged row cannot indefinitely block later repair.
-Repaired rows
+bounded pass, so one damaged row cannot indefinitely block later repair. Nor
+does it stop startup: the service starts, retries the row on each periodic
+pass, and reports not ready while those passes fail. Repaired rows
 are committed before webhook dispatcher startup reads and schedules pending
 deliveries. Redis then connects, stale queued deliveries are reconciled, and
 only then does APScheduler start. Scheduler-triggered stale-running recovery

@@ -41,7 +41,7 @@ class TerminalIntentReconciliationSummary:
 
 
 class TerminalIntentReconciliationError(RuntimeError):
-    """Raised when startup cannot safely determine or persist required intent."""
+    """Raised after a full batch when some run's intent could not be determined or saved."""
 
     def __init__(
         self,

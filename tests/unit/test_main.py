@@ -29,6 +29,7 @@ from scrapeyard.queue.reconciliation import (
     QueuedReconciliationError,
     QueuedReconciliationSummary,
 )
+from scrapeyard.queue.terminal_reconciliation import TerminalIntentReconciliationError
 from scrapeyard.runtime.health import ProbeResult
 from scrapeyard.runtime.instance_guard import SingleInstanceError
 from scrapeyard.storage.types import RunRecovery
@@ -355,8 +356,9 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
     main_module.setup_logging.assert_called_once_with("/tmp/logs", "DEBUG")
     main_module.init_db.assert_awaited_once_with(str(tmp_path / "db"))
     main_module.migrate_persisted_secrets.assert_awaited_once_with()
+    # No timeout: whatever a previous process left running has no owner now.
     job_store.recover_stale_running_jobs.assert_awaited_once_with(
-        now - timedelta(seconds=600),
+        now,
         now,
         limit=100,
     )
@@ -962,6 +964,23 @@ async def test_startup_connects_redis_then_reconciles_before_scheduler(monkeypat
     assert ended == []
     pool.on_runner_exit(ConnectionError("Redis went away"))
     assert ended == [("the embedded worker ended (ConnectionError)", 40)]
+
+
+@pytest.mark.asyncio
+async def test_unresolved_terminal_webhook_does_not_stop_the_service_starting(monkeypatch):
+    app = FastAPI()
+    hooks = _patch_startup_services(
+        monkeypatch,
+        reconcile_terminal=AsyncMock(
+            side_effect=TerminalIntentReconciliationError("webhook secret is gone")
+        ),
+    )
+
+    await main_module._startup_runtime_services(app)
+
+    hooks.webhook_dispatcher.startup.assert_awaited_once()
+    hooks.scheduler.start.assert_awaited_once()
+    assert app.state.running_reconciliation_monitor.consecutive_failures == 1
 
 
 @pytest.mark.asyncio
