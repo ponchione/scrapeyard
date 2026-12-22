@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.server
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import tarfile
+import threading
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -778,6 +781,97 @@ def test_upload_release_r2_creates_missing_work_root_before_mktemp(tmp_path: Pat
     assert work_root.is_dir()
     assert work_root.stat().st_mode & 0o777 == 0o700
     assert list(work_root.iterdir()) == []
+
+
+class _Store(http.server.BaseHTTPRequestHandler):
+    """An R2 stand-in that never replaces an object and can lose an answer."""
+
+    objects: dict[str, bytes]
+    lose_answers: bool
+
+    def do_PUT(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        name = self.path.rsplit("/", 1)[-1]
+        if name in self.objects:
+            self._answer(412)
+            return
+        self.objects[name] = body
+        if self.lose_answers:
+            self.close_connection = True
+        else:
+            self._answer(200)
+
+    def do_HEAD(self) -> None:
+        body = self.objects.get(self.path.rsplit("/", 1)[-1])
+        self._answer(404 if body is None else 200, body or b"")
+
+    def _answer(self, status: int, body: bytes = b"") -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"')
+        self.end_headers()
+
+    def log_message(self, *_args: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize("script_name", ["backup-upload-r2.sh", "upload-release-r2.sh"])
+@pytest.mark.parametrize("stored", ["nothing", "the archive alone", "other bytes"])
+def test_an_upload_the_store_already_has_counts_only_with_the_same_bytes(
+    tmp_path: Path, script_name: str, stored: str
+) -> None:
+    name = f"scrapeyard-release-{'e' * 40}"
+    archive = tmp_path / f"{name}.tar.zst"
+    archive.write_bytes(b"archive-bytes")
+    checksum = tmp_path / f"{archive.name}.sha256"
+    checksum.write_text(f"{hashlib.sha256(b'archive-bytes').hexdigest()}  {archive.name}\n")
+    before = {
+        "nothing": {},
+        "the archive alone": {archive.name: b"archive-bytes"},
+        "other bytes": {archive.name: b"brchive-bytes"},
+    }[stored]
+
+    class Store(_Store):
+        objects = dict(before)
+        lose_answers = True
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    store = tmp_path / "backup-store.json"
+    store.write_text(
+        json.dumps(
+            {
+                "access_key_id": "key",
+                "secret_access_key": "secret",
+                "endpoint": f"http://127.0.0.1:{server.server_port}",
+                "bucket": "backups",
+            }
+        )
+    )
+    script = tmp_path / script_name
+    text = (REPO_ROOT / "security" / script_name).read_text(encoding="utf-8")
+    text = text.replace("store=/etc/scrapeyard/backup-store.json", f"store={store}")
+    text = text.replace("work_root=/var/backups/scrapeyard", f"work_root={tmp_path / 'work'}")
+    script.write_text(re.sub(r"--retry-delay \d+", "--retry-delay 1", text), encoding="utf-8")
+    arguments = [str(archive)] if script_name.startswith("backup") else [name, str(archive)]
+    try:
+        result = subprocess.run(
+            ["bash", str(script), *arguments], capture_output=True, text=True, check=False
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if stored == "other bytes":
+        assert result.returncode == 1
+        assert "already holds another" in result.stderr
+        assert Store.objects == before
+    else:
+        assert result.returncode == 0, result.stderr
+        assert Store.objects == {
+            archive.name: b"archive-bytes",
+            checksum.name: checksum.read_bytes(),
+        }
 
 
 # ---------------------------------------------------------------------------

@@ -26,6 +26,13 @@ s3() {
     curl --config - --silent --show-error --output /dev/null --write-out '%{http_code}' \
       --aws-sigv4 "aws:amz:auto:s3" "$@" "$(read_store endpoint)/$(read_store bucket)/$key"
 }
+# holds KEY FILE: whether the store's KEY has FILE's size and MD5, which is the
+# ETag of an object sent in one PUT.
+holds() {
+  [[ $(s3 "$1" --head --max-time 60 --retry 3 --retry-all-errors --retry-delay 10 \
+    --write-out '%{http_code} %header{content-length} %header{etag}') == \
+    "200 $(stat -c %s "$2") \"$(md5sum < "$2" | cut -d' ' -f1)\"" ]]
+}
 present=0
 for suffix in .tar.zst .tar.zst.sha256; do
   code=$(s3 "releases/$name$suffix" --head --max-time 60 --retry 3 --retry-all-errors --retry-delay 10)
@@ -61,7 +68,11 @@ for file in "$archive" "$archive.sha256"; do
     -H 'If-None-Match: *' --upload-file "$file")
   case $code in
     200) echo "uploaded $key ($(stat -c %s "$file") bytes)" ;;
-    409|412) echo "$key is already in the store (HTTP $code); it is not replaced" >&2; exit 1 ;;
+    409|412)
+      holds "$key" "$file" ||
+        { echo "the store already holds another $key (HTTP $code); it is not replaced" >&2; exit 1; }
+      echo "$key is already in the store, with the same bytes"
+      ;;
     *) echo "upload of $key failed: HTTP $code" >&2; exit 1 ;;
   esac
 done
