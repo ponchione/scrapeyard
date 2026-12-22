@@ -2288,9 +2288,9 @@ of names plus lookahead in memory. Empty and malformed parents also consume the
 filesystem page budget, so they cannot prevent progress to later runs. Selecting
 a page still enumerates the parent directory's names, with cooperative deadline
 checks; allow enough cleanup time for that enumeration on very large directories.
-Destructive reconciliation opportunistically removes empty job/project parents
-with non-following `rmdir` calls, including parents left by retention. Nonempty
-or racing parents remain for a later pass; the results root is never removed.
+Retention, result deletion and destructive reconciliation remove job/project
+parents they leave empty, with non-following `rmdir` calls. Nonempty or racing
+parents remain for a later destructive reconciliation; the results root is never removed.
 These empty-parent removals do not count as removed run artifacts.
 
 An unreferenced directory is eligible only when the run directory and every

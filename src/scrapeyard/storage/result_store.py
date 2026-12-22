@@ -567,10 +567,7 @@ class LocalResultStore:
             # (recoverable) rather than orphaned metadata rows pointing to
             # missing files. The database context has exited here so filesystem
             # latency cannot block unrelated metadata access.
-            await cleanup_safe_to_thread(
-                remove_directories,
-                removal_paths,
-            )
+            await cleanup_safe_to_thread(self._remove_run_dirs, removal_paths)
         if lookup_error is not None:
             raise lookup_error
         return len(inactive_rows)
@@ -598,7 +595,7 @@ class LocalResultStore:
             rows,
             additional_paths,
         )
-        await cleanup_safe_to_thread(remove_directories, paths)
+        await cleanup_safe_to_thread(self._remove_run_dirs, paths)
         if rows:
             async with get_db("results_meta.db") as db, db_transaction(db):
                 await self._delete_metadata_ids(db, rows)
@@ -1243,6 +1240,11 @@ class LocalResultStore:
         except FilesystemDeadlineReached:
             return scanned_entries, False
         return scanned_entries, True
+
+    def _remove_run_dirs(self, paths: Sequence[Path]) -> None:
+        remove_directories(paths)
+        for job_dir in {path.parent for path in paths}:
+            self._prune_empty_namespace((job_dir.parent.name, job_dir.name))
 
     def _prune_empty_namespace(self, parts: tuple[str, ...]) -> None:
         """Best-effort rmdir of a job/project, without following symlinks."""

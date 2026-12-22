@@ -116,6 +116,7 @@ async def scrape_task(
             if not claimed:
                 return
             metric_claimed = True
+            context.budget.check_deadline()
             qualification_checkpoint("after_claim_run_creation")
             heartbeat = RunHeartbeat(
                 job_store=job_store,
@@ -298,7 +299,6 @@ async def _mark_run_started(
             context.run_id,
         )
         return False
-    context.budget.check_deadline()
     return True
 
 

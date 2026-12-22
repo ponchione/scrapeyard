@@ -238,6 +238,9 @@ async def _startup_runtime_services(app: FastAPI) -> None:
         running_monitor.record_failure(exc)
     else:
         running_monitor.record_success()
+    # Created here so that their capacity metrics are right before first use.
+    get_run_thread_pool()
+    get_result_response_thread_pool()
     await services.webhook_dispatcher.startup()
     services.worker_pool.on_runner_exit = _end_process_after_worker_loss
     await services.worker_pool.start()

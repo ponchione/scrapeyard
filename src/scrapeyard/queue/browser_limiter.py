@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from scrapeyard.engine.browser_pool import current_browser_pool
 from scrapeyard.queue.memory import memory_headroom_mb
 from scrapeyard.runtime.metrics import MEMORY_DEFERRALS
 
@@ -36,6 +37,10 @@ class BrowserExecutionLimiter:
             # reserve headroom even before browser RSS becomes visible.
             while memory_headroom_mb(self._memory_limit_mb) <= (self._active + 1) * self._memory_reserve_mb:
                 MEMORY_DEFERRALS.labels("browser").inc()
+                # Runs that each kept idle browsers while waiting here would
+                # wait for memory that only they could free.
+                if (pool := current_browser_pool()) is not None:
+                    await pool.close_idle()
                 await asyncio.sleep(1)
             self._active += 1
             try:
