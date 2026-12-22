@@ -1451,9 +1451,12 @@ write-only R2 permission. The lock is what keeps a compromised host from
 removing the backups it made earlier, for 35 days. Checked on the host with a
 probe object, 2026-10-21: a second upload of the same name, an overwrite
 without `If-None-Match` and a `DELETE` each answered 409, and the object
-read back unchanged. The hook takes 409 and 412 as "already in the store",
-fails the run and replaces nothing; it never deletes, so the lock cannot
-make it fail on a deletion.
+read back unchanged. On 409 or 412 the hook asks for the object's size and
+ETag, which is the MD5 of a file sent in one `PUT` (checked against four
+stored files, 2026-12-22). An object with this file's bytes counts as sent,
+since `curl` repeats an upload whose answer was lost and is then refused; any
+other fails the run. Nothing is replaced; the hook never deletes, so the lock
+cannot make it fail on a deletion.
 
 **Cost** (Cloudflare's list prices on 2026-10-21): initial archives were about
 14 MB/day (~0.5 GB over 36 days); in steady state (audited 2026-12-15) the 39
@@ -1499,7 +1502,10 @@ as it is, and the command succeeds. With `ARCHIVE`, the release workflow's
 `scrapeyard-release-<commit>.tar.zst`, those bytes are uploaded, so the
 store's checksum is the run's. Without it the retained directory is packed
 at the lowest CPU and I/O priority (3 min 15 s of CPU for `e31e6a3`) in
-`/var/backups/scrapeyard`, and the pack is removed afterwards.
+`/var/backups/scrapeyard`, and the pack is removed afterwards. When a run was
+cut off between the two objects, run it again with the same `ARCHIVE`: it
+finds its archive there and adds the checksum, while a new pack has other
+bytes and is refused.
 
 **Pruning retained releases** (2026-10-21). The host keeps the running
 release, the one to roll back to, and any other only for a reason. Before

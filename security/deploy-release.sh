@@ -257,7 +257,7 @@ say "promoted $NAME; the host check passes, the public path included"
 
 # 7. The release that runs and the one to roll back to, both off the host.
 timeout --kill-after=10 "$UPLOAD_LIMIT" "$UPLOAD_TOOL" "$NAME" "$WORK/$FILE" ||
-  fail "$NAME runs, but it did not reach the store; run scrapeyard-release-upload $NAME" 3
+  fail "$NAME runs, but it did not reach the store; run scrapeyard-release-upload $NAME ARCHIVE with this same $FILE: a new pack has other bytes, which a half-sent release refuses" 3
 timeout --kill-after=10 "$UPLOAD_LIMIT" "$UPLOAD_TOOL" "$(basename -- "$PREVIOUS")" ||
   fail "$NAME runs, but the rollback release did not reach the store; run scrapeyard-release-upload $(basename -- "$PREVIOUS")" 3
 say "$NAME and its rollback $(basename -- "$PREVIOUS") are in the store"

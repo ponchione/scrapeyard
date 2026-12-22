@@ -34,6 +34,10 @@ Bug fixes:
   old redaction could show secrets held in inline mappings.
 - **Operations:** Redis runs with `no-new-privileges`, like the other services.
   A failed smoke test no longer skips the security scan.
+- **R2 uploads:** a backup or release whose upload was stored but whose answer
+  was lost no longer fails the run, and a release sent without its checksum can
+  be completed by running the upload again. Reinstall `backup-upload-r2.sh`,
+  `upload-release-r2.sh` and `deploy-release.sh` on the host.
 
 Behavior changes:
 - `SCRAPEYARD_WEBHOOK_CLIENT_CACHE_MAX_SIZE` and
