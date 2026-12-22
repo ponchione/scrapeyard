@@ -1,10 +1,21 @@
 """Root test configuration — sets safe temp directories for all tests."""
 
 import ipaddress
+import os
 import socket
 import warnings
 
 import pytest
+
+
+def pytest_configure():
+    """Create fixture files the way CI does, whatever the developer's umask.
+
+    The release scripts refuse group-writable files, and 0002 is the default
+    umask of an ordinary Debian or Ubuntu account.
+    """
+    os.umask(0o022)
+
 
 _real_getaddrinfo = socket.getaddrinfo
 # Reserved documentation names (RFC 2606) that resolve publicly in real DNS.
