@@ -43,9 +43,13 @@ def _budget(*, fetched_bytes: int = 1024, duration: float = 5) -> RunBudget:
 
 
 @pytest.fixture(autouse=True)
-def _ready_headers(monkeypatch) -> None:
-    """Loading the header generator takes longer than some of these tests' budgets."""
+def _loaded_dependencies(monkeypatch) -> None:
+    """A process's first fetch loads data that exceeds some of these tests' limits.
+
+    The header generator takes too long, and the public suffix list too much memory.
+    """
     monkeypatch.setattr(basic_fetch, "generate_headers", lambda **_kwargs: {"User-Agent": "test"})
+    basic_fetch.OFFLINE_TLD_EXTRACTOR("example.com")
 
 
 async def _fetch(url: str, call_kwargs: dict[str, Any], *, budget: RunBudget | None):
