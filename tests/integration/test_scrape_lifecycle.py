@@ -409,18 +409,9 @@ async def test_sync_scrape_returns_202_when_timeout_expires(client, monkeypatch)
     original_poll_delay = settings.sync_poll_delay_seconds
     settings.sync_timeout_seconds = 0
     settings.sync_poll_delay_seconds = 0.25
-    observed: dict[str, float | int | None] = {}
-
-    class _SlowQueuedJob:
-        async def result(self, timeout: float | None = None, *, poll_delay: float = 0.5) -> None:
-            observed["timeout"] = timeout
-            observed["poll_delay"] = poll_delay
-            if timeout == 0:
-                raise TimeoutError
-            await asyncio.sleep(0.01)
 
     async def _enqueue(*_args, **_kwargs):
-        return _SlowQueuedJob()
+        return None
 
     monkeypatch.setattr(pool, "enqueue", _enqueue)
 
@@ -438,8 +429,6 @@ async def test_sync_scrape_returns_202_when_timeout_expires(client, monkeypatch)
     payload = response.json()
     assert payload["status"] == "queued"
     assert payload["poll_url"].startswith("/results/")
-    assert observed["timeout"] == 0
-    assert observed["poll_delay"] == 0.25
 
 
 @pytest.mark.asyncio

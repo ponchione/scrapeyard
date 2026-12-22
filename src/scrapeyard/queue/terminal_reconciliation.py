@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections import Counter
 from dataclasses import dataclass
 
 from scrapeyard.common.time import utc_now
@@ -59,13 +60,12 @@ def _log_candidate(
     level: int,
     message: str,
     candidate: TerminalWebhookCandidate,
-    *,
-    event: str,
-    delivery_id: str,
     action: str,
+    *,
+    delivery_id: str | None = None,
     error_type: str | None = None,
 ) -> None:
-    error_part = f" error_type={error_type}" if error_type is not None else ""
+    event = f"job.{candidate.status.value}"
     logger.log(
         level,
         "%s job_id=%s run_id=%s event=%s delivery_id=%s "
@@ -74,47 +74,33 @@ def _log_candidate(
         candidate.job_id,
         candidate.run_id,
         event,
-        delivery_id,
+        delivery_id
+        or deterministic_delivery_id(
+            job_id=candidate.job_id, run_id=candidate.run_id, event=event
+        ),
         candidate.status.value,
         action,
-        error_part,
+        f" error_type={error_type}" if error_type is not None else "",
     )
 
 
 async def _load_result_metadata(
-    result_store: ResultStore,
-    candidate: TerminalWebhookCandidate,
-    *,
-    event: str,
-    delivery_id: str,
-) -> tuple[ResultMetadata | None, bool]:
+    result_store: ResultStore, candidate: TerminalWebhookCandidate
+) -> ResultMetadata | None:
     try:
-        metadata = await result_store.get_result_metadata(
-            candidate.job_id,
-            candidate.run_id,
-        )
+        metadata = await result_store.get_result_metadata(candidate.job_id, candidate.run_id)
     except Exception as exc:
         _log_candidate(
-            logging.WARNING,
-            "Terminal webhook result metadata unavailable",
-            candidate,
-            event=event,
-            delivery_id=delivery_id,
-            action="fallback_to_jobs_db",
-            error_type=type(exc).__name__,
+            logging.WARNING, "Terminal webhook result metadata unavailable", candidate,
+            "fallback_to_jobs_db", error_type=type(exc).__name__,
         )
-        return None, True
+        return None
     if metadata is None:
         _log_candidate(
-            logging.WARNING,
-            "Terminal webhook result metadata missing",
-            candidate,
-            event=event,
-            delivery_id=delivery_id,
-            action="fallback_to_jobs_db",
+            logging.WARNING, "Terminal webhook result metadata missing", candidate,
+            "fallback_to_jobs_db",
         )
-        return None, True
-    return metadata, False
+    return metadata
 
 
 def _declares_webhook(config_yaml: str) -> bool:
@@ -125,12 +111,7 @@ def _declares_webhook(config_yaml: str) -> bool:
         return True
 
 
-async def _load_terminal_config(
-    candidate: TerminalWebhookCandidate,
-    *,
-    event: str,
-    delivery_id: str,
-) -> ScrapeConfig | None:
+async def _load_terminal_config(candidate: TerminalWebhookCandidate) -> ScrapeConfig | None:
     """Load the run's config, or ``None`` when it declares no webhook.
 
     A config can stop loading after the run ends, for example when a referenced
@@ -159,46 +140,14 @@ async def reconcile_terminal_webhook_intents(
     Result metadata is optional enrichment and never gates intent creation.
     """
 
-    candidates = (
-        await job_store.list_terminal_webhook_candidates()
-        if batch_size is None
-        else await job_store.list_terminal_webhook_candidates(limit=batch_size)
-    )
-    counts = {
-        "required": 0,
-        "existing": 0,
-        "repaired": 0,
-        "not_required": 0,
-        "race_noop": 0,
-        "metadata_missing": 0,
-        "parent_converged": 0,
-    }
+    candidates = await job_store.list_terminal_webhook_candidates(limit=batch_size)
+    counts: Counter[str] = Counter()
     first_failure: tuple[TerminalWebhookCandidate, Exception] | None = None
 
     for candidate in candidates:
-        event = f"job.{candidate.status.value}"
-        delivery_id = deterministic_delivery_id(
-            job_id=candidate.job_id,
-            run_id=candidate.run_id,
-            event=event,
+        _log_candidate(
+            logging.INFO, "Terminal webhook run inspected", candidate, "inspect_terminal_run"
         )
-
-        def _log(
-            level: int,
-            message: str,
-            action: str,
-            *,
-            log_delivery_id: str = delivery_id,
-            error_type: str | None = None,
-            _candidate: TerminalWebhookCandidate = candidate,
-            _event: str = event,
-        ) -> None:
-            _log_candidate(
-                level, message, _candidate,
-                event=_event, delivery_id=log_delivery_id, action=action, error_type=error_type,
-            )
-
-        _log(logging.INFO, "Terminal webhook run inspected", "inspect_terminal_run")
         try:
             delivery = None
             if candidate.existing_delivery_id is not None:
@@ -209,17 +158,15 @@ async def reconcile_terminal_webhook_intents(
                     raise ValueError(
                         "Persisted job config no longer matches the terminal run config hash"
                     )
-                config = await _load_terminal_config(candidate, event=event, delivery_id=delivery_id)
+                config = await _load_terminal_config(candidate)
                 if (
                     config is not None
                     and config.webhook is not None
                     and should_fire(config.webhook, candidate.status)
                 ):
                     counts["required"] += 1
-                    metadata, metadata_missing = await _load_result_metadata(
-                        result_store, candidate, event=event, delivery_id=delivery_id,
-                    )
-                    counts["metadata_missing"] += int(metadata_missing)
+                    metadata = await _load_result_metadata(result_store, candidate)
+                    counts["metadata_missing"] += metadata is None
                     delivery = build_terminal_webhook_delivery(
                         config=config,
                         config_hash=candidate.config_hash,
@@ -242,29 +189,32 @@ async def reconcile_terminal_webhook_intents(
 
             if result.action is TerminalIntentAction.created:
                 counts["repaired"] += 1
-                _log(
-                    logging.WARNING, "Terminal webhook missing intent repaired",
-                    "missing_intent_repaired", log_delivery_id=result.delivery_id or delivery_id,
+                _log_candidate(
+                    logging.WARNING, "Terminal webhook missing intent repaired", candidate,
+                    "missing_intent_repaired", delivery_id=result.delivery_id,
                 )
             elif result.action is TerminalIntentAction.existing:
                 counts["existing"] += 1
-                _log(
-                    logging.INFO, "Terminal webhook intent already exists",
+                _log_candidate(
+                    logging.INFO, "Terminal webhook intent already exists", candidate,
                     "existing_tombstone_noop" if candidate.existing_delivery_scrubbed_at is not None else "existing_intent_noop",
-                    log_delivery_id=result.delivery_id or candidate.existing_delivery_id or delivery_id,
+                    delivery_id=result.delivery_id or candidate.existing_delivery_id,
                 )
             elif result.action is TerminalIntentAction.not_required:
                 counts["not_required"] += 1
-                _log(logging.INFO, "Terminal webhook intent not required", "config_not_applicable_noop")
+                _log_candidate(
+                    logging.INFO, "Terminal webhook intent not required", candidate,
+                    "config_not_applicable_noop",
+                )
             else:
                 counts["race_noop"] += 1
-                _log(
-                    logging.INFO, "Terminal webhook reconciliation CAS no-op",
+                _log_candidate(
+                    logging.INFO, "Terminal webhook reconciliation CAS no-op", candidate,
                     "existing_intent_race_noop" if candidate.existing_delivery_id is not None else "ownership_or_config_race_noop",
                 )
         except Exception as exc:
-            _log(
-                logging.ERROR, "Terminal webhook reconciliation failed",
+            _log_candidate(
+                logging.ERROR, "Terminal webhook reconciliation failed", candidate,
                 "continue_recovery_pass", error_type=type(exc).__name__,
             )
             if first_failure is None:

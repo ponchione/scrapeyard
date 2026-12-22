@@ -35,6 +35,7 @@ def _make_pool(**overrides: Any) -> WorkerPool:
         "memory_limit_mb": 0,
         "redis_settings": RedisSettings(host="localhost"),
         "queue_name": "test-queue",
+        "task_handler": AsyncMock(),
     }
     defaults.update(overrides)
     return WorkerPool(**defaults)
@@ -818,7 +819,7 @@ async def test_stop_during_a_run_fails_the_run_before_returning_within_grace(
         patch("scrapeyard.queue.worker.get_settings", return_value=make_settings_mock()),
     ):
         job_task = asyncio.create_task(
-            pool._run_job({}, "job-1", "run-1", run_id="run-1")
+            pool._run_job({}, "job-1", "run-1")
         )
         await asyncio.wait_for(target_started.wait(), timeout=5)
         running = await job_store.get_job_run("job-1", "run-1")
@@ -868,9 +869,8 @@ async def test_enqueue_routes_job_to_its_priority_queue():
     pool._redis = fake_redis
 
     with patch.object(pool, "_check_memory", return_value=True):
-        result = await pool.enqueue("job-1", priority="high", run_id="run-1")
+        await pool.enqueue("job-1", priority="high", run_id="run-1")
 
-    assert hasattr(result, "result")
     fake_redis.eval.assert_awaited_once()
     assert "test-queue:priority:high" in fake_redis.eval.await_args.args
     assert "123000" in fake_redis.eval.await_args.args
@@ -915,7 +915,7 @@ async def test_enqueue_payload_contains_identifiers_only_not_secret_bearing_yaml
 
 
 @pytest.mark.asyncio
-async def test_duplicate_enqueue_returns_routing_handle_without_second_delivery():
+async def test_duplicate_enqueue_is_accepted_without_second_delivery():
     pool = _make_pool()
     fake_redis = MagicMock(
         eval=AsyncMock(side_effect=[1, 0]),
@@ -926,23 +926,10 @@ async def test_duplicate_enqueue_returns_routing_handle_without_second_delivery(
     pool._redis = fake_redis
 
     with patch.object(pool, "_check_memory", return_value=True):
-        first = await pool.enqueue("job-1", priority="high", run_id="run-1")
-        duplicate = await pool.enqueue("job-1", priority="low", run_id="run-1")
+        await pool.enqueue("job-1", priority="high", run_id="run-1")
+        await pool.enqueue("job-1", priority="low", run_id="run-1")
 
-    assert hasattr(first, "result")
-    assert hasattr(duplicate, "result")
     assert fake_redis.eval.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_enqueue_requires_run_id():
-    pool = _make_pool()
-    pool._started = True
-    pool._redis = MagicMock(enqueue_job=AsyncMock(return_value=None))
-
-    with patch.object(pool, "_check_memory", return_value=True):
-        with pytest.raises(RuntimeError, match="requires a run_id"):
-            await pool.enqueue("job-1")
 
 
 @pytest.mark.asyncio
@@ -1020,38 +1007,6 @@ async def test_inspect_delivery_requires_connected_redis():
 
 
 @pytest.mark.asyncio
-async def test_priority_handle_caps_poll_sleep_at_hard_timeout():
-    pool = _make_pool()
-    pool._started = True
-    _stub_redis_delivery(pool, (QueueDeliveryState.queued, pool._priority_queues["high"]))
-    handle = await pool.enqueue("job-1", run_id="run-timeout")
-
-    started = time.monotonic()
-    with pytest.raises(asyncio.TimeoutError):
-        await handle.result(timeout=0.03, poll_delay=0.2)
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 0.1
-
-
-@pytest.mark.asyncio
-async def test_priority_handle_does_not_prefer_state_observed_after_deadline():
-    pool = _make_pool()
-    pool._started = True
-    execute = _stub_redis_delivery(
-        pool,
-        (QueueDeliveryState.queued, pool._priority_queues["high"]),
-        QueueDeliveryState.missing,
-    )
-    handle = await pool.enqueue("job-1", run_id="run-late-missing")
-
-    with pytest.raises(asyncio.TimeoutError):
-        await handle.result(timeout=0.03, poll_delay=0.2)
-
-    execute.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_cancel_run_reports_unavailable_without_redis():
     result = await _make_pool().cancel_run("run-1")
     assert result.outcome is QueueCancellationOutcome.unavailable
@@ -1072,7 +1027,6 @@ async def test_cancel_run_accepts_already_quiescent_delivery(state, outcome):
     result = await pool.cancel_run("run-1")
 
     assert result.outcome is outcome
-    assert result.final_state is state
 
 
 @pytest.mark.asyncio
@@ -1089,8 +1043,6 @@ async def test_cancel_run_aborts_running_delivery_and_verifies_quiescence():
         result = await pool.cancel_run("run-1")
 
     assert result.outcome is QueueCancellationOutcome.in_progress_cancelled
-    assert result.initial_state is QueueDeliveryState.in_progress
-    assert result.final_state is QueueDeliveryState.complete
     arq_job.abort.assert_awaited_once_with(timeout=3.5, poll_delay=0.1)
 
 
@@ -1145,7 +1097,6 @@ async def test_cancel_run_removes_an_unstarted_delivery_without_waiting_for_the_
         result = await pool.cancel_run("run-1")
 
     assert result.outcome is outcome
-    assert result.final_state is QueueDeliveryState.missing
     job_cls.assert_not_called()
     _script, key_count, *keys_and_args = pool._redis.eval.await_args.args
     assert keys_and_args[:2] == ["arq:in-progress:run-1", "arq:job:run-1"]
@@ -1196,14 +1147,6 @@ async def test_cancel_run_reports_redis_failure_without_raising():
 
 
 @pytest.mark.asyncio
-async def test_execute_without_task_handler_raises_instead_of_succeeding_silently():
-    pool = _make_pool()
-
-    with pytest.raises(RuntimeError, match="requires a task_handler"):
-        await pool._execute("job-1", run_id="run-1")
-
-
-@pytest.mark.asyncio
 async def test_memory_is_released_only_after_the_last_active_job_finishes():
     pool = _make_pool()
     release = {name: asyncio.Event() for name in ("job-1", "job-2")}
@@ -1213,7 +1156,7 @@ async def test_memory_is_released_only_after_the_last_active_job_finishes():
         if job_id == "job-2":
             raise RuntimeError("scrape crashed")
 
-    pool._execute = AsyncMock(side_effect=_execute)
+    pool._task_handler = AsyncMock(side_effect=_execute)
     with patch("scrapeyard.queue.pool.release_memory") as release_memory:
         tasks = [asyncio.create_task(pool._run_job({}, job_id, job_id)) for job_id in release]
         await asyncio.sleep(0)

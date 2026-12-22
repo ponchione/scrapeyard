@@ -51,7 +51,7 @@ from scrapeyard.api.routes import router
 from scrapeyard.api.scrape_submission import (
     IdempotencyContext,
     submit_scrape_job,
-    wait_for_persisted_job,
+    wait_for_terminal_status,
 )
 from scrapeyard.common.settings import get_settings
 from scrapeyard.config.schema import ExecutionMode, FailStrategy, FetcherType
@@ -636,18 +636,18 @@ async def test_delete_job_short_circuits_absent_and_unauthorized_without_write_r
 
 
 @pytest.mark.asyncio
-async def test_wait_for_persisted_job_returns_false_when_job_deleted_mid_wait() -> None:
+async def test_sync_wait_reads_a_job_deleted_meanwhile_as_cancelled() -> None:
     job_store = AsyncMock()
     job_store.get_job_metadata.side_effect = KeyError("deleted-job")
 
-    completed = await wait_for_persisted_job(
+    status = await wait_for_terminal_status(
         "deleted-job",
         job_store=job_store,
         timeout_seconds=5,
         poll_delay_seconds=0.01,
     )
 
-    assert completed is False
+    assert status is JobStatus.cancelled
 
 
 @pytest.mark.asyncio
@@ -662,14 +662,9 @@ async def test_submit_scrape_job_uses_metadata_and_handles_mid_wait_deletion() -
             run_id=job.current_run_id or "run-1",
         )
 
-    class _InstantHandle:
-        async def result(self, timeout=None, *, poll_delay=0.5):
-            return None
-
     job_store.create_idempotent_job.side_effect = create_idempotent
     job_store.get_job_metadata.side_effect = KeyError("deleted-mid-wait")
     job_store.get_job.side_effect = AssertionError("must not decrypt full job")
-    worker_pool.enqueue.return_value = _InstantHandle()
 
     submission = await submit_scrape_job(
         config_yaml="project: alpha",

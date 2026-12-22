@@ -254,7 +254,7 @@ async def _startup_runtime_services(app: FastAPI) -> None:
         "queued_reconciliation",
         interval_seconds=settings.workers_queued_reconciliation_interval_seconds,
     )
-    app.state.queued_reconciliation = await reconcile_stale_queued_jobs(
+    await reconcile_stale_queued_jobs(
         job_store=job_store,
         worker_pool=services.worker_pool,
         queued_claim_timeout_seconds=settings.workers_queued_claim_timeout_seconds,

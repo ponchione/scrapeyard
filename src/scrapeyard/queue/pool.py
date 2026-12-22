@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable, Protocol, cast
 
 from arq.connections import ArqRedis, RedisSettings, create_pool
 from arq.constants import abort_jobs_ss, in_progress_key_prefix, job_key_prefix, result_key_prefix
-from arq.jobs import Job, ResultNotFound, serialize_job
+from arq.jobs import Job, serialize_job
 from arq.utils import timestamp_ms
 from arq.worker import Worker, func
 from redis.exceptions import RedisError
@@ -138,57 +138,6 @@ async def _gather_and_log_task_outcomes(tasks: dict[str, asyncio.Task[Any]]) -> 
                 "Queue delivery %s ended with %s while the worker closed",
                 job_id,
                 type(outcome).__name__,
-            )
-
-
-class _PriorityJobHandle:
-    """Result handle that follows one run as admission moves it between queues."""
-
-    def __init__(self, pool: WorkerPool, run_id: str) -> None:
-        self._pool = pool
-        self._run_id = run_id
-
-    async def result(
-        self,
-        timeout: float | None = None,
-        *,
-        poll_delay: float = 0.5,
-    ) -> object:
-        deadline = MonotonicDeadline(timeout)
-        while True:
-            remaining = deadline.remaining
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError
-            state = await asyncio.wait_for(
-                self._pool.inspect_delivery(self._run_id),
-                timeout=remaining,
-            )
-            remaining = deadline.remaining
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError
-            if state is QueueDeliveryState.complete:
-                if self._pool.redis is None:
-                    raise RuntimeError("Redis disconnected while waiting for queue result")
-                # Result keys are global to the arq job identity; queue name is
-                # irrelevant once the result exists.
-                return cast(
-                    object,
-                    await asyncio.wait_for(
-                        Job(
-                            self._run_id,
-                            redis=self._pool.redis,
-                            _queue_name=self._pool._queue_name,
-                        ).result(timeout=0, poll_delay=poll_delay),
-                        timeout=remaining,
-                    ),
-                )
-            if state is QueueDeliveryState.missing:
-                raise ResultNotFound(
-                    "Not waiting for job result because the delivery is not in "
-                    "any configured priority queue"
-                )
-            await asyncio.sleep(
-                poll_delay if remaining is None else min(poll_delay, remaining)
             )
 
 
@@ -324,17 +273,6 @@ class _PriorityWorker(Worker):
         return True
 
 
-class QueueJobHandle(Protocol):
-    """Minimal async handle for waiting on queued job completion."""
-
-    async def result(
-        self,
-        timeout: float | None = None,
-        *,
-        poll_delay: float = 0.5,
-    ) -> object: ...
-
-
 class QueueTaskHandler(Protocol):
     """Typed first-party callback invoked by the arq adapter."""
 
@@ -358,7 +296,7 @@ class WorkerPool:
         memory_limit_mb: int,
         redis_settings: RedisSettings,
         queue_name: str,
-        task_handler: QueueTaskHandler | None = None,
+        task_handler: QueueTaskHandler,
         cancellation_grace_seconds: float = 10.0,
         payload_ttl_seconds: int = 604800,
         job_timeout_seconds: float = 300.0,
@@ -718,10 +656,10 @@ class WorkerPool:
         job_id: str,
         priority: str = "normal",
         *,
-        run_id: str | None = None,
+        run_id: str,
         trigger: str = "adhoc",
-    ) -> QueueJobHandle:
-        """Enqueue a scrape job and return a handle for awaiting completion."""
+    ) -> None:
+        """Queue one run's delivery, unless it is already queued or running."""
         if self._stopping:
             raise RuntimeError(
                 "WorkerPool cannot enqueue while a previous shutdown is unresolved"
@@ -735,8 +673,6 @@ class WorkerPool:
             raise RuntimeError("WorkerPool.enqueue() called but Redis pool is not connected")
         if priority not in self._priority_queues:
             raise ValueError(f"Unknown queue priority: {priority!r}")
-        if run_id is None:
-            raise RuntimeError("WorkerPool.enqueue() requires a run_id")
 
         enqueue_time_ms = timestamp_ms()
         payload = serialize_job(
@@ -765,7 +701,6 @@ class WorkerPool:
                 run_id,
             ),
         )
-        return _PriorityJobHandle(self, run_id)
 
     async def inspect_delivery(self, run_id: str) -> QueueDeliveryState:
         """Inspect one arq delivery by its run-scoped Redis job identity.
@@ -883,23 +818,13 @@ class WorkerPool:
                 phase,
                 err_part,
             )
-            return RunCancellationResult(
-                run_id, QueueCancellationOutcome.unavailable, initial
-            )
+            return RunCancellationResult(run_id, QueueCancellationOutcome.unavailable)
 
-        def _terminal(
-            state: QueueDeliveryState,
-            *,
-            initial: QueueDeliveryState | None = None,
-        ) -> RunCancellationResult | None:
+        def _terminal(state: QueueDeliveryState) -> RunCancellationResult | None:
             if state is QueueDeliveryState.complete:
-                return RunCancellationResult(
-                    run_id, QueueCancellationOutcome.complete, initial or state, state
-                )
+                return RunCancellationResult(run_id, QueueCancellationOutcome.complete)
             if state is QueueDeliveryState.missing:
-                return RunCancellationResult(
-                    run_id, QueueCancellationOutcome.missing, initial or state, state
-                )
+                return RunCancellationResult(run_id, QueueCancellationOutcome.missing)
             return None
 
         if self._redis is None:
@@ -943,10 +868,8 @@ class WorkerPool:
                     QueueDeliveryState.missing.value,
                     outcome.value,
                 )
-                return RunCancellationResult(
-                    run_id, outcome, initial, QueueDeliveryState.missing
-                )
-            if (terminal := _terminal(refreshed, initial=initial)) is not None:
+                return RunCancellationResult(run_id, outcome)
+            if (terminal := _terminal(refreshed)) is not None:
                 return terminal
             # It started in the meantime: abort it as a running delivery.
             initial = refreshed
@@ -982,7 +905,7 @@ class WorkerPool:
                 QueueCancellationOutcome.timeout.value,
                 self._cancellation_grace_seconds,
             )
-            return RunCancellationResult(run_id, QueueCancellationOutcome.timeout, initial)
+            return RunCancellationResult(run_id, QueueCancellationOutcome.timeout)
         except Exception as exc:
             return _unavailable(
                 "Run abort unavailable", "arq_abort", initial=initial, exc=exc
@@ -1015,10 +938,10 @@ class WorkerPool:
                 final.value,
                 outcome.value,
             )
-            return RunCancellationResult(run_id, outcome, initial, final)
+            return RunCancellationResult(run_id, outcome)
 
-        return _terminal(final, initial=initial) or RunCancellationResult(
-            run_id, QueueCancellationOutcome.timeout, initial, final
+        return _terminal(final) or RunCancellationResult(
+            run_id, QueueCancellationOutcome.timeout
         )
 
     @property
@@ -1097,8 +1020,7 @@ class WorkerPool:
         self,
         _ctx: dict[str, Any],
         job_id: str,
-        delivery_identity: str,
-        run_id: str | None = None,
+        run_id: str,
         *,
         needs_browser: bool = False,
         trigger: str = "adhoc",
@@ -1107,31 +1029,16 @@ class WorkerPool:
         # Retain this keyword for jobs already serialized in Redis. Browser
         # concurrency is enforced per target by the injected limiter.
         del needs_browser
-        effective_run_id = run_id or delivery_identity
         self._active_tasks += 1
         try:
-            await self._execute(
-                job_id, run_id=effective_run_id, trigger=trigger,
-            )
-        finally:
-            self._active_tasks -= 1
-            if self._active_tasks == 0:
-                release_memory()
-        return {"job_id": job_id}
-
-    async def _execute(
-        self,
-        job_id: str,
-        *,
-        run_id: str,
-        trigger: str = "adhoc",
-    ) -> None:
-        if self._task_handler is not None:
             await self._task_handler(
                 job_id,
                 run_id=run_id,
                 trigger=trigger,
                 browser_limiter=self._browser_limiter,
             )
-            return
-        raise RuntimeError("WorkerPool requires a task_handler to execute queued jobs")
+        finally:
+            self._active_tasks -= 1
+            if self._active_tasks == 0:
+                release_memory()
+        return {"job_id": job_id}

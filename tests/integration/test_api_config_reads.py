@@ -40,12 +40,8 @@ target:
 def queued_only(monkeypatch):
     """Accept submissions without running them, so only the API touches configs."""
 
-    class _Queued:
-        async def result(self, timeout: float | None = None, *, poll_delay: float = 0.5) -> None:
-            raise AssertionError("async submissions are never awaited")
-
-    async def _enqueue(*_args: Any, **_kwargs: Any) -> _Queued:
-        return _Queued()
+    async def _enqueue(*_args: Any, **_kwargs: Any) -> None:
+        return None
 
     monkeypatch.setattr(get_worker_pool(), "enqueue", _enqueue)
 

@@ -259,4 +259,5 @@ async def test_deleting_parent_is_not_terminal_reconciliation_candidate(store):
         new_run_id="run-2",
         new_trigger="adhoc",
         queued_at=NOW + timedelta(seconds=1),
+        expected_config_yaml=(await store.get_job("job-1")).config_yaml,
     )

@@ -243,6 +243,7 @@ async def claim_job_run(
         new_run_id=run_id,
         new_trigger=trigger,
         queued_at=ts,
+        expected_config_yaml=(await store.get_job(job_id)).config_yaml,
     )
     return await store.claim_run(run_id, job_id, trigger, config_hash, ts)
 

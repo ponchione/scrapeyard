@@ -14,7 +14,7 @@ from scrapeyard.engine.resilience import ResultValidator, ValidationResult
 from scrapeyard.engine.scrape_models import SELF_IMPOSED_ERROR_TYPES
 from scrapeyard.engine.scraper import TargetResult, TargetStatus
 from scrapeyard.engine.url_guard import redact_userinfo_in_url
-from scrapeyard.models.job import ActionTaken, ErrorType
+from scrapeyard.models.job import ActionTaken, ErrorRecord
 from scrapeyard.queue.cancellation import (
     CancellationCheckpoint,
     cancellation_checkpoint,
@@ -81,7 +81,7 @@ async def apply_validation(
         target_result: TargetResult,
         action: ActionTaken,
         message: str,
-    ) -> object:
+    ) -> ErrorRecord:
         return recorder.record_validation_failure(
             target_url=target_cfg.url,
             fetcher_used=target_cfg.fetcher.value,
@@ -96,13 +96,8 @@ async def apply_validation(
         _record_failure(1, result, ActionTaken.fail, validation.message)
         return _build_validation_failed_result(target_cfg, result, validation.message)
 
-    retry_error = recorder.record_validation_failure(
-        target_url=target_cfg.url,
-        fetcher_used=target_cfg.fetcher.value,
-        attempt=1,
-        result=result,
-        action=ActionTaken(validation.action.value),
-        message=validation.message,
+    retry_error = _record_failure(
+        1, result, ActionTaken(validation.action.value), validation.message
     )
 
     safe_url = redact_userinfo_in_url(target_cfg.url)
@@ -148,11 +143,14 @@ async def apply_validation(
     await cancellation_checkpoint(cancellation_guard, "after_validation_retry")
     if not retry_result.is_success:
         if replay or retry_result.error_type in SELF_IMPOSED_ERROR_TYPES:
-            recorder.record_uncounted_failure(
+            recorder.record_target_failure(
+                domain=domain,
                 target_url=target_cfg.url,
-                fetcher_used=target_cfg.fetcher.value,
-                result=retry_result,
                 attempt=2,
+                fetcher_used=target_cfg.fetcher.value,
+                action=ActionTaken.skip,
+                result=retry_result,
+                update_circuit=False,
             )
             return retry_result
         logger.info("Recording failure for domain %s after validation retry", domain)
@@ -163,7 +161,6 @@ async def apply_validation(
             fetcher_used=target_cfg.fetcher.value,
             action=ActionTaken.fail,
             result=retry_result,
-            default_error_type=ErrorType.http_error,
             combine_errors=True,
         )
         return retry_result

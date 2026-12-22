@@ -101,19 +101,16 @@ class TestRunSuperseded:
     @pytest.mark.parametrize(
         ("current_run_id", "delivery_run_id", "should_claim"),
         [
-            ("run-1", None, True),
             ("run-1", "run-1", True),
             ("run-1", "run-2", False),
-            (None, "run-1", True),
         ],
-        ids=["none_delivery_uses_current", "matching_ids", "differing_ids_superseded", "unassigned_queued"],
+        ids=["matching_ids", "differing_ids_superseded"],
     )
     async def test_delivery_supersession_controls_claim(
         self, current_run_id, delivery_run_id, should_claim
     ):
         job_store = AsyncMock()
         job_store.get_job.return_value = make_job(current_run_id=current_run_id)
-        job_store.queue_run.return_value = True
         job_store.claim_run.return_value = False
 
         await run_scrape_task(make_config_mock(), [], run_id=delivery_run_id, job_store=job_store)
@@ -180,20 +177,6 @@ class TestRunCreationAndFinalization:
         stored = result_store.save_result.call_args.args[1]
         assert stored["run_id"] == "run-fin"
         assert stored["config_hash"] == expected_hash
-
-    async def test_no_run_id_generates_claims_and_finalizes_owned_run(self):
-        """A legacy delivery without run_id reserves, claims, and finalizes a generated ID."""
-        outcome = await run_scrape_task(
-            make_config_mock(),
-            [TargetResult(url="http://example.com", status="success", data=[{"title": "A"}])],
-            run_id=None,
-        )
-
-        outcome.job_store.queue_run.assert_awaited_once()
-        generated_run_id = outcome.job_store.queue_run.await_args.kwargs["new_run_id"]
-        assert generated_run_id
-        assert outcome.job_store.claim_run.await_args.args[0] == generated_run_id
-        assert outcome.job_store.finalize_owned_run.await_args.args[1] == generated_run_id
 
     async def test_finalization_counts_errors_from_error_db(self, db_dir: Path):
         """error_count in job_runs is queried from errors.db for the run_id."""
@@ -312,21 +295,10 @@ class TestRunCrashHandling:
             ).fetchone()
         assert row == ("complete", 5)
 
-    @pytest.mark.parametrize(
-        ("run_id", "fail_side_effect", "expect_fail_call"),
-        [
-            (None, None, False),
-            ("run-db-fail", RuntimeError("DB is dead"), True),
-        ],
-        ids=["no-run-id", "store-failure-swallowed"],
-    )
-    async def test_preclaim_crash_without_run_id_or_with_db_failure(
-        self, run_id, fail_side_effect, expect_fail_call
-    ):
+    async def test_preclaim_crash_swallows_store_failure(self):
         job_store = AsyncMock()
-        job_store.get_job.return_value = make_job()
-        if fail_side_effect is not None:
-            job_store.fail_owned_run.side_effect = fail_side_effect
+        job_store.get_job.return_value = make_job(current_run_id="run-db-fail")
+        job_store.fail_owned_run.side_effect = RuntimeError("DB is dead")
 
         with (
             patch("scrapeyard.queue.worker.load_config", side_effect=RuntimeError("boom")),
@@ -335,7 +307,7 @@ class TestRunCrashHandling:
             await scrape_task(
                 "job-1",
                 SIMPLE_YAML,
-                run_id=run_id,
+                run_id="run-db-fail",
                 job_store=job_store,
                 result_store=AsyncMock(),
                 error_store=AsyncMock(),
@@ -343,10 +315,7 @@ class TestRunCrashHandling:
                 rate_limiter=LocalDomainRateLimiter(),
             )
 
-        if expect_fail_call:
-            job_store.fail_owned_run.assert_awaited_once()
-        else:
-            job_store.fail_owned_run.assert_not_awaited()
+        job_store.fail_owned_run.assert_awaited_once()
 
     async def test_crash_handler_does_not_fail_superseded_job(self):
         job_store = AsyncMock()
@@ -359,12 +328,7 @@ class TestRunCrashHandling:
 
 
 class TestErrorLoggingWithRunId:
-    @pytest.mark.parametrize(
-        ("delivery_run_id", "expected_run_id"),
-        [("run-err-tag", "run-err-tag"), (None, "run-generated")],
-        ids=["explicit-run-id", "generated-run-id"],
-    )
-    async def test_errors_tagged_with_owned_run_id(self, delivery_run_id, expected_run_id):
+    async def test_errors_tagged_with_owned_run_id(self):
         fail_result = TargetResult(
             url="http://example.com",
             status="failed",
@@ -372,13 +336,10 @@ class TestErrorLoggingWithRunId:
             errors=["connection refused"],
             error_type=ErrorType.network_error,
         )
-        with patch("scrapeyard.queue.worker.generate_run_id", return_value="run-generated"):
-            outcome = await run_scrape_task(
-                make_config_mock(), [fail_result], run_id=delivery_run_id
-            )
+        outcome = await run_scrape_task(make_config_mock(), [fail_result], run_id="run-err-tag")
 
         logged_errors = outcome.error_store.log_errors.call_args.args[0]
         assert len(logged_errors) > 0
         for record in logged_errors:
-            assert record.run_id == expected_run_id
+            assert record.run_id == "run-err-tag"
             assert record.job_id == "job-1"

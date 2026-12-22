@@ -197,6 +197,7 @@ async def test_cancelled_state_cannot_be_requeued_or_reconciled(store):
         new_run_id="run-2",
         new_trigger="adhoc",
         queued_at=NOW + timedelta(seconds=1),
+        expected_config_yaml=(await store.get_job("job-1")).config_yaml,
     )
     assert await store.list_stale_queued_jobs(NOW + timedelta(days=1)) == []
     assert await store.recover_stale_running_jobs(

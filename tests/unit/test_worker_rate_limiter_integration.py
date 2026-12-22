@@ -45,6 +45,7 @@ async def test_scrape_task_passes_rate_limiter_to_request_boundary(tmp_path):
         name="rate-test",
         config_yaml=config_yaml,
         status=JobStatus.queued,
+        current_run_id="run-1",
     )
     await job_store.save_job(job)
     rate_limiter = RecordingRateLimiter()
@@ -60,6 +61,7 @@ async def test_scrape_task_passes_rate_limiter_to_request_boundary(tmp_path):
         await scrape_task(
             job.job_id,
             config_yaml,
+            run_id="run-1",
             job_store=job_store,
             result_store=result_store,
             error_store=error_store,
@@ -91,6 +93,7 @@ async def test_browser_permit_is_acquired_before_request_rate_limit(tmp_path):
         name="browser-rate-test",
         config_yaml=config_yaml,
         status=JobStatus.queued,
+        current_run_id="run-1",
     )
     await job_store.save_job(job)
     rate_limiter = RecordingRateLimiter()
@@ -119,6 +122,7 @@ async def test_browser_permit_is_acquired_before_request_rate_limit(tmp_path):
             scrape_task(
                 job.job_id,
                 config_yaml,
+                run_id="run-1",
                 job_store=job_store,
                 result_store=result_store,
                 error_store=error_store,

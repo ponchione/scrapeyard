@@ -115,7 +115,6 @@ async def test_orphaned_queue_delivery_for_missing_job_skips_cleanly_without_fet
             {},
             "missing-job",
             "orphaned-run",
-            run_id="orphaned-run",
         )
 
         version_after = (await (await observer.execute("PRAGMA data_version")).fetchone())[0]

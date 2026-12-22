@@ -411,6 +411,7 @@ async def test_pool_start_closes_redis_when_cancelled_during_abandoned_release(m
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
     )
     entered = asyncio.Event()
     closed = asyncio.Event()
@@ -446,6 +447,7 @@ async def test_pool_stop_cancels_runner_without_main_task_and_handles_late_tasks
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
     )
     late_task_holder: list[asyncio.Task[None]] = []
 
@@ -494,6 +496,7 @@ async def test_priority_worker_respects_allow_pick_jobs_during_poll_and_start_jo
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
     )
 
     def _discard_task(coro, *_args, **_kwargs):
@@ -552,6 +555,7 @@ async def test_cancel_run_handles_in_progress_without_queue_and_consumes_cancell
         memory_limit_mb=0,
         redis_settings=RedisSettings(host="localhost"),
         queue_name="test-q",
+        task_handler=AsyncMock(),
         cancellation_grace_seconds=1.0,
     )
     # In-progress with queue_name=None (all queue zscores are None).

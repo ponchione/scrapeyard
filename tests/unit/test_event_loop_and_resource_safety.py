@@ -22,7 +22,7 @@ from scrapeyard.api.dependencies import (
     get_scheduler,
     get_worker_pool,
 )
-from scrapeyard.api.scrape_submission import wait_for_persisted_job
+from scrapeyard.api.scrape_submission import wait_for_terminal_status
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.settings import get_settings
 from scrapeyard.config.schema import (
@@ -550,7 +550,7 @@ async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, mo
     assert outcome.current.schedule_enabled is False
 
 
-async def test_wait_for_persisted_job_does_not_decrypt_config(tmp_path, monkeypatch):
+async def test_sync_wait_does_not_decrypt_config(tmp_path, monkeypatch):
     await init_db(str(tmp_path / "db"))
     store = SQLiteJobStore()
     await store.save_job(
@@ -566,14 +566,14 @@ async def test_wait_for_persisted_job_does_not_decrypt_config(tmp_path, monkeypa
 
     reveal_calls = _install_reveal_counter(monkeypatch, job_rows)
 
-    done = await wait_for_persisted_job(
+    status = await wait_for_terminal_status(
         "job-wait",
         job_store=store,
         timeout_seconds=1.0,
         poll_delay_seconds=0.05,
     )
 
-    assert done is True
+    assert status is JobStatus.complete
     assert reveal_calls[0] == 0
 
 

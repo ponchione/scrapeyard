@@ -43,8 +43,6 @@ class RunCancellationResult:
 
     run_id: str
     outcome: QueueCancellationOutcome
-    initial_state: QueueDeliveryState | None = None
-    final_state: QueueDeliveryState | None = None
 
 
 async def cancellation_checkpoint(

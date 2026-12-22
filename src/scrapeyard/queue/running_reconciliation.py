@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from scrapeyard.common.time import utc_now
 from scrapeyard.queue.reconciliation import start_periodic_loop
 from scrapeyard.queue.terminal_reconciliation import (
     TerminalIntentReconciliationError,
-    TerminalIntentReconciliationSummary,
     reconcile_terminal_webhook_intents,
 )
 from scrapeyard.runtime.background import BackgroundLoopMonitor
@@ -20,12 +18,6 @@ from scrapeyard.storage.types import RunRecovery as StaleRunRecovery
 from scrapeyard.webhook.dispatcher import WebhookNotifier
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class RunningReconciliationSummary:
-    recovered: int
-    terminal_intents: TerminalIntentReconciliationSummary
 
 
 async def recover_stale_running_batch(
@@ -69,7 +61,7 @@ async def reconcile_stale_running_jobs(
     batch_size: int,
     webhook_notifier: WebhookNotifier | None = None,
     now: datetime | None = None,
-) -> RunningReconciliationSummary:
+) -> None:
     """Recover one bounded stale-running batch and repair terminal intent."""
 
     recoveries = await recover_stale_running_batch(
@@ -97,10 +89,6 @@ async def reconcile_stale_running_jobs(
         len(recoveries),
         terminal.inspected,
         terminal.repaired,
-    )
-    return RunningReconciliationSummary(
-        recovered=len(recoveries),
-        terminal_intents=terminal,
     )
 
 

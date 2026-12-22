@@ -503,31 +503,16 @@ class _JobRunsMixin(_JobStoreBase):
         new_run_id: str,
         new_trigger: str,
         queued_at: datetime,
-        expected_config_yaml: str | None = None,
+        expected_config_yaml: str,
         require_schedule_enabled: bool = False,
     ) -> bool:
         """Queue a replacement only if the scheduler's observed state still holds."""
 
         if expected_status in {JobStatus.cancelled.value, JobStatus.deleting.value}:
             return False
-        expected_hash: str | None = None
-        prepared_snapshot: str | None = None
-        if expected_config_yaml is not None:
-            expected_hash, prepared_snapshot, _ = prepare_config_crypto(
-                expected_config_yaml, job_purpose=f"queued_run_snapshots.config_yaml:{new_run_id}"
-            )
-        params: list[object] = [
-            fmt_dt(queued_at),
-            new_run_id,
-            new_trigger,
-            job_id,
-            expected_status,
-            expected_run_id,
-        ]
-        config_clause = ""
-        if expected_hash is not None:
-            config_clause = " AND config_hash = ?"
-            params.append(expected_hash)
+        config_hash, snapshot_ciphertext, _ = prepare_config_crypto(
+            expected_config_yaml, job_purpose=f"queued_run_snapshots.config_yaml:{new_run_id}"
+        )
         schedule_clause = " AND schedule_enabled = 1" if require_schedule_enabled else ""
         async with self._write_tx(immediate=True) as db:
             cursor = await db.execute(
@@ -536,38 +521,22 @@ class _JobRunsMixin(_JobStoreBase):
                        current_trigger = ?
                    WHERE job_id = ?
                      AND status = ?
-                     AND current_run_id IS ?"""
-                + config_clause
+                     AND current_run_id IS ?
+                     AND config_hash = ?"""
                 + schedule_clause,
-                params,
+                (
+                    fmt_dt(queued_at),
+                    new_run_id,
+                    new_trigger,
+                    job_id,
+                    expected_status,
+                    expected_run_id,
+                    config_hash,
+                ),
             )
             if cursor.rowcount != 1:
                 return False
             await check_admission(db)
-            if expected_hash is not None and prepared_snapshot is not None:
-                config_hash = expected_hash
-                snapshot_ciphertext = prepared_snapshot
-            else:
-                row = await (
-                    await db.execute(
-                        "SELECT config_yaml, config_hash FROM jobs WHERE job_id = ?",
-                        (job_id,),
-                    )
-                ).fetchone()
-                if row is None:  # pragma: no cover - transaction invariant
-                    raise RuntimeError("Queued parent disappeared inside its transaction")
-                config_hash = cast(str, row["config_hash"])
-                config_yaml = _reveal_verified(
-                    cast(str, row["config_yaml"]),
-                    purpose=f"jobs.config_yaml:{job_id}",
-                    expected_hash=config_hash,
-                )
-                if config_yaml is None:
-                    raise ValueError("Queued parent configuration hash mismatch")
-                snapshot_ciphertext = protect_text(
-                    config_yaml,
-                    purpose=f"queued_run_snapshots.config_yaml:{new_run_id}",
-                )
             await db.execute(
                 "DELETE FROM queued_run_snapshots WHERE job_id = ? AND run_id != ?",
                 (job_id, new_run_id),

@@ -208,7 +208,7 @@ async def test_periodic_reconciliation_eventually_drains_backlog_after_bounded_s
 
     async def reconcile_one(job, **_kwargs):
         remaining.remove(job)
-        return QueuedReconciliationSummary(inspected=1, recovered=1)
+        return "recovered"
 
     store = MagicMock()
     store.list_stale_queued_jobs = AsyncMock(side_effect=list_stale)
@@ -263,9 +263,9 @@ async def test_periodic_reconciliation_pages_past_only_rows_that_stay_stale(
         if len(set(inspected)) == 5:
             all_inspected.set()
         if job.job_id in still_queued:
-            return QueuedReconciliationSummary(inspected=1, queue_present=1)
+            return "queue_present"
         stale.remove(job)
-        return QueuedReconciliationSummary(inspected=1, recovered=1)
+        return "recovered"
 
     store = MagicMock()
     store.list_stale_queued_jobs = AsyncMock(side_effect=list_stale)
@@ -588,6 +588,7 @@ async def test_current_run_replacement_racing_reconciliation_is_a_noop(
             new_run_id="run-new",
             new_trigger="adhoc",
             queued_at=NOW,
+            expected_config_yaml=CONFIG_YAML,
         )
         assert replaced is True
         return QueueDeliveryState.missing
