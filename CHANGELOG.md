@@ -24,6 +24,10 @@ Bug fixes:
 - **Startup:** runs that a killed process left `running` fail at once instead of
   after up to eleven minutes. A finished run whose webhook cannot be worked out
   no longer stops the service from starting.
+- **Stuck workers:** a cancelled or timed-out run whose browser had hung never
+  ended. It kept its worker and its browser until a restart, and the nightly
+  backup, which waits for an idle application, failed each time. A browser that
+  does not stop within 10 seconds is now killed.
 - **Webhooks:** an unanswered webhook no longer leaves the databases unclosed at
   shutdown, a store failure no longer resends one delivery in a tight loop, and
   header values that are not ASCII or have outer spaces are delivered.

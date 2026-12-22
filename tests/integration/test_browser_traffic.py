@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import resource
+import signal
 import threading
 from collections import Counter
 from collections.abc import Iterator
@@ -338,3 +339,55 @@ async def test_a_crashed_renderer_is_reported_at_once_where_core_dumps_are_allow
 
     assert reported
     assert not list(tmp_path.glob("core*"))
+
+
+def _child_processes(pid: int | str) -> list[int]:
+    return [
+        int(child)
+        for children in Path(f"/proc/{pid}/task").glob("*/children")
+        for child in children.read_text().split()
+    ]
+
+
+@pytest.mark.parametrize("hung", ["browser", "driver"])
+async def test_a_cancelled_fetch_ends_when_the_browser_or_its_driver_hangs(
+    fixture_site, monkeypatch, hung: str,
+) -> None:
+    monkeypatch.setattr(browser_session, "_CLOSE_SECONDS", 1)
+    session = browser_session.BrowserSession(PlayWrightFetcher)
+    frozen = asyncio.Event()
+    driver = browser = 0
+
+    async def freeze(page: Any) -> Any:
+        nonlocal driver, browser
+        driver = next(
+            pid for pid in _child_processes("self")
+            if b"run-driver" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        )
+        [browser] = _child_processes(driver)
+        os.kill(browser if hung == "browser" else driver, signal.SIGSTOP)
+        frozen.set()
+        await page.evaluate("1")
+        return page
+
+    fetch = asyncio.ensure_future(session.fetch(
+        "http://www.example.test/catalog",
+        {"headless": True, "page_action": freeze},
+        browser_debug.RouteGuard(),
+    ))
+    try:
+        await asyncio.wait_for(frozen.wait(), 30)
+        fetch.cancel()
+        await asyncio.wait((fetch,), timeout=15)
+        assert fetch.cancelled()
+        await asyncio.wait_for(session.aclose(), 15)
+        for _ in range(100):
+            if not any(Path(f"/proc/{pid}").exists() for pid in (driver, browser)):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("the driver or its browser outlived the fetch")
+    finally:
+        for pid in filter(None, (browser, driver)):
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
