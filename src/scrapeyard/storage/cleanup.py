@@ -34,6 +34,7 @@ _T = TypeVar("_T")
 _DEFAULT_INTERVAL_HOURS = 6
 _DEFAULT_CYCLE_MAX_ITEMS_PER_PHASE = 10_000
 _DEFAULT_CYCLE_MAX_SECONDS = 60.0
+_LOGGED_ARTIFACT_FAILURES = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,12 +545,16 @@ def _record_artifact_reconciliation_report(
     if reconciliation.artifact_failures:
         logger.warning(
             "Result artifact validation found retained-result integrity failures "
-            "missing=%s corrupt=%s unreadable=%s unsafe=%s "
+            "missing=%s corrupt=%s unreadable=%s unsafe=%s first=%s "
             "recovery_action=restore_artifact_or_delete_metadata_or_accept_loss",
             artifact_findings["missing"],
             artifact_findings["corrupt"],
             artifact_findings["unreadable"],
             artifact_findings["unsafe"],
+            ",".join(
+                f"{failure.job_id}/{failure.run_id}:{failure.kind.value}"
+                for failure in reconciliation.artifact_failures[:_LOGGED_ARTIFACT_FAILURES]
+            ),
         )
     if reconciliation.operation_failures:
         failed_phases.append("artifact_reconciliation")

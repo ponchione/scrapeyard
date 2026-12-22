@@ -33,6 +33,8 @@ Bug fixes:
 - **Memory:** a run waiting for browser memory closes its own idle browsers
   first. A regex transform that passed validation could take over 200 MB to
   compile; it is now rejected.
+- **Integrity warning:** the log line for results that are missing, corrupt,
+  unreadable or unsafe now names the first ten as `job_id/run_id:problem`.
 - **Secrets:** `GET /jobs/{id}` withholds a stored config it cannot parse. The
   old redaction could show secrets held in inline mappings.
 - **Operations:** Redis runs with `no-new-privileges`, like the other services.

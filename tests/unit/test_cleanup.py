@@ -423,7 +423,8 @@ async def test_artifact_findings_metrics_increment_only_on_failures(caplog):
     await run_cleanup(dirty_store, _config())
     assert _snapshot() == {kind: value + 1 for kind, value in before.items()}
     assert "retained-result integrity failures" in caplog.text
-    assert "job" not in caplog.text
+    for kind in ResultArtifactFailureKind:
+        assert f"job/run-{kind.value}:{kind.value}" in caplog.text
 
 
 @pytest.mark.asyncio
