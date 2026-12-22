@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from yaml import YAMLError
@@ -74,7 +74,6 @@ from scrapeyard.api.serializers import (
     serialize_job_detail,
     serialize_job_summary,
     serialize_schedule_state,
-    serialize_scrape_queued,
 )
 from scrapeyard.api.transport_policy import (
     enforce_submission_page_cache_policy,
@@ -85,17 +84,14 @@ from scrapeyard.common.time import utc_now
 from scrapeyard.common.yaml import MAX_YAML_NESTING
 from scrapeyard.config.loader import load_config_mapping, parse_config_project
 from scrapeyard.config.schema import ScrapeConfig
-from scrapeyard.engine.domain_guard import DomainGuard, normalize_guard_host
+from scrapeyard.engine.domain_guard import normalize_guard_host
 from scrapeyard.engine.url_guard import redact_userinfo_in_text
 from scrapeyard.models.job import Job, JobMetadata, JobStatus
-from scrapeyard.queue.pool import WorkerPool
 from scrapeyard.scheduler.cron import (
     ManualTriggerConflictError,
     ScheduledJobLifecycleError,
-    SchedulerService,
 )
 from scrapeyard.storage.job_store import AdmissionCapacityError, DuplicateJobError
-from scrapeyard.storage.protocols import ErrorStore, JobStore, ResultStore
 from scrapeyard.storage.secret_envelope import SecretKeyConfigurationError
 from scrapeyard.storage.types import (
     ResultArtifactReadError,
@@ -122,13 +118,10 @@ def _raise_duplicate_job(exc: DuplicateJobError) -> NoReturn:
     raise_json_error(409, f"Job name {exc.name!r} already exists in project {exc.project!r}")
 
 
-def _register_schedule_snapshot(
-    scheduler: SchedulerService,
-    job: Job | JobMetadata,
-) -> None:
+def _register_schedule_snapshot(job: Job | JobMetadata) -> None:
     if job.schedule_cron is None:
         raise RuntimeError("Scheduled job snapshot is missing its cron expression")
-    scheduler.register_job(
+    get_scheduler().register_job(
         job.job_id,
         job.schedule_cron,
         timezone_name=job.schedule_timezone,
@@ -137,12 +130,7 @@ def _register_schedule_snapshot(
     )
 
 
-async def _apply_scheduler_mutation(
-    outcome: ScheduledJobMutationOutcome,
-    *,
-    job_store: JobStore,
-    scheduler: SchedulerService,
-) -> Job | JobMetadata:
+async def _apply_scheduler_mutation(outcome: ScheduledJobMutationOutcome) -> Job | JobMetadata:
     if (error := _SCHEDULE_MUTATION_ERRORS.get(outcome.action)) is not None:
         raise_json_error(*error)
     previous = outcome.previous
@@ -150,9 +138,9 @@ async def _apply_scheduler_mutation(
     if previous is None or current is None:
         raise RuntimeError("Scheduled job mutation returned no state snapshot")
     try:
-        _register_schedule_snapshot(scheduler, current)
+        _register_schedule_snapshot(current)
     except Exception as exc:
-        restored = await job_store.restore_scheduled_job(current, previous)
+        restored = await get_job_store().restore_scheduled_job(current, previous)
         if not restored:
             logger.critical(
                 "Schedule compensation lost database ownership job_id=%s "
@@ -162,7 +150,7 @@ async def _apply_scheduler_mutation(
             )
             raise_json_error(503, "Schedule update failed and requires operator reconciliation")
         try:
-            _register_schedule_snapshot(scheduler, previous)
+            _register_schedule_snapshot(previous)
         except Exception as restore_exc:
             logger.critical(
                 "Schedule compensation failed to restore local scheduler job_id=%s "
@@ -188,12 +176,6 @@ class ParsedYamlConfig:
     config_hash: str
 
 
-class _ProjectUnauthorizedError(Exception):
-    def __init__(self, project: str) -> None:
-        self.project = project
-        super().__init__(project)
-
-
 def _decode_and_load_yaml_config(
     body: bytes,
     caller: AuthenticatedCaller,
@@ -202,7 +184,7 @@ def _decode_and_load_yaml_config(
     config_hash = hashlib.sha256(body).hexdigest()
     data, project = parse_config_project(config_yaml)
     if not caller.permits_project(project):
-        raise _ProjectUnauthorizedError(project)
+        raise_json_error(403, f"Caller is not authorized for project {project!r}")
     config = load_config_mapping(data)
     return ParsedYamlConfig(config_yaml=config_yaml, config=config, config_hash=config_hash)
 
@@ -259,9 +241,6 @@ async def _read_valid_yaml_config(
             settings=settings,
         )
         enforce_submission_page_cache_policy(parsed.config, settings=settings)
-    except _ProjectUnauthorizedError as exc:
-        authorize_request(request, scope, project=exc.project)
-        raise AssertionError("unreachable") from None  # pragma: no cover
     except RecursionError:
         raise_json_error(
             422,
@@ -303,7 +282,6 @@ def _require_job_project(request: Request, project: str, job_id: str) -> None:
 
 async def _get_authorized_job_metadata(
     request: Request,
-    job_store: JobStore,
     job_id: str,
     *,
     scope: AuthScope | None = None,
@@ -311,7 +289,7 @@ async def _get_authorized_job_metadata(
     if scope is not None:
         authorize_request(request, scope)
     try:
-        job = await job_store.get_job_metadata(job_id)
+        job = await get_job_store().get_job_metadata(job_id)
     except KeyError:
         raise_json_error(404, f"Job {job_id!r} not found")
     _require_job_project(request, job.project, job_id)
@@ -321,7 +299,6 @@ async def _get_authorized_job_metadata(
 async def _render_result(
     request: Request,
     *,
-    result_store: ResultStore,
     job_id: str,
     run_id: str | None,
     compatibility: APICompatibility,
@@ -330,6 +307,7 @@ async def _render_result(
     retained_metadata: ResultMetadata | None = None,
 ) -> Response:
     pool = get_result_response_thread_pool()
+    result_store = get_result_store()
     async with pool.request_capacity() as slot:
         try:
             if retained_metadata is not None:
@@ -364,12 +342,7 @@ def _queued_scrape_response(
 ) -> Response:
     response = JSONResponse(
         status_code=202,
-        content=serialize_scrape_queued(
-            job_id,
-            run_id=run_id,
-            status=status,
-            poll_url=poll_url,
-        ),
+        content={"job_id": job_id, "run_id": run_id, "status": status, "poll_url": poll_url},
     )
     if replayed:
         response.headers["Idempotency-Replayed"] = "true"
@@ -408,14 +381,15 @@ def _idempotency_context(
 @router.get("/scrape/acceptance", response_model=SubmissionReceiptResponse)
 async def get_submission_acceptance(
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
 ) -> Any:
     """Recover this caller's acceptance without resubmitting an uncertain request."""
     authorize_request(request, AuthScope.submit)
     context = _idempotency_context(request, max_bytes=get_settings().idempotency_key_max_bytes)
     if context is None:
         raise_json_error(400, "Idempotency-Key is required for acceptance lookup")
-    receipt = await job_store.get_submission_receipt(context.caller_scope, context.key_digest, utc_now())
+    receipt = await get_job_store().get_submission_receipt(
+        context.caller_scope, context.key_digest, utc_now()
+    )
     if receipt is None:
         raise_json_error(404, "Submission acceptance is unavailable; this does not authorize resubmission")
     authorize_request(request, AuthScope.submit, project=str(receipt["project"]))
@@ -430,9 +404,6 @@ async def get_submission_acceptance(
 async def scrape(
     request: Request,
     compatibility: APICompatibility = Query(APICompatibility.v1),
-    job_store: JobStore = Depends(get_job_store),
-    result_store: ResultStore = Depends(get_result_store),
-    worker_pool: WorkerPool = Depends(get_worker_pool),
 ) -> Response:
     """Submit an ad-hoc scrape request."""
     parsed = await _read_valid_yaml_config(request, scope=AuthScope.submit)
@@ -443,8 +414,8 @@ async def scrape(
         submission = await submit_scrape_job(
             config_yaml=parsed.config_yaml,
             config=parsed.config,
-            job_store=job_store,
-            worker_pool=worker_pool,
+            job_store=get_job_store(),
+            worker_pool=get_worker_pool(),
             sync_timeout_seconds=settings.sync_timeout_seconds,
             sync_poll_delay_seconds=settings.sync_poll_delay_seconds,
             idempotency=idempotency,
@@ -467,7 +438,6 @@ async def scrape(
 
     response = await _render_result(
         request,
-        result_store=result_store,
         job_id=submission.job_id,
         run_id=submission.run_id,
         compatibility=compatibility,
@@ -482,8 +452,6 @@ async def scrape(
 @router.post("/jobs", status_code=201, response_model=JobCreatedResponse)
 async def create_job(
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Any:
     """Create a scheduled job. Requires a schedule block in the config."""
     parsed = await _read_valid_yaml_config(request, scope=AuthScope.schedule_admin)
@@ -502,15 +470,15 @@ async def create_job(
         schedule_enabled=config.schedule.enabled,
     )
     try:
-        await job_store.save_job(job)
+        await get_job_store().save_job(job)
     except DuplicateJobError as exc:
         _raise_duplicate_job(exc)
 
     try:
-        _register_schedule_snapshot(scheduler, job)
+        _register_schedule_snapshot(job)
     except Exception as exc:
-        scheduler.remove_job(job.job_id)
-        rolled_back = await job_store.rollback_scheduled_job_creation(job.job_id)
+        get_scheduler().remove_job(job.job_id)
+        rolled_back = await get_job_store().rollback_scheduled_job_creation(job.job_id)
         if not rolled_back:
             logger.critical(
                 "Scheduled creation compensation lost ownership job_id=%s "
@@ -533,18 +501,16 @@ async def create_job(
 async def update_job(
     job_id: str,
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Any:
     """Replace a scheduled job's future-run config and schedule atomically."""
 
-    await _get_authorized_job_metadata(request, job_store, job_id, scope=AuthScope.schedule_admin)
+    await _get_authorized_job_metadata(request, job_id, scope=AuthScope.schedule_admin)
     parsed = await _read_valid_yaml_config(request, scope=AuthScope.schedule_admin)
     config = parsed.config
     if config.schedule is None:
         raise_json_error(400, "A 'schedule' block is required for scheduled job updates")
     try:
-        outcome = await job_store.update_scheduled_job(
+        outcome = await get_job_store().update_scheduled_job(
             job_id,
             project=config.project,
             name=config.name,
@@ -556,7 +522,7 @@ async def update_job(
         )
     except DuplicateJobError as exc:
         _raise_duplicate_job(exc)
-    current = await _apply_scheduler_mutation(outcome, job_store=job_store, scheduler=scheduler)
+    current = await _apply_scheduler_mutation(outcome)
     return serialize_schedule_state(current)
 
 
@@ -565,12 +531,12 @@ async def _set_schedule_enabled(
     *,
     request: Request,
     enabled: bool,
-    job_store: JobStore,
-    scheduler: SchedulerService,
 ) -> dict[str, Any]:
-    await _get_authorized_job_metadata(request, job_store, job_id, scope=AuthScope.schedule_admin)
-    outcome = await job_store.set_schedule_enabled(job_id, enabled=enabled, updated_at=utc_now())
-    current = await _apply_scheduler_mutation(outcome, job_store=job_store, scheduler=scheduler)
+    await _get_authorized_job_metadata(request, job_id, scope=AuthScope.schedule_admin)
+    outcome = await get_job_store().set_schedule_enabled(
+        job_id, enabled=enabled, updated_at=utc_now()
+    )
+    current = await _apply_scheduler_mutation(outcome)
     return serialize_schedule_state(current)
 
 
@@ -578,36 +544,20 @@ async def _set_schedule_enabled(
 async def pause_job(
     job_id: str,
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> dict[str, Any]:
     """Pause future cron fires without affecting an accepted current run."""
 
-    return await _set_schedule_enabled(
-        job_id,
-        request=request,
-        enabled=False,
-        job_store=job_store,
-        scheduler=scheduler,
-    )
+    return await _set_schedule_enabled(job_id, request=request, enabled=False)
 
 
 @router.post("/jobs/{job_id}/resume", response_model=ScheduleStateResponse)
 async def resume_job(
     job_id: str,
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> dict[str, Any]:
     """Resume future cron fires from persisted schedule state."""
 
-    return await _set_schedule_enabled(
-        job_id,
-        request=request,
-        enabled=True,
-        job_store=job_store,
-        scheduler=scheduler,
-    )
+    return await _set_schedule_enabled(job_id, request=request, enabled=True)
 
 
 @router.post(
@@ -618,14 +568,12 @@ async def resume_job(
 async def trigger_job(
     job_id: str,
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Any:
     """Queue an immediate manual run using the current persisted config version."""
 
-    await _get_authorized_job_metadata(request, job_store, job_id, scope=AuthScope.schedule_admin)
+    await _get_authorized_job_metadata(request, job_id, scope=AuthScope.schedule_admin)
     try:
-        run_id, config_hash = await scheduler.trigger_job_now(job_id)
+        run_id, config_hash = await get_scheduler().trigger_job_now(job_id)
     except KeyError:
         raise_json_error(404, f"Job {job_id!r} not found")
     except (AdmissionCapacityError, MemoryError):
@@ -663,12 +611,13 @@ async def list_jobs(
     project: str | None = Query(None),
     limit: int | None = Query(None, ge=1),
     offset: int = Query(0, ge=0, le=_MAX_LIST_OFFSET),
-    job_store: JobStore = Depends(get_job_store),
 ) -> Any:
     """List jobs, optionally filtered by project."""
     resolved_limit = _authorize_admin_list(request, project=project, limit=limit)
 
-    rows = await job_store.list_jobs_with_stats(project, limit=resolved_limit + 1, offset=offset)
+    rows = await get_job_store().list_jobs_with_stats(
+        project, limit=resolved_limit + 1, offset=offset
+    )
     rows = apply_paginated_list_response(response, rows=rows, limit=resolved_limit, offset=offset)
     return [
         serialize_job_summary(job, run_count=run_count, last_run_at=last_run_at)
@@ -680,14 +629,12 @@ async def list_jobs(
 async def get_job(
     job_id: str,
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Any:
     """Get a single job by ID."""
     caller = authorize_request(request, AuthScope.read)
     try:
         job, run_count, last_run_at, runs, redacted_config_yaml, config_hash = (
-            await job_store.get_job_with_stats_for_project(
+            await get_job_store().get_job_with_stats_for_project(
                 job_id,
                 allowed_projects=caller.projects,
                 redacted_cache_lookup=lookup_redacted_job_config,
@@ -698,14 +645,13 @@ async def get_job(
     if redacted_config_yaml is None:
         redacted_config_yaml = await redact_job_config(job.config_yaml, config_hash=config_hash)
 
-    next_run_at = scheduler.get_next_run_time(job_id)
     return serialize_job_detail(
         job,
         redacted_config_yaml=redacted_config_yaml,
         runs=runs,
         run_count=run_count,
         last_run_at=last_run_at,
-        next_run_at=next_run_at,
+        next_run_at=get_scheduler().get_next_run_time(job_id),
     )
 
 
@@ -714,11 +660,10 @@ async def get_exact_run(
     job_id: str,
     run_id: str,
     request: Request,
-    job_store: JobStore = Depends(get_job_store),
 ) -> Any:
     """Read one immutable accepted run; unavailable history returns 404."""
     caller = authorize_request(request, AuthScope.read)
-    permitted_job, state = await job_store.get_job_run_state_for_project(
+    permitted_job, state = await get_job_store().get_job_run_state_for_project(
         job_id, run_id, allowed_projects=caller.projects
     )
     if not permitted_job:
@@ -733,16 +678,11 @@ async def delete_job(
     job_id: str,
     request: Request,
     delete_results: bool = Query(False),
-    job_store: JobStore = Depends(get_job_store),
-    result_store: ResultStore = Depends(get_result_store),
-    error_store: ErrorStore = Depends(get_error_store),
-    scheduler: SchedulerService = Depends(get_scheduler),
-    worker_pool: WorkerPool = Depends(get_worker_pool),
 ) -> Response:
     """Reserve or resume safe deletion of a terminal/cancelled job."""
     caller = authorize_request(request, AuthScope.delete)
     try:
-        job = await job_store.get_job_metadata(job_id)
+        job = await get_job_store().get_job_metadata(job_id)
     except KeyError:
         job = None
     if job is None or not caller.permits_project(job.project):
@@ -753,11 +693,11 @@ async def delete_job(
         await delete_reserved_job(
             job_id,
             delete_results=delete_results,
-            job_store=job_store,
-            result_store=result_store,
-            error_store=error_store,
-            worker_pool=worker_pool,
-            scheduler=scheduler,
+            job_store=get_job_store(),
+            result_store=get_result_store(),
+            error_store=get_error_store(),
+            worker_pool=get_worker_pool(),
+            scheduler=get_scheduler(),
         )
     except JobLifecycleRequestError as exc:
         raise_json_error(exc.status_code, exc.message)
@@ -769,39 +709,25 @@ async def cancel_job(
     job_id: str,
     request: Request,
     run_id: str | None = Query(None, min_length=1, max_length=256),
-    job_store: JobStore = Depends(get_job_store),
-    worker_pool: WorkerPool = Depends(get_worker_pool),
-    scheduler: SchedulerService = Depends(get_scheduler),
 ) -> Response:
     """Cancel the current queued/running delivery and wait for quiescence."""
     caller = get_authenticated_caller(request)
-    if run_id is None:
-        # Cancelling without an exact run_id always requires delete scope;
-        # enforce before the lookup so submit-only callers cannot probe existence.
-        authorize_request(request, AuthScope.delete)
-    elif not {AuthScope.submit, AuthScope.delete} & caller.scopes:
-        # Before the lookup: a caller that may cancel nothing learns nothing.
-        # submit is the least scope that may cancel an exact run.
-        authorize_request(request, AuthScope.submit)
-    job = await _get_authorized_job_metadata(request, job_store, job_id)
-    scope = AuthScope.delete
-    if (
-        run_id is not None
-        and job.schedule_cron is None
-        and AuthScope.delete not in caller.scopes
-    ):
+    if AuthScope.delete not in caller.scopes:
         # A caller that may start an ad-hoc run may stop that exact run. Whatever
         # currently owns a job, and any scheduled job (cancelling one disables
-        # its schedule), still need delete.
-        scope = AuthScope.submit
-    authorize_request(request, scope)
+        # its schedule), still need delete. Checked before the lookup, so a
+        # caller that may cancel nothing learns nothing.
+        authorize_request(request, AuthScope.delete if run_id is None else AuthScope.submit)
+    job = await _get_authorized_job_metadata(request, job_id)
+    if job.schedule_cron is not None:
+        authorize_request(request, AuthScope.delete)
     try:
         await cancel_current_job(
             job_id,
             expected_run_id=run_id,
-            job_store=job_store,
-            worker_pool=worker_pool,
-            scheduler=scheduler,
+            job_store=get_job_store(),
+            worker_pool=get_worker_pool(),
+            scheduler=get_scheduler(),
         )
     except JobLifecycleRequestError as exc:
         raise_json_error(exc.status_code, exc.message)
@@ -819,8 +745,6 @@ async def get_results(
     latest: bool = Query(True),
     run_id: str | None = Query(None, min_length=1, max_length=256),
     compatibility: APICompatibility = Query(APICompatibility.v1),
-    job_store: JobStore = Depends(get_job_store),
-    result_store: ResultStore = Depends(get_result_store),
 ) -> Any:
     """Get results for a job."""
     caller = authorize_request(request, AuthScope.read)
@@ -828,7 +752,7 @@ async def get_results(
         raise_json_error(400, "Provide run_id when latest=false")
 
     try:
-        job = await job_store.get_job_metadata(job_id)
+        job = await get_job_store().get_job_metadata(job_id)
     except KeyError:
         job = None
     if job is not None and not caller.permits_project(job.project):
@@ -855,7 +779,7 @@ async def get_results(
     )
     retained_metadata: ResultMetadata | None = None
     if job is None and caller.projects is not None:
-        metadata = await result_store.get_result_metadata(job_id, result_run_id)
+        metadata = await get_result_store().get_result_metadata(job_id, result_run_id)
         if metadata is None or not caller.permits_project(metadata.project):
             # Retained-result ownership and absence intentionally share one
             # response so cross-project job/run IDs are not an enumeration oracle.
@@ -864,7 +788,6 @@ async def get_results(
         result_run_id = metadata.run_id
     return await _render_result(
         request,
-        result_store=result_store,
         job_id=job_id,
         run_id=result_run_id,
         compatibility=compatibility,
@@ -887,7 +810,6 @@ async def get_errors(
     error_type: str | None = Query(None),
     limit: int | None = Query(None, ge=1),
     offset: int = Query(0, ge=0, le=_MAX_LIST_OFFSET),
-    error_store: ErrorStore = Depends(get_error_store),
 ) -> Any:
     """Query error records with optional filters."""
     resolved_limit = _authorize_admin_list(request, project=project, limit=limit)
@@ -897,7 +819,9 @@ async def get_errors(
         since=since,
         error_type=error_type,
     )
-    errors = await error_store.query_errors(filters, limit=resolved_limit + 1, offset=offset)
+    errors = await get_error_store().query_errors(
+        filters, limit=resolved_limit + 1, offset=offset
+    )
     errors = apply_paginated_list_response(response, rows=errors, limit=resolved_limit, offset=offset)
     return [serialize_error_record(error) for error in errors]
 
@@ -912,9 +836,9 @@ def _authorize_domain_guard_admin(request: Request, host: str) -> str:
         raise_json_error(400, str(exc))
 
 
-async def _domain_guard_response(guard: DomainGuard, host: str) -> dict[str, Any]:
+async def _domain_guard_response(host: str) -> dict[str, Any]:
     settings = get_settings()
-    status = await guard.status(host)
+    status = await get_domain_guard().status(host)
     return status.as_dict(
         daily_page_limit=settings.domain_daily_page_limit,
         cooldown_seconds=settings.domain_denial_cooldown_seconds,
@@ -925,23 +849,21 @@ async def _domain_guard_response(guard: DomainGuard, host: str) -> dict[str, Any
 async def get_domain_guard_state(
     host: str,
     request: Request,
-    guard: DomainGuard = Depends(get_domain_guard),
 ) -> dict[str, Any]:
     """Show a host's page count for the current UTC day and any denial cooldown."""
 
     normalized = _authorize_domain_guard_admin(request, host)
-    return await _domain_guard_response(guard, normalized)
+    return await _domain_guard_response(normalized)
 
 
 @router.delete("/domains/{host}/guard", response_model=DomainGuardResponse)
 async def clear_domain_guard_state(
     host: str,
     request: Request,
-    guard: DomainGuard = Depends(get_domain_guard),
 ) -> dict[str, Any]:
     """Clear a host's denial cooldown and today's page count."""
 
     normalized = _authorize_domain_guard_admin(request, host)
-    await guard.clear(normalized)
+    await get_domain_guard().clear(normalized)
     logger.info("Domain guard cleared for host=%s", normalized)
-    return await _domain_guard_response(guard, normalized)
+    return await _domain_guard_response(normalized)

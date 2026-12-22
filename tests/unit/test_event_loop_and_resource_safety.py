@@ -16,12 +16,6 @@ from httpx import ASGITransport, AsyncClient
 from scrapling import PlayWrightFetcher
 
 import scrapeyard.main as main_module
-from scrapeyard.api.dependencies import (
-    get_job_store,
-    get_result_store,
-    get_scheduler,
-    get_worker_pool,
-)
 from scrapeyard.api.scrape_submission import wait_for_terminal_status
 from scrapeyard.common.budgets import RunBudget
 from scrapeyard.common.settings import get_settings
@@ -491,27 +485,24 @@ async def test_api_routes_minimize_config_yaml_decryption(tmp_path, monkeypatch)
         monkeypatch, secret_envelope, job_rows, job_runs
     )
 
-    main_module.app.dependency_overrides[get_job_store] = lambda: job_store
-    main_module.app.dependency_overrides[get_result_store] = lambda: result_store
-    main_module.app.dependency_overrides[get_scheduler] = lambda: scheduler
-    main_module.app.dependency_overrides[get_worker_pool] = lambda: worker_pool
-    try:
-        transport = ASGITransport(app=main_module.app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            for method, path, status, expected_reveals in (
-                ("GET", "/results/job-routes-1", 200, 0),
-                ("POST", "/jobs/job-routes-1/pause", 200, 0),
-                ("POST", "/jobs/job-routes-1/resume", 200, 0),
-                ("POST", "/jobs/job-routes-1/trigger", 202, 1),
-                ("POST", "/jobs/job-routes-1/cancel", 204, 0),
-                ("DELETE", "/jobs/job-routes-1?delete_results=true", 204, 0),
-            ):
-                reveal_calls[0] = 0
-                res = await client.request(method, path)
-                assert res.status_code == status
-                assert reveal_calls[0] == expected_reveals
-    finally:
-        main_module.app.dependency_overrides.clear()
+    monkeypatch.setattr("scrapeyard.api.routes.get_job_store", lambda: job_store)
+    monkeypatch.setattr("scrapeyard.api.routes.get_result_store", lambda: result_store)
+    monkeypatch.setattr("scrapeyard.api.routes.get_scheduler", lambda: scheduler)
+    monkeypatch.setattr("scrapeyard.api.routes.get_worker_pool", lambda: worker_pool)
+    transport = ASGITransport(app=main_module.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        for method, path, status, expected_reveals in (
+            ("GET", "/results/job-routes-1", 200, 0),
+            ("POST", "/jobs/job-routes-1/pause", 200, 0),
+            ("POST", "/jobs/job-routes-1/resume", 200, 0),
+            ("POST", "/jobs/job-routes-1/trigger", 202, 1),
+            ("POST", "/jobs/job-routes-1/cancel", 204, 0),
+            ("DELETE", "/jobs/job-routes-1?delete_results=true", 204, 0),
+        ):
+            reveal_calls[0] = 0
+            res = await client.request(method, path)
+            assert res.status_code == status
+            assert reveal_calls[0] == expected_reveals
 
 
 async def test_update_scheduled_job_avoids_redecrypting_written_row(tmp_path, monkeypatch):
@@ -819,7 +810,7 @@ async def test_refresh_metrics_offloads_disk_and_memory_off_event_loop(monkeypat
     monkeypatch.setattr(main_module.shutil, "disk_usage", spy_disk_usage)
     monkeypatch.setattr(main_module, "memory_headroom_mb", spy_memory_headroom)
     monkeypatch.setattr(main_module, "get_worker_pool", lambda: pool)
-    monkeypatch.setattr(main_module.app.state, "webhook_outbox_store", outbox, raising=False)
+    monkeypatch.setattr(main_module, "get_webhook_outbox_store", lambda: outbox)
     monkeypatch.setattr(
         main_module,
         "_background_probes",
@@ -856,14 +847,3 @@ async def test_result_store_offloads_lstat_exists_unlink_rmdir(tmp_path, monkeyp
 
     assert off_loop_checks
     assert all(off_loop_checks)
-
-
-async def test_readiness_probe_executor_shuts_down_and_recreates():
-    executor = main_module._ensure_readiness_probe_executor()
-    assert not executor._shutdown
-    main_module._shutdown_readiness_probe_executor()
-    assert executor._shutdown
-    recreated = main_module._ensure_readiness_probe_executor()
-    assert recreated is not executor
-    assert not recreated._shutdown
-

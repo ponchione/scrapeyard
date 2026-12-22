@@ -34,10 +34,7 @@ from scrapeyard.api.auth import (
 )
 from scrapeyard.api.dependencies import (
     get_domain_guard,
-    get_job_store,
     get_result_store,
-    get_scheduler,
-    get_worker_pool,
     reset_cached_dependencies,
 )
 from scrapeyard.api.middleware import (
@@ -46,7 +43,6 @@ from scrapeyard.api.middleware import (
     RateLimitMiddleware,
     RequestSizeLimitMiddleware,
 )
-from scrapeyard.api.result_responses import ResultResponseSizeExceeded
 from scrapeyard.api.routes import router
 from scrapeyard.api.scrape_submission import (
     IdempotencyContext,
@@ -59,7 +55,7 @@ from scrapeyard.engine.domain_guard import LocalDomainGuard
 from scrapeyard.models.job import Job, JobMetadata, JobStatus
 from scrapeyard.runtime.background import BackgroundLoopMonitor
 from scrapeyard.runtime.egress import attest_connected_ip_policy
-from scrapeyard.runtime.health import HealthCache, ProbeResult, probe_disk, probe_redis
+from scrapeyard.runtime.health import HealthCache, ProbeResult, probe_disk
 from scrapeyard.runtime.instance_guard import (
     SingleInstanceLock,
     instance_identity,
@@ -127,6 +123,7 @@ def _credentials():
 
 
 def _build_auth_app(
+    monkeypatch: pytest.MonkeyPatch,
     *,
     job_store=None,
     result_store=None,
@@ -141,10 +138,6 @@ def _build_auth_app(
         main_module.request_validation_exception_handler,
     )
     app.add_exception_handler(
-        ResultResponseSizeExceeded,
-        main_module.result_response_size_exceeded_handler,
-    )
-    app.add_exception_handler(
         SecretKeyConfigurationError,
         main_module.app.exception_handlers[SecretKeyConfigurationError],
     )
@@ -153,14 +146,16 @@ def _build_auth_app(
         main_module.unhandled_exception_handler,
     )
     app.add_middleware(APIKeyAuthMiddleware, credentials=_credentials())
-    if job_store is not None:
-        app.dependency_overrides[get_job_store] = lambda: job_store
-    if result_store is not None:
-        app.dependency_overrides[get_result_store] = lambda: result_store
-    if worker_pool is not None:
-        app.dependency_overrides[get_worker_pool] = lambda: worker_pool
-    if scheduler is not None:
-        app.dependency_overrides[get_scheduler] = lambda: scheduler
+    for getter, replacement in (
+        ("get_job_store", job_store),
+        ("get_result_store", result_store),
+        ("get_worker_pool", worker_pool),
+        ("get_scheduler", scheduler),
+    ):
+        if replacement is not None:
+            monkeypatch.setattr(
+                f"scrapeyard.api.routes.{getter}", lambda replacement=replacement: replacement
+            )
     return app
 
 
@@ -181,9 +176,7 @@ def _sync_config(name: str = "sync-test"):
 
 
 @pytest.mark.asyncio
-async def test_cancel_job_without_run_id_closes_existence_oracle_for_submit_only_caller(
-    tmp_path,
-) -> None:
+async def test_cancel_job_without_run_id_closes_existence_oracle_for_submit_only_caller(tmp_path, monkeypatch) -> None:
     await init_db(str(tmp_path / "db"))
     try:
         store = SQLiteJobStore()
@@ -215,7 +208,7 @@ async def test_cancel_job_without_run_id_closes_existence_oracle_for_submit_only
             )
         )
         scheduler = SimpleNamespace(remove_job=MagicMock())
-        app = _build_auth_app(job_store=store, worker_pool=worker_pool, scheduler=scheduler)
+        app = _build_auth_app(monkeypatch, job_store=store, worker_pool=worker_pool, scheduler=scheduler)
         headers = {"X-API-Key": "alpha-submit-secret-00000"}
 
         async with AsyncClient(
@@ -285,7 +278,7 @@ async def test_get_job_skips_decryption_for_unauthorized_project_and_on_redactio
         monkeypatch.setattr(serializers_module, "redact_sensitive_config_text", counting_redact)
 
         scheduler = SimpleNamespace(get_next_run_time=MagicMock(return_value=None))
-        app = _build_auth_app(job_store=store, scheduler=scheduler)
+        app = _build_auth_app(monkeypatch, job_store=store, scheduler=scheduler)
         headers = {"X-API-Key": "alpha-read-secret-0000000"}
 
         async with AsyncClient(
@@ -356,7 +349,7 @@ async def test_get_exact_run_uses_single_readonly_db_borrow_and_exact_404_messag
 
         monkeypatch.setattr(job_store_module, "get_db", counting_get_db)
 
-        app = _build_auth_app(job_store=store)
+        app = _build_auth_app(monkeypatch, job_store=store)
         headers = {"X-API-Key": "alpha-read-secret-0000000"}
         async with AsyncClient(
             transport=ASGITransport(app=app),
@@ -392,8 +385,9 @@ async def test_get_exact_run_uses_single_readonly_db_borrow_and_exact_404_messag
 
 
 @pytest.mark.asyncio
-async def test_get_results_rejects_empty_and_oversized_run_id() -> None:
+async def test_get_results_rejects_empty_and_oversized_run_id(monkeypatch) -> None:
     app = _build_auth_app(
+        monkeypatch,
         job_store=SimpleNamespace(get_job_metadata=AsyncMock(side_effect=KeyError("missing"))),
         result_store=SimpleNamespace(get_result_metadata=AsyncMock(return_value=None)),
     )
@@ -432,7 +426,7 @@ async def test_result_response_size_exceeded_returns_500_json_envelope(monkeypat
         lambda: SimpleNamespace(run_max_serialized_result_bytes=16),
     )
 
-    app = _build_auth_app(job_store=fake_job_store, result_store=fake_result_store)
+    app = _build_auth_app(monkeypatch, job_store=fake_job_store, result_store=fake_result_store)
     async with AsyncClient(
         transport=ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",
@@ -483,7 +477,7 @@ async def test_scrape_config_parsing_uses_single_thread_hop_and_reuses_config_ha
 
     monkeypatch.setattr("scrapeyard.api.routes.asyncio.to_thread", counting_to_thread)
 
-    app = _build_auth_app(job_store=fake_job_store, worker_pool=fake_worker_pool)
+    app = _build_auth_app(monkeypatch, job_store=fake_job_store, worker_pool=fake_worker_pool)
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
@@ -517,7 +511,7 @@ async def test_scrape_config_parsing_uses_single_thread_hop_and_reuses_config_ha
 
 
 @pytest.mark.asyncio
-async def test_get_results_short_circuits_unauthorized_live_job_without_querying_result_store() -> None:
+async def test_get_results_short_circuits_unauthorized_live_job_without_querying_result_store(monkeypatch) -> None:
     beta_job = JobMetadata(
         job_id="beta-live",
         project="beta",
@@ -530,7 +524,7 @@ async def test_get_results_short_circuits_unauthorized_live_job_without_querying
         get_result_metadata=AsyncMock(side_effect=AssertionError("must not query metadata")),
         get_result=AsyncMock(side_effect=AssertionError("must not load result")),
     )
-    app = _build_auth_app(job_store=fake_job_store, result_store=fake_result_store)
+    app = _build_auth_app(monkeypatch, job_store=fake_job_store, result_store=fake_result_store)
 
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -547,9 +541,7 @@ async def test_get_results_short_circuits_unauthorized_live_job_without_querying
 
 
 @pytest.mark.asyncio
-async def test_get_results_retained_uses_get_result_for_metadata_without_second_query(
-    tmp_path,
-) -> None:
+async def test_get_results_retained_uses_get_result_for_metadata_without_second_query(tmp_path, monkeypatch) -> None:
     await init_db(str(tmp_path / "db"))
     try:
         async def _lookup(_job_id: str) -> tuple[str, str]:
@@ -580,7 +572,7 @@ async def test_get_results_retained_uses_get_result_for_metadata_without_second_
         fake_job_store = SimpleNamespace(
             get_job_metadata=AsyncMock(side_effect=KeyError("retained-1")),
         )
-        app = _build_auth_app(job_store=fake_job_store, result_store=result_store)
+        app = _build_auth_app(monkeypatch, job_store=fake_job_store, result_store=result_store)
 
         async with AsyncClient(
             transport=ASGITransport(app=app),
@@ -600,7 +592,7 @@ async def test_get_results_retained_uses_get_result_for_metadata_without_second_
 
 
 @pytest.mark.asyncio
-async def test_delete_job_short_circuits_absent_and_unauthorized_without_write_reservation() -> None:
+async def test_delete_job_short_circuits_absent_and_unauthorized_without_write_reservation(monkeypatch) -> None:
     beta_job = JobMetadata(
         job_id="beta-j",
         project="beta",
@@ -617,7 +609,7 @@ async def test_delete_job_short_circuits_absent_and_unauthorized_without_write_r
         get_job_metadata=AsyncMock(side_effect=get_meta),
         reserve_job_deletion=AsyncMock(side_effect=AssertionError("must not acquire write lock")),
     )
-    app = _build_auth_app(job_store=fake_job_store)
+    app = _build_auth_app(monkeypatch, job_store=fake_job_store)
     headers = {"X-API-Key": "alpha-delete-secret-00000"}
 
     async with AsyncClient(
@@ -702,9 +694,9 @@ async def test_rate_limit_o1_rejection_at_saturation_and_fresh_boot_pruning() ->
     assert not hasattr(middleware, "_lock")
 
     # Fresh boot (t=0.0): populate up to max_keys.
-    assert await middleware._record_or_reject("ip:1", 0.0) is None
-    assert await middleware._record_or_reject("ip:2", 1.0) is None
-    assert await middleware._record_or_reject("ip:3", 2.0) is None
+    assert middleware._record_or_reject("ip:1", 0.0) is None
+    assert middleware._record_or_reject("ip:2", 1.0) is None
+    assert middleware._record_or_reject("ip:3", 2.0) is None
 
     scan_calls = 0
     real_prune = middleware._prune_expired_keys
@@ -719,12 +711,12 @@ async def test_rate_limit_o1_rejection_at_saturation_and_fresh_boot_pruning() ->
 
     # While saturated and before earliest expiry (10.0), rejections must be O(1) without scanning.
     for index in range(200):
-        retry_after = await middleware._record_or_reject(f"ip:flood-{index}", 5.0)
+        retry_after = middleware._record_or_reject(f"ip:flood-{index}", 5.0)
         assert retry_after == pytest.approx(5.0)
     assert scan_calls == 0
 
     # At earliest expiry (10.0), one prune removes ip:1 and admits ip:new.
-    assert await middleware._record_or_reject("ip:new", 10.0) is None
+    assert middleware._record_or_reject("ip:new", 10.0) is None
     assert scan_calls == 1
     assert "ip:1" not in middleware._requests_by_key
     assert "ip:new" in middleware._requests_by_key
@@ -732,9 +724,9 @@ async def test_rate_limit_o1_rejection_at_saturation_and_fresh_boot_pruning() ->
     # Now saturated again with _last_prune_at=10.0 and earliest_expiry=11.0 (ip:2).
     # Rejections at t=10.5 are O(1); at t=11.0 forced prune runs once (periodic prune is skipped).
     for index in range(50):
-        assert await middleware._record_or_reject(f"ip:flood2-{index}", 10.5) == pytest.approx(0.5)
+        assert middleware._record_or_reject(f"ip:flood2-{index}", 10.5) == pytest.approx(0.5)
     assert scan_calls == 1
-    assert await middleware._record_or_reject("ip:new2", 11.0) is None
+    assert middleware._record_or_reject("ip:new2", 11.0) is None
     assert scan_calls == 2
     assert "ip:2" not in middleware._requests_by_key
     assert "ip:new2" in middleware._requests_by_key
@@ -912,7 +904,7 @@ async def test_refresh_metrics_runs_probes_concurrently_single_flight_and_update
     monkeypatch.setattr(main_module.shutil, "disk_usage", slow_disk_usage)
     monkeypatch.setattr(main_module, "memory_headroom_mb", slow_memory)
     monkeypatch.setattr(main_module, "get_worker_pool", lambda: pool)
-    monkeypatch.setattr(main_module.app.state, "webhook_outbox_store", outbox, raising=False)
+    monkeypatch.setattr(main_module, "get_webhook_outbox_store", lambda: outbox)
     monkeypatch.setattr(
         main_module,
         "_background_probes",
@@ -1038,18 +1030,7 @@ async def test_health_cache_bounds_joining_caller_timeout_and_fresh_boot_init() 
 
 
 @pytest.mark.asyncio
-async def test_probe_redis_and_probe_disk_sanitize_credentials_and_paths(monkeypatch) -> None:
-    pool = SimpleNamespace(
-        ping=AsyncMock(
-            side_effect=ConnectionError("auth failed on redis://user:topsecret@10.0.0.5:6379/0")
-        )
-    )
-    redis_res = await probe_redis(pool)
-    assert redis_res.ok is False
-    assert redis_res.detail is not None
-    assert "topsecret" not in redis_res.detail
-    assert "redis://10.0.0.5:6379/0" in redis_res.detail
-
+async def test_probe_disk_sanitizes_paths(monkeypatch) -> None:
     secret_dir = "/var/lib/scrapeyard/private-tenant-dir"
     disk_missing = probe_disk(secret_dir, min_free_mb=10)
     assert disk_missing.ok is False
@@ -1244,7 +1225,7 @@ async def test_b1_get_job_fails_closed_on_tampered_ciphertext_missing_keys_and_h
         monkeypatch.setattr(serializers_module, "redact_sensitive_config_text", counting_redact)
 
         scheduler = SimpleNamespace(get_next_run_time=MagicMock(return_value=None))
-        app = _build_auth_app(job_store=store, scheduler=scheduler)
+        app = _build_auth_app(monkeypatch, job_store=store, scheduler=scheduler)
         headers = {"X-API-Key": "alpha-read-secret-0000000"}
 
         async with AsyncClient(
@@ -1330,12 +1311,12 @@ async def test_b3_rate_limit_exact_o1_retry_after_when_earliest_key_renews() -> 
     assert isinstance(middleware._requests_by_key, OrderedDict)
     assert not hasattr(middleware, "_earliest_expiry")
 
-    assert await middleware._record_or_reject("ip:1", 0.0) is None
-    assert await middleware._record_or_reject("ip:2", 1.0) is None
-    assert await middleware._record_or_reject("ip:3", 2.0) is None
+    assert middleware._record_or_reject("ip:1", 0.0) is None
+    assert middleware._record_or_reject("ip:2", 1.0) is None
+    assert middleware._record_or_reject("ip:3", 2.0) is None
 
     # Renew ip:1 at t=4.0: ip:1 now expires at 14.0, so ip:2 (expires at 11.0) is earliest!
-    assert await middleware._record_or_reject("ip:1", 4.0) is None
+    assert middleware._record_or_reject("ip:1", 4.0) is None
     assert list(middleware._requests_by_key) == ["ip:2", "ip:3", "ip:1"]
 
     prune_calls = 0
@@ -1351,25 +1332,25 @@ async def test_b3_rate_limit_exact_o1_retry_after_when_earliest_key_renews() -> 
 
     # At t=5.0, exact Retry-After must be 6.0 (ip:2 expires at 11.0), NOT stale 5.0!
     for index in range(100):
-        retry_after = await middleware._record_or_reject(f"ip:flood-{index}", 5.0)
+        retry_after = middleware._record_or_reject(f"ip:flood-{index}", 5.0)
         assert retry_after == pytest.approx(6.0)
     assert prune_calls == 0
 
     # At t=10.0 (ip:1's old expiry), periodic prune breaks immediately at ip:2; still saturated.
-    assert await middleware._record_or_reject("ip:still-blocked", 10.0) == pytest.approx(1.0)
+    assert middleware._record_or_reject("ip:still-blocked", 10.0) == pytest.approx(1.0)
     assert prune_calls == 1
     assert list(middleware._requests_by_key) == ["ip:2", "ip:3", "ip:1"]
 
     # At t=10.5, rejections are O(1) with exact Retry-After == 0.5 and zero prune scans.
     for index in range(50):
-        assert await middleware._record_or_reject(f"ip:flood2-{index}", 10.5) == pytest.approx(0.5)
+        assert middleware._record_or_reject(f"ip:flood2-{index}", 10.5) == pytest.approx(0.5)
     assert prune_calls == 1
 
     # At t=11.0, ip:2 expires and ip:4 is admitted; ip:3 becomes the earliest-expiring key (12.0).
-    assert await middleware._record_or_reject("ip:4", 11.0) is None
+    assert middleware._record_or_reject("ip:4", 11.0) is None
     assert prune_calls == 2
     assert list(middleware._requests_by_key) == ["ip:3", "ip:1", "ip:4"]
-    assert await middleware._record_or_reject("ip:5", 11.2) == pytest.approx(0.8)
+    assert middleware._record_or_reject("ip:5", 11.2) == pytest.approx(0.8)
     assert prune_calls == 2
 
     # End-to-end ASGI Retry-After header check after renewal.

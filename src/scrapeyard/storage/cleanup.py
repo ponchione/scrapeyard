@@ -19,7 +19,6 @@ from scrapeyard.runtime.metrics import (
     CLEANUP_HISTORY_FAILURES,
     CLEANUP_ITEMS,
     CLEANUP_RUNS,
-    mark_last_success,
 )
 from scrapeyard.storage.protocols import ErrorStore, JobStore, ResultStore, WebhookOutboxStore
 from scrapeyard.storage.types import (
@@ -796,7 +795,6 @@ def start_cleanup_loop(
                 CLEANUP_RUNS.labels("success").inc()
                 if monitor is not None:
                     monitor.record_success()
-                mark_last_success("cleanup")
                 if isinstance(outcome, CleanupCycleOutcome) and outcome.saturated:
                     sleep_seconds = getattr(
                         settings,

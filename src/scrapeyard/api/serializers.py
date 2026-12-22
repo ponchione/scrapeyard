@@ -6,10 +6,20 @@ import asyncio
 import hashlib
 from collections import OrderedDict
 from datetime import datetime
+from enum import Enum
 from typing import Any
 
-from scrapeyard.api.response_models import APICompatibility
-from scrapeyard.common.dt import fmt_dt
+from pydantic import BaseModel
+
+from scrapeyard.api.response_models import (
+    APICompatibility,
+    ErrorRecordResponse,
+    JobCreatedResponse,
+    JobDetailResponse,
+    JobRunResponse,
+    JobSummaryResponse,
+    ScheduleStateResponse,
+)
 from scrapeyard.engine.url_guard import (
     redact_sensitive_config_text,
     redact_userinfo_in_text,
@@ -30,19 +40,20 @@ def _contract_datetime(value: Any) -> Any:
     return value
 
 
-def serialize_job_run(run: JobRun) -> dict[str, Any]:
-    return {
-        "run_id": run.run_id,
-        "status": run.status.value,
-        "trigger": run.trigger,
-        "config_hash": run.config_hash,
-        "started_at": run.started_at.isoformat(),
-        "heartbeat_at": run.heartbeat_at.isoformat(),
-        "completed_at": fmt_dt(run.completed_at),
-        "record_count": run.record_count,
-        "error_count": run.error_count,
-        "failure_code": run.failure_code,
+def _fields(model: type[BaseModel], source: object, **values: Any) -> dict[str, Any]:
+    """Return the fields *model* declares, from *values* or else from *source*."""
+    fields = {
+        name: values[name] if name in values else getattr(source, name)
+        for name in model.model_fields
     }
+    return {
+        name: value.value if isinstance(value, Enum) else value
+        for name, value in fields.items()
+    }
+
+
+def serialize_job_run(run: JobRun) -> dict[str, Any]:
+    return _fields(JobRunResponse, run)
 
 
 def serialize_job_summary(
@@ -51,22 +62,7 @@ def serialize_job_summary(
     run_count: int,
     last_run_at: datetime | None,
 ) -> dict[str, Any]:
-    return {
-        "job_id": job.job_id,
-        "project": job.project,
-        "name": job.name,
-        "status": job.status.value,
-        "created_at": job.created_at.isoformat(),
-        "updated_at": fmt_dt(job.updated_at),
-        "schedule_cron": job.schedule_cron,
-        "schedule_timezone": job.schedule_timezone,
-        "schedule_enabled": job.schedule_enabled,
-        "schedule_failure_at": fmt_dt(job.schedule_failure_at),
-        "schedule_failure_code": job.schedule_failure_code,
-        "schedule_consecutive_failures": job.schedule_consecutive_failures,
-        "run_count": run_count,
-        "last_run_at": fmt_dt(last_run_at),
-    }
+    return _fields(JobSummaryResponse, job, run_count=run_count, last_run_at=last_run_at)
 
 
 def lookup_redacted_job_config(config_hash: str) -> str | None:
@@ -109,45 +105,31 @@ def serialize_job_detail(
     last_run_at: datetime | None,
     next_run_at: datetime | None,
 ) -> dict[str, Any]:
-    return {
-        **serialize_job_summary(job, run_count=run_count, last_run_at=last_run_at),
-        "config_yaml": redacted_config_yaml,
-        "next_run_at": fmt_dt(next_run_at),
-        "runs": [serialize_job_run(run) for run in runs],
-    }
+    return _fields(
+        JobDetailResponse,
+        job,
+        config_yaml=redacted_config_yaml,
+        runs=[serialize_job_run(run) for run in runs],
+        run_count=run_count,
+        last_run_at=last_run_at,
+        next_run_at=next_run_at,
+    )
 
 
 def serialize_error_record(error: ErrorRecord) -> dict[str, Any]:
-    return {
-        "job_id": error.job_id,
-        "run_id": error.run_id,
-        "project": error.project,
-        "target_url": redact_userinfo_in_url(error.target_url),
-        "attempt": error.attempt,
-        "timestamp": error.timestamp.isoformat(),
-        "error_type": error.error_type.value,
-        "http_status": error.http_status,
-        "fetcher_used": error.fetcher_used,
-        "error_message": (
-            redact_userinfo_in_text(error.error_message)
-            if error.error_message is not None
-            else None
+    return _fields(
+        ErrorRecordResponse,
+        error,
+        target_url=redact_userinfo_in_url(error.target_url),
+        error_message=(
+            None if error.error_message is None else redact_userinfo_in_text(error.error_message)
         ),
-        "selectors_matched": error.selectors_matched,
-        "budget": error.budget.model_dump(mode="json") if error.budget is not None else None,
-        "action_taken": error.action_taken.value,
-        "resolved": error.resolved,
-    }
+        budget=None if error.budget is None else error.budget.model_dump(mode="json"),
+    )
 
 
 def serialize_job_created(job: Job) -> dict[str, Any]:
-    return {
-        "job_id": job.job_id,
-        "project": job.project,
-        "name": job.name,
-        "schedule": job.schedule_cron,
-        "schedule_timezone": job.schedule_timezone,
-    }
+    return _fields(JobCreatedResponse, job, schedule=job.schedule_cron)
 
 
 def serialize_schedule_state(job: Job | JobMetadata) -> dict[str, Any]:
@@ -158,32 +140,7 @@ def serialize_schedule_state(job: Job | JobMetadata) -> dict[str, Any]:
         if isinstance(job, JobMetadata)
         else hashlib.sha256(job.config_yaml.encode("utf-8")).hexdigest()
     )
-    return {
-        "job_id": job.job_id,
-        "project": job.project,
-        "name": job.name,
-        "status": job.status.value,
-        "schedule_cron": job.schedule_cron,
-        "schedule_timezone": job.schedule_timezone,
-        "schedule_enabled": job.schedule_enabled,
-        "config_hash": config_hash,
-        "updated_at": fmt_dt(job.updated_at),
-    }
-
-
-def serialize_scrape_queued(
-    job_id: str,
-    *,
-    run_id: str,
-    status: str,
-    poll_url: str,
-) -> dict[str, str]:
-    return {
-        "job_id": job_id,
-        "run_id": run_id,
-        "status": status,
-        "poll_url": poll_url,
-    }
+    return _fields(ScheduleStateResponse, job, config_hash=config_hash)
 
 
 def serialize_result_response(

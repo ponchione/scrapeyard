@@ -358,5 +358,5 @@ def set_cleanup_backlog(
         CLEANUP_OLDEST_ELIGIBLE_AGE.labels(category).set(max(0.0, age_seconds))
 
 
-def mark_last_success(task: str, *, observed_at: float | None = None) -> None:
-    LAST_SUCCESS.labels(task).set(time.time() if observed_at is None else observed_at)
+def mark_last_success(task: str) -> None:
+    LAST_SUCCESS.labels(task).set(time.time())

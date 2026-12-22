@@ -200,12 +200,7 @@ def _render_result_response(
         compatibility=compatibility,
     )
     encoded = bytearray()
-    for chunk in iter_json_bytes(
-        payload,
-        ensure_ascii=False,
-        allow_nan=False,
-        default=None,
-    ):
+    for chunk in iter_json_bytes(payload, strict=True):
         if stop_requested():
             raise ResultResponseEncodingCancelled
         observed = len(encoded) + len(chunk)
@@ -261,9 +256,6 @@ async def encoded_result_response(
             return_when=asyncio.FIRST_COMPLETED,
         )
         if render_task not in done:
-            render_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await render_task
             raise ClientDisconnect
         body = render_task.result()
     except BaseException:

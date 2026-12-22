@@ -15,7 +15,6 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-import scrapeyard.api.middleware as middleware_module
 import scrapeyard.engine.url_guard as url_guard_module
 import scrapeyard.queue.worker_output as worker_output_module
 import scrapeyard.storage.webhook_outbox as outbox_module
@@ -268,38 +267,6 @@ async def test_rate_limit_middleware_prunes_expired_keys_at_max_keys_and_admits_
         response = await client.get("/limited")
 
     assert response.status_code == 200
-
-
-async def test_rate_limit_middleware_precomputes_api_key_digests(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = [100.0]
-    app = FastAPI()
-
-    @app.get("/limited")
-    async def limited() -> dict[str, bool]:
-        return {"ok": True}
-
-    middleware = RateLimitMiddleware(
-        app,
-        requests=1,
-        window_seconds=10.0,
-        api_keys={"precomputed-secret"},
-        clock=lambda: now[0],
-    )
-
-    def forbidden_sha256(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("RateLimitMiddleware must not hash API keys per request")
-
-    monkeypatch.setattr(middleware_module.hashlib, "sha256", forbidden_sha256)
-
-    transport = ASGITransport(app=middleware)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        first = await client.get("/limited", headers={"X-API-Key": "precomputed-secret"})
-        second = await client.get("/limited", headers={"X-API-Key": "precomputed-secret"})
-
-    assert first.status_code == 200
-    assert second.status_code == 429
 
 
 async def test_asset_cache_rejects_oversized_headers_without_evicting_valid_entries() -> None:

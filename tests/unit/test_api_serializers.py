@@ -52,8 +52,8 @@ def test_serialize_job_summary_includes_run_stats_and_schedule_fields():
         "project": "integ",
         "name": "job-name",
         "status": "partial",
-        "created_at": created_at.isoformat(),
-        "updated_at": updated_at.isoformat(),
+        "created_at": created_at,
+        "updated_at": updated_at,
         "schedule_cron": "*/5 * * * *",
         "schedule_timezone": "UTC",
         "schedule_enabled": False,
@@ -61,7 +61,7 @@ def test_serialize_job_summary_includes_run_stats_and_schedule_fields():
         "schedule_failure_code": None,
         "schedule_consecutive_failures": 0,
         "run_count": 7,
-        "last_run_at": last_run_at.isoformat(),
+        "last_run_at": last_run_at,
     }
 
 
@@ -95,9 +95,9 @@ def test_serialize_job_detail_embeds_serialized_runs():
     assert payload["job_id"] == "job-1"
     assert payload["config_yaml"] == "project: integ\n"
     assert payload["runs"] == [serialize_job_run(run)]
-    assert payload["runs"][0]["heartbeat_at"] == started_at.isoformat()
-    assert payload["next_run_at"] == next_run_at.isoformat()
-    assert payload["last_run_at"] == completed_at.isoformat()
+    assert payload["runs"][0]["heartbeat_at"] == started_at
+    assert payload["next_run_at"] == next_run_at
+    assert payload["last_run_at"] == completed_at
 
 
 async def test_redact_job_config_redacts_config_secrets(monkeypatch):
@@ -183,7 +183,7 @@ def test_serialize_error_record_formats_enum_and_datetime_fields():
     payload = serialize_error_record(error)
 
     assert payload["target_url"] == "https://example.com"
-    assert payload["timestamp"] == error.timestamp.isoformat()
+    assert payload["timestamp"] == error.timestamp
     assert payload["error_type"] == "http_error"
     assert payload["error_message"] == "boom at https://example.com/private"
     assert payload["action_taken"] == "retry"

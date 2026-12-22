@@ -7,7 +7,7 @@ import json
 import re
 from functools import lru_cache
 
-from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from scrapeyard.common.paths import safe_path_part
@@ -19,10 +19,6 @@ _HEALTH_CHECK_HOST = "127.0.0.1"
 
 
 @lru_cache(maxsize=16)
-def _parse_allowed_hosts_cached(raw: str) -> frozenset[str]:
-    return parse_allowed_hosts(raw)
-
-
 def _parse_secret_reference_allowlist(raw: str) -> dict[str, frozenset[str]]:
     if not raw.strip():
         return {}
@@ -175,9 +171,6 @@ class ServiceSettings(BaseSettings):
     health_disk_free_min_mb: int = Field(default=100, ge=0)
     health_include_projects: bool = False
 
-    _secret_reference_allowlist_cache: tuple[str, dict[str, frozenset[str]]] | None = PrivateAttr(
-        default=None
-    )
     health_probe_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     metrics_refresh_interval_seconds: float = Field(default=5.0, ge=0, le=60)
 
@@ -286,7 +279,7 @@ class ServiceSettings(BaseSettings):
     def parsed_allowed_hosts(self) -> frozenset[str]:
         """Return the hosts a request may name; empty when any is accepted."""
 
-        return _parse_allowed_hosts_cached(self.allowed_hosts)
+        return parse_allowed_hosts(self.allowed_hosts)
 
     def parsed_api_keys(self) -> set[str]:
         return {k.strip() for k in self.api_keys.split(",") if k.strip()}
@@ -294,13 +287,7 @@ class ServiceSettings(BaseSettings):
     def parsed_secret_reference_allowlist(self) -> dict[str, frozenset[str]]:
         """Return the project-to-secret-name policy for submitted YAML references."""
 
-        raw = self.secret_reference_allowlist
-        cached = self._secret_reference_allowlist_cache
-        if cached is not None and cached[0] == raw:
-            return cached[1]
-        policy = _parse_secret_reference_allowlist(raw)
-        self._secret_reference_allowlist_cache = (raw, policy)
-        return policy
+        return _parse_secret_reference_allowlist(self.secret_reference_allowlist)
 
 
 @lru_cache(maxsize=1)

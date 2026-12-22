@@ -11,7 +11,6 @@ from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
 
 from scrapeyard.api.auth import parse_api_credentials
-from scrapeyard.api.dependencies import get_domain_guard
 from scrapeyard.api.middleware import APIKeyAuthMiddleware
 from scrapeyard.api.routes import router
 from scrapeyard.common.settings import get_settings
@@ -31,7 +30,7 @@ def guard() -> LocalDomainGuard:
 
 
 @pytest.fixture()
-async def client(test_app, guard) -> AsyncIterator[AsyncClient]:
+async def client(test_app, guard, monkeypatch) -> AsyncIterator[AsyncClient]:
     del test_app
     credentials = parse_api_credentials(
         json.dumps(
@@ -51,7 +50,7 @@ async def client(test_app, guard) -> AsyncIterator[AsyncClient]:
     app.add_exception_handler(HTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
     app.add_middleware(APIKeyAuthMiddleware, credentials=credentials)
-    app.dependency_overrides[get_domain_guard] = lambda: guard
+    monkeypatch.setattr("scrapeyard.api.routes.get_domain_guard", lambda: guard)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
         yield http
 

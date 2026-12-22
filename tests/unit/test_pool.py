@@ -76,14 +76,6 @@ def _attach_worker(
     return worker, closed
 
 
-@pytest.mark.asyncio
-async def test_ping_requires_started_redis_pool():
-    pool = _make_pool()
-
-    with pytest.raises(RuntimeError, match="redis pool not connected"):
-        await pool.ping()
-
-
 def _select_available(
     policy: WeightedPriorityPolicy,
     available: set[str],

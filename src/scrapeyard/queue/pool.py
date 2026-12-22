@@ -955,12 +955,6 @@ class WorkerPool:
 
         return self._stopping
 
-    async def ping(self) -> None:
-        """Verify the queue's Redis adapter is connected and responsive."""
-        if self._redis is None:
-            raise RuntimeError("redis pool not connected")
-        await self._redis.ping()
-
     @property
     def active_tasks(self) -> int:
         return self._active_tasks

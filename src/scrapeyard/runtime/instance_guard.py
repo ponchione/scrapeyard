@@ -171,7 +171,6 @@ class SingleInstanceLock:
             0o600,
         )
         try:
-            os.set_inheritable(descriptor, False)
             os.fchmod(descriptor, 0o600)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)

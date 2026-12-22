@@ -59,7 +59,7 @@ async def test_durable_metric_refresh_is_cached_and_bounded(monkeypatch, tmp_pat
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
     monkeypatch.setattr(main_module, "memory_headroom_mb", headroom)
     monkeypatch.setattr(main_module, "get_worker_pool", lambda: pool)
-    monkeypatch.setattr(main_module.app.state, "webhook_outbox_store", outbox, raising=False)
+    monkeypatch.setattr(main_module, "get_webhook_outbox_store", lambda: outbox)
     monkeypatch.setattr(
         main_module,
         "_background_probes",

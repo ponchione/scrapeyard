@@ -10,7 +10,6 @@ from scrapeyard.runtime.health import (
     build_project_summary,
     load_project_summary,
     probe_background_service,
-    probe_redis,
     probe_result_storage,
 )
 
@@ -44,26 +43,6 @@ def test_background_service_probe_reports_missing_service():
 
     assert result.ok is False
     assert result.detail == "scheduler service missing"
-
-
-@pytest.mark.asyncio
-async def test_redis_probe_uses_worker_pool_adapter():
-    pool = SimpleNamespace(ping=AsyncMock(return_value=None))
-
-    result = await probe_redis(pool)
-
-    assert result.ok is True
-    pool.ping.assert_awaited_once_with()
-
-
-@pytest.mark.asyncio
-async def test_redis_probe_sanitizes_adapter_failure():
-    pool = SimpleNamespace(ping=AsyncMock(side_effect=RuntimeError("not connected")))
-
-    result = await probe_redis(pool)
-
-    assert result.ok is False
-    assert result.detail == "redis ping failed: not connected"
 
 
 def test_build_project_summary_classifies_project_statuses():
@@ -160,10 +139,10 @@ async def test_project_summary_refresh_failure_retains_last_successful_cache():
         )
     )
     cache = HealthCache(lambda: store, cache_ttl_seconds=60)
-    first = await cache.project_summary()
+    first = await cache.project_summary(timeout=1.0)
     cache._projects_cache_refreshed_at = 0.0
 
     with pytest.raises(RuntimeError, match="database busy"):
-        await cache.project_summary()
+        await cache.project_summary(timeout=1.0)
 
     assert cache.cached_project_summary == first

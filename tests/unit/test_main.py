@@ -107,7 +107,6 @@ def _patch_health_probes(
     *,
     pool: SimpleNamespace,
     settings: SimpleNamespace | None = None,
-    redis_probe: Any = None,
     sqlite_probe: Any = None,
     storage_probe: Any = None,
     disk_probe: Any = None,
@@ -122,7 +121,6 @@ def _patch_health_probes(
     if settings is not None:
         monkeypatch.setattr(main_module, "get_settings", lambda: settings)
     monkeypatch.setattr(main_module, "get_worker_pool", lambda: pool)
-    monkeypatch.setattr(main_module, "probe_redis", redis_probe or _ok_async)
     monkeypatch.setattr(main_module, "probe_sqlite", sqlite_probe or _ok_async)
     monkeypatch.setattr(main_module, "probe_result_storage", storage_probe or _ok_sync)
     monkeypatch.setattr(main_module, "probe_disk", disk_probe or _ok_sync)
@@ -260,8 +258,8 @@ async def test_health_cache_uses_cached_summary_until_ttl_expires():
 
     cache = main_module.HealthCache(_CountingStore, cache_ttl_seconds=60)
 
-    first = await cache.project_summary()
-    second = await cache.project_summary()
+    first = await cache.project_summary(timeout=1.0)
+    second = await cache.project_summary(timeout=1.0)
 
     assert first == second
     assert calls == 1
@@ -335,7 +333,6 @@ async def test_lifespan_initializes_and_shuts_down_dependencies(monkeypatch, tmp
         assert not hasattr(app.state, "error_store")
         assert not hasattr(app.state, "result_store")
         assert app.state.webhook_dispatcher is hooks.webhook_dispatcher
-        assert app.state.webhook_outbox_store == "webhook-outbox-store"
         assert app.state.worker_pool is hooks.pool
         assert app.state.scheduler is hooks.scheduler
         assert app.state.cleanup_task is cleanup_task
@@ -1125,7 +1122,6 @@ async def test_readiness_runs_independent_stalled_probes_under_one_timeout(monke
         monkeypatch,
         pool=_health_pool(queue_depths=stalled_async_probe),
         settings=settings,
-        redis_probe=stalled_async_probe,
         sqlite_probe=stalled_async_probe,
         storage_probe=slow_sync_probe,
         disk_probe=slow_sync_probe,
@@ -1138,7 +1134,7 @@ async def test_readiness_runs_independent_stalled_probes_under_one_timeout(monke
 
     assert all(response.status_code == 503 for response in responses)
     assert elapsed < 0.1
-    assert cancelled_async_probes == 15
+    assert cancelled_async_probes == 12
     assert started_sync_probes == 2
     dependencies = json.loads(responses[0].body)["dependencies"]
     assert dependencies["redis"]["detail"] == (

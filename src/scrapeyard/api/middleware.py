@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import logging
 import math
-import secrets
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
@@ -19,7 +17,7 @@ from scrapeyard.api.auth import (
     PUBLIC_CALLER,
     APICredential,
     AuthenticatedCaller,
-    parse_api_credentials,
+    authenticate_api_key,
 )
 from scrapeyard.api.response_utils import error_content
 from scrapeyard.common.request_hosts import request_host
@@ -79,9 +77,8 @@ class _RequestBodyTooLarge(Exception):
 class APIVersionHeaderMiddleware:
     """Advertise the stable unversioned-path contract on every HTTP response."""
 
-    def __init__(self, app: ASGIApp, version: str = "1") -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self.version = version.encode("ascii")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -90,12 +87,7 @@ class APIVersionHeaderMiddleware:
 
         async def versioned_send(message: Message) -> None:
             if message["type"] == "http.response.start":
-                headers = [
-                    (name, value)
-                    for name, value in message.get("headers", [])
-                    if name.lower() != b"x-scrapeyard-api-version"
-                ]
-                headers.append((b"x-scrapeyard-api-version", self.version))
+                headers = [*message.get("headers", []), (b"x-scrapeyard-api-version", b"1")]
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -116,8 +108,7 @@ class RateLimitMiddleware:
         app: ASGIApp,
         requests: int,
         window_seconds: float,
-        api_keys: set[str] | None = None,
-        credentials: tuple[APICredential, ...] | None = None,
+        credentials: tuple[APICredential, ...] = (),
         exempt_paths: Iterable[str] = (),
         clock: Callable[[], float] | None = None,
         max_keys: int = 10000,
@@ -127,18 +118,7 @@ class RateLimitMiddleware:
         self.app = app
         self.request_limit = requests
         self.window_seconds = window_seconds
-        if credentials is not None:
-            self.api_keys = {credential.secret for credential in credentials}
-            self._api_key_buckets: tuple[tuple[str, str], ...] = tuple(
-                (credential.secret, f"identity:{credential.identity}")
-                for credential in credentials
-            )
-        else:
-            self.api_keys = set(api_keys or ())
-            self._api_key_buckets = tuple(
-                (key, f"api:{hashlib.sha256(key.encode('utf-8')).hexdigest()}")
-                for key in self.api_keys
-            )
+        self.credentials = credentials
         self.exempt_paths = set(exempt_paths)
         self.clock = clock or time.monotonic
         self.max_keys = max_keys
@@ -151,7 +131,7 @@ class RateLimitMiddleware:
             return
 
         key = self._key_for_scope(scope)
-        retry_after = self._record_or_reject_sync(key, self.clock())
+        retry_after = self._record_or_reject(key, self.clock())
         if retry_after is not None:
             await _reject(
                 scope,
@@ -168,45 +148,30 @@ class RateLimitMiddleware:
         return self.request_limit <= 0 or self.window_seconds <= 0
 
     def _key_for_scope(self, scope: Scope) -> str:
-        if self._api_key_buckets:
-            try:
-                provided = _header_value(scope.get("headers", []), b"x-api-key")
-            except ValueError:
-                provided = None
-            if provided is not None:
-                api_key = provided.decode("latin-1")
-                matched_bucket: str | None = None
-                for configured_key, bucket_key in self._api_key_buckets:
-                    try:
-                        if secrets.compare_digest(api_key, configured_key):
-                            matched_bucket = bucket_key
-                    except TypeError:
-                        continue
-                if matched_bucket is not None:
-                    return matched_bucket
+        try:
+            provided = _header_value(scope.get("headers", []), b"x-api-key")
+        except ValueError:
+            provided = None
+        if provided is not None:
+            caller = authenticate_api_key(provided.decode("latin-1"), self.credentials)
+            if caller is not None:
+                return f"identity:{caller.identity}"
 
         client = scope.get("client")
         host = client[0] if client else "unknown"
         return f"ip:{host}"
 
-    async def _record_or_reject(self, key: str, now: float) -> float | None:
-        return self._record_or_reject_sync(key, now)
-
-    def _record_or_reject_sync(self, key: str, now: float) -> float | None:
+    def _record_or_reject(self, key: str, now: float) -> float | None:
         cutoff = now - self.window_seconds
         self._prune_expired_keys(cutoff, now)
         requests = self._requests_by_key.get(key)
         if requests is None:
             if len(self._requests_by_key) >= self.max_keys:
                 oldest_requests = next(iter(self._requests_by_key.values()))
-                if oldest_requests and oldest_requests[-1] > cutoff:
+                if oldest_requests[-1] > cutoff:
                     observe_rate_limit_state("api", "saturated")
                     return max(0.0, oldest_requests[-1] + self.window_seconds - now)
                 self._prune_expired_keys(cutoff, now, force=True)
-                if len(self._requests_by_key) >= self.max_keys:
-                    observe_rate_limit_state("api", "saturated")
-                    oldest_requests = next(iter(self._requests_by_key.values()))
-                    return max(0.0, oldest_requests[-1] + self.window_seconds - now)
             requests = deque()
             self._requests_by_key[key] = requests
         while requests and requests[0] <= cutoff:
@@ -382,35 +347,18 @@ class RequestSizeLimitMiddleware:
 class APIKeyAuthMiddleware:
     """Require a valid ``X-API-Key`` header on every non-exempt request.
 
-    If *keys* is empty, the middleware is a no-op (useful for local dev) and
+    Without credentials the middleware is a no-op (useful for local dev) and
     logs a single warning on the first request to make the state obvious.
     """
 
     def __init__(
         self,
         app: ASGIApp,
-        keys: set[str] | None = None,
-        credentials: tuple[APICredential, ...] | None = None,
+        credentials: tuple[APICredential, ...],
         exempt_paths: Iterable[str] = (),
     ) -> None:
         self.app = app
-        self.credentials = (
-            parse_api_credentials("", legacy_keys=set(keys or ()))
-            if credentials is None
-            else tuple(credentials)
-        )
-        self._credential_callers: tuple[tuple[str, AuthenticatedCaller], ...] = tuple(
-            (
-                credential.secret,
-                AuthenticatedCaller(
-                    identity=credential.identity,
-                    credential_name=credential.name,
-                    scopes=credential.scopes,
-                    projects=credential.projects,
-                ),
-            )
-            for credential in self.credentials
-        )
+        self.credentials = credentials
         self.exempt_paths = set(exempt_paths)
         self._warned_open = False
         self.failed_auth_attempts = 0
@@ -444,14 +392,7 @@ class APIKeyAuthMiddleware:
             return
         caller: AuthenticatedCaller | None = None
         if provided is not None:
-            api_key = provided.decode("latin-1")
-            for secret, candidate in self._credential_callers:
-                try:
-                    is_match = secrets.compare_digest(api_key, secret)
-                except TypeError:
-                    is_match = False
-                if is_match:
-                    caller = candidate
+            caller = authenticate_api_key(provided.decode("latin-1"), self.credentials)
         if caller is None:
             self._record_auth_failure(
                 scope,

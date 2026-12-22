@@ -9,13 +9,13 @@ import secrets
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Executor, Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, TypedDict
+from typing import Any, Protocol, TypedDict
 
-from scrapeyard.common.async_tools import shield
+from scrapeyard.common.async_tools import consume_result_when_done, shield
 from scrapeyard.engine.url_guard import redact_userinfo_in_text
 from scrapeyard.storage.database import get_db
 from scrapeyard.storage.protocols import JobStore
@@ -35,12 +35,6 @@ class ProjectSummaryEntry(TypedDict):
 
 
 ProjectSummary = dict[str, ProjectSummaryEntry]
-
-
-class RedisHealthPool(Protocol):
-    """Worker-pool view required by the Redis readiness adapter."""
-
-    async def ping(self) -> None: ...
 
 
 class BackgroundService(Protocol):
@@ -73,14 +67,11 @@ class SingleFlightSyncProbe[T]:
                 self._future = self._executor.submit(function)
             return self._future
 
-
-async def probe_redis(pool: RedisHealthPool) -> ProbeResult:
-    """Ping Redis through the worker pool's shared connection."""
-    try:
-        await pool.ping()
-    except Exception as exc:  # pragma: no cover — exercised via live tests
-        return ProbeResult(False, f"redis ping failed: {redact_userinfo_in_text(str(exc))}")
-    return ProbeResult(True)
+    def run(self, function: Callable[[], T]) -> Coroutine[Any, Any, T]:
+        """Await the probe; it outlives a wait that timed out or was cancelled."""
+        probe = asyncio.wrap_future(self.submit(function))
+        consume_result_when_done(probe)
+        return shield(probe)
 
 
 async def probe_sqlite(db_name: str = "jobs.db") -> ProbeResult:
@@ -227,25 +218,13 @@ class HealthCache:
 
         return self._projects_cache
 
-    async def _refresh_project_summary(
-        self,
-        timeout: float | None,
-    ) -> ProjectSummary:
-        load = load_project_summary(self._get_job_store)
-        summary = await load if timeout is None else await asyncio.wait_for(load, timeout)
+    async def _refresh_project_summary(self, timeout: float) -> ProjectSummary:
+        summary = await asyncio.wait_for(load_project_summary(self._get_job_store), timeout)
         self._projects_cache = summary
         self._projects_cache_refreshed_at = time.monotonic()
         return summary
 
-    def _refresh_finished(self, task: asyncio.Task[ProjectSummary]) -> None:
-        if self._projects_refresh_task is task:
-            self._projects_refresh_task = None
-        if not task.cancelled():
-            # Retrieve failures even when every HTTP caller timed out while the
-            # shielded refresh continued in the background.
-            task.exception()
-
-    async def project_summary(self, *, timeout: float | None = None) -> ProjectSummary:
+    async def project_summary(self, *, timeout: float) -> ProjectSummary:
         if time.monotonic() - self._projects_cache_refreshed_at < self._cache_ttl:
             return self._projects_cache
 
@@ -256,8 +235,7 @@ class HealthCache:
                 name="scrapeyard-health-project-summary",
             )
             self._projects_refresh_task = refresh
-            refresh.add_done_callback(self._refresh_finished)
+            # Every caller may time out before the shared refresh fails.
+            consume_result_when_done(refresh)
 
-        if timeout is None:
-            return await shield(refresh)
         return await asyncio.wait_for(shield(refresh), timeout=timeout)
