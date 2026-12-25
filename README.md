@@ -770,7 +770,8 @@ Native transport retries/background traffic, event races, remote CDP and other
 browser builds do not have an independently enforced all-wire request guarantee.
 
 Basic bodies are counted while streaming, including redirects/retries. Browser
-rendered HTML is measured inside the browser before transfer to Python. That
+rendered HTML is measured inside the browser before transfer to Python; the HTML
+of a failed fetch, whose pages are discarded, is not counted. That
 limit does not bound browser network bytes, downloaded subresources or browser
 memory already used. Use separate container memory/process limits; a strict wire
 byte ceiling would require an independently metered transport. Browser diagnostics
@@ -779,7 +780,9 @@ or omitted, and screenshots are omitted before writing when they do not fit.
 These diagnostic omissions do not fail an otherwise successful run.
 
 Each target's browser, context, pages and driver close when the target finishes
-(with `execution.reuse_browser`, when the run's targets finish).
+(with `execution.reuse_browser`, when the run's targets finish). A browser that
+leaves a page read or a click-pagination check unanswered for 30 seconds is
+killed, and the target's `retry` policy starts the target again in a new one.
 When the last running job ends, the worker also collects garbage and, on glibc,
 returns freed heap pages to the operating system (`malloc_trim`), so an idle
 service drops back toward its startup memory instead of keeping the heap high

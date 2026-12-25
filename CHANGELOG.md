@@ -31,6 +31,11 @@ Bug fixes:
   ended. It kept its worker and its browser until a restart, and the nightly
   backup, which waits for an idle application, failed each time. A browser that
   does not stop within 10 seconds is now killed.
+- **Frozen pages:** a page that stops answering, for example on a request that
+  never ends, no longer holds its run until the deadline and loses its records.
+  The browser is killed 30 seconds after a read should have been answered, and
+  the target is scraped again under its `retry` policy. The HTML of a failed
+  browser fetch no longer counts against `max_fetched_bytes`.
 - **Webhooks:** an unanswered webhook no longer leaves the databases unclosed at
   shutdown, a store failure no longer resends one delivery in a tight loop, and
   header values that are not ASCII or have outer spaces are delivered.
