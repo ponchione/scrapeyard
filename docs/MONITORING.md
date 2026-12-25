@@ -205,30 +205,25 @@ sudo scrapeyard-health --dry-run
 
 ### On the first production host
 
-State on 2026-12-22, after 20:41 UTC. Three things can run different code,
+State on 2026-12-25, after 13:45 UTC. Three things can run different code,
 so each is named:
 
-- **Deployed release:** `9e5417f` (`main` after pull requests #82 to #86: the
-  December audit, the late-December CVE refresh, records kept when a later
-  page answers 404, a hung browser killed after 10 s, and an R2 upload
-  accepted when the store already holds the same bytes), promoted 2026-12-22
-  20:39 UTC over `c5d1ae0` from rehearsal run 51155472564, which upgraded
-  from and rolled back to `c5d1ae0`. It is linked from
-  `/srv/scrapeyard-releases/current`. The guarded deployment passed its host
-  check and verified the archive (SHA-256 `bb14e6fe6b82…`), then refused the
-  release because `sql/README.md` had changed; the 26 migrations are
-  identical, so it was
-  [promoted by hand](DEPLOYMENT.md#retained-release-artifacts-and-rollback).
-  Application image `sha256:ec9ff0d5dc9d…`
-  (`DEBIAN_SNAPSHOT=20261222T143409Z`), egress probe `sha256:979e616872f4…`
-  (now `python:3.12.16-slim-bookworm`), Redis `sha256:a2b507fe6b2e…`
-  (`redis:7.4.12-bookworm`). The host rollback is `c5d1ae0`; `3c076c0` is
-  still retained too. The backup before the promotion is
-  `scrapeyard-backup-20261222T203713Z.tar.zst.age` (79.4 MB, SHA-256
-  `a6ae6714f221…`, application down 41.7 s), in the R2 store, as are both
-  `9e5417f` and `c5d1ae0`. After it, the host check passed 10 of 10, the
-  public path included; all 806 stored job configurations decrypted, the
-  newest 150 of them parsed, and the newest 100 results were read.
+- **Deployed release:** `3665ec7` (`main` after pull request #89: a target is
+  scraped again when its page stops answering), promoted 2026-12-25 13:43 UTC
+  over `9e5417f` by the
+  [guarded deployment](DEPLOYMENT.md#guarded-deployment) from rehearsal run
+  51789219928, which upgraded from and rolled back to `9e5417f`. It is linked
+  from `/srv/scrapeyard-releases/current`; the archive's SHA-256 is
+  `4aff65de84ac…`. Application image `sha256:d977f02bf22f…`
+  (`DEBIAN_SNAPSHOT=20261222T143409Z`); the egress probe
+  `sha256:979e616872f4…` (`python:3.12.16-slim-bookworm`) and Redis
+  `sha256:a2b507fe6b2e…` (`redis:7.4.12-bookworm`) are those of `9e5417f`. The
+  host rollback is `9e5417f`, with the same `sql/`; `c5d1ae0` and `3c076c0`
+  are still retained too. The backup before the promotion is
+  `scrapeyard-backup-20261225T134145Z.tar.zst.age` (80.3 MB, SHA-256
+  `16b8ff52ad6d…`, application down 29.7 s), in the R2 store, as are both
+  `3665ec7` and `9e5417f`. After it, the host check passed 10 of 10, the
+  public path included.
 - **Installed host scripts:** on 2026-12-22, after the promotion,
   `/usr/local/sbin/scrapeyard-deploy`,
   `/usr/local/sbin/scrapeyard-release-upload` and
@@ -242,7 +237,8 @@ so each is named:
   `/usr/local/sbin/scrapeyard-health` remains `security/health-check.py` of
   `main` at `f0507c6` (pull request #56; earlier copies are
   `/root/scrapeyard-health.before-bounds` and
-  `/root/scrapeyard-health.before-edge`).
+  `/root/scrapeyard-health.before-edge`). All but `scrapeyard-health` were
+  compared with `3665ec7` on 2026-12-25 and are the same bytes.
 - **Host runtime and tunnel (pull request #58):** since 2026-11-02 about
   14:03 UTC, Docker 29.9.2, containerd.io 2.4.2 (runc 1.5.2) and Compose
   5.6.0 from `scripts/install_container_runtime.sh` of `main` at `6a6cf43`,
@@ -255,8 +251,7 @@ so each is named:
   connector runs as a dynamic UID (63360 at the time), not 999. The host
   check after the reboot passed 10 of 10, the public path included; the
   backup before the upgrade is `scrapeyard-backup-20261102T140111Z.tar.zst.age`.
-- **Repository `main`:** `9e5417f` and later (pull request #87 changed one
-  test).
+- **Repository `main`:** `3665ec7` and later.
 
 What is installed, and what was seen:
 
@@ -299,6 +294,15 @@ call; that was reproduced with a frozen browser and driver, not with this
 run's exact state. The host check failed from 2026-12-18 05:41 UTC and every
 run sent `/fail` (`HTTP 200`); whether the operator's email arrived was not
 seen.
+
+**Four EuroOptic runs froze in December.** On 2026-12-07, 12-17, 12-22 and
+12-25 a click-paginated run stopped answering partway, and Eyebox cancelled
+it after about 44.5 minutes with no records. Since `3665ec7` the browser is
+killed 30 s after a read should have been answered, and the target is scraped
+again. The log then says `Browser did not answer within 30s; killing it`, and
+the run should complete a few minutes late. Why the page stops answering is not
+known: a synchronous request that is never answered reproduces it on a test
+page.
 
 **The 2026-10-21 outage was not reported.** The application was stopped by a
 backup from 20:35:58 to about 20:41:40 UTC (342.8 s; see
