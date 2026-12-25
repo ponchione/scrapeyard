@@ -105,12 +105,32 @@ next.onclick = event => {
     setTimeout(fill, 300);
 };
 </script>""")
+# A synchronous request stops the page until it is answered. ?stop= says when the page makes it.
+PAGES["www.example.test", "/stuck-catalog"] = ("text/html", f"""<!doctype html><title>Catalog</title>
+<ul id="grid"></ul><a class="next" id="next" href="#">Next</a><p hidden>{"x" * 100_000}</p>
+<script>
+let page = 0;
+const stop = new URLSearchParams(location.search).get('stop');
+const grid = document.getElementById('grid'), next = document.getElementById('next');
+const stopIf = moment => {{ if (stop === moment) {{ {_BEACON.format(url="/unanswered-once")} }} }};
+const fill = () => {{
+    if (page === 1) stopIf('before-items');
+    grid.innerHTML = `<li class="product"><span class="name">Item ${{++page}}</span></li>`;
+    if (page === 2) setTimeout(stopIf, 50, 'after-items');
+    if (page === 3) next.remove();
+}};
+fill();
+document.addEventListener('DOMContentLoaded', () => setTimeout(stopIf, 0, 'load'));
+next.onclick = event => {{ event.preventDefault(); setTimeout(fill, 20); }};
+</script>""")
 THIRD_PARTY = ("tags.example-ads.test", "collect.example-metrics.test", "widgets.example-ads.test")
 
 
 class FixtureSite:
     def __init__(self) -> None:
         self.hits: Counter[str] = Counter()
+        self.unanswered = 0
+        self._closing = threading.Event()
         site = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -121,6 +141,10 @@ class FixtureSite:
                 host = (self.headers.get("Host") or "").split(":")[0]
                 path = self.path.split("?")[0]
                 site.hits[host] += 1
+                if path == "/unanswered-once" and not site.unanswered:
+                    site.unanswered += 1
+                    site._closing.wait(60)
+                    return
                 content_type, body = PAGES.get((host, path), ("text/plain", ""))
                 payload = body.encode()
                 found = (host, path) in PAGES and (host, path) not in NOT_FOUND
@@ -142,6 +166,7 @@ class FixtureSite:
         ).start()
 
     def close(self) -> None:
+        self._closing.set()
         self._server.shutdown()
         self._server.server_close()
 
@@ -164,7 +189,8 @@ def fixture_site(monkeypatch: pytest.MonkeyPatch) -> Iterator[FixtureSite]:
 
 
 async def scrape_fixture(
-    tmp_path: Path, path: str = "/catalog", pagination: dict[str, Any] | None = None, **browser: Any,
+    tmp_path: Path, path: str = "/catalog", pagination: dict[str, Any] | None = None,
+    attempts: int = 1, **browser: Any,
 ) -> tuple[Any, dict[str, Any], RunBudget]:
     target = TargetConfig.model_validate({
         "url": f"http://www.example.test{path}",
@@ -182,7 +208,7 @@ async def scrape_fixture(
         max_browser_debug_bytes=1_000_000,
     )
     result = await scrape_target(
-        target, adaptive=False, retry=RetryConfig(max_attempts=1),
+        target, adaptive=False, retry=RetryConfig(max_attempts=attempts),
         adaptive_dir=str(tmp_path), budget=budget,
     )
     assert result.status is TargetStatus.success, result.errors
@@ -281,6 +307,26 @@ async def test_click_pagination_uses_the_visible_control_and_waits_for_a_refille
 
     assert [row["name"] for row in result.data] == ["Item 1", "Item 2", "Item 3"]
     assert result.pagination_stop_reason == "exhausted"
+
+
+@pytest.mark.parametrize("stop", ["load", "before-items", "after-items"])
+async def test_a_page_that_stops_answering_is_scraped_again_in_full(
+    fixture_site, tmp_path, monkeypatch, stop,
+) -> None:
+    monkeypatch.setattr(browser_session, "_ANSWER_SECONDS", 1)
+
+    result, _, budget = await scrape_fixture(
+        tmp_path, f"/stuck-catalog?stop={stop}",
+        pagination={"mode": "click", "next": "a.next", "max_pages": 9},
+        attempts=2, wait_ms=1000, timeout_ms=5000,
+    )
+
+    assert fixture_site.unanswered == 1
+    # Not only the pages the first browser had captured, which look like a whole catalogue.
+    assert [row["name"] for row in result.data] == ["Item 1", "Item 2", "Item 3"]
+    assert result.pagination_stop_reason == "exhausted"
+    # Three pages of 100 kB: the first browser's pages do not count against the run's limit.
+    assert 300_000 < budget.fetched_bytes < 400_000
 
 
 @pytest.mark.skipif(

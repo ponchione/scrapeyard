@@ -293,6 +293,12 @@ class RunBudget:
         self._enforce_limit(BudgetLimitName.fetched_bytes, self.max_fetched_bytes, observed)
         self._fetched_bytes = observed
 
+    def release_fetched_bytes(self, amount: int) -> None:
+        """Give back what a discarded fetch consumed."""
+        if not 0 <= amount <= self._fetched_bytes:
+            raise ValueError("Invalid fetched byte release")
+        self._fetched_bytes -= amount
+
     def reserve_extracted_records(self, amount: int) -> None:
         """Synchronously reserve records before worker-thread extraction.
 

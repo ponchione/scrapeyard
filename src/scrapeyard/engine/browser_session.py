@@ -7,8 +7,8 @@ import logging
 import os
 import resource
 import signal
-from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, suppress
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, contextmanager, suppress
 from contextvars import copy_context
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -121,6 +121,9 @@ _PAGE_RELEASE_SECONDS = 10
 # How long a browser may take to close, or to end a cancelled fetch, before it
 # is killed.
 _CLOSE_SECONDS = 10
+# How long a browser may take to answer a call Playwright gives no timeout, on
+# top of any wait the call includes. Answers take milliseconds.
+_ANSWER_SECONDS = 30
 
 
 _core_dumps_discarded = False
@@ -435,6 +438,10 @@ class BrowserSession:
         self._assets = assets
         # Requests the route guard handled since the browser opened.
         self.routed_requests = 0
+        # Whether the current fetch's browser was killed for not answering.
+        self._unanswered = False
+        # Rendered HTML the current fetch has charged to the run's budget.
+        self._captured_bytes = 0
 
     @property
     def disconnected(self) -> bool:
@@ -447,7 +454,12 @@ class BrowserSession:
         stack, self._stack = self._stack, AsyncExitStack()
         closing = asyncio.ensure_future(stack.aclose())
         if await self._ends(closing):
-            await closing
+            try:
+                await closing
+            except Exception:
+                # A browser that was already killed cannot be closed.
+                if not self._unanswered:
+                    raise
 
     async def _ends(self, work: asyncio.Future[Any]) -> bool:
         """Wait for *work* to end, killing the browser when it takes too long.
@@ -465,6 +477,26 @@ class BrowserSession:
         await asyncio.wait((work,), timeout=_CLOSE_SECONDS)
         cancel_task_nowait(work)
         return False
+
+    @contextmanager
+    def answers_within(self, wait_ms: float = 0) -> Iterator[None]:
+        """Kill the browser when the calls made inside are not answered in time.
+
+        A page stuck on a synchronous request leaves evaluate() and its like
+        waiting for good, and cancelling them waits as well. Killing the driver
+        fails them, and the fetch then ends as a lost connection, which the
+        target's retry policy repeats with a new browser.
+        """
+        def kill() -> None:
+            logger.warning("Browser did not answer within %ss; killing it", _ANSWER_SECONDS)
+            self._unanswered = True
+            _kill_driver(self._driver)
+
+        timer = asyncio.get_running_loop().call_later(_ANSWER_SECONDS + wait_ms / 1000, kill)
+        try:
+            yield
+        finally:
+            timer.cancel()
 
     async def _open(self, engine: Any) -> None:
         _discard_core_dumps()
@@ -542,36 +574,37 @@ class BrowserSession:
         """)
         self._context = context
 
-    @staticmethod
-    async def _capture_html(page: Any, budget: RunBudget | None) -> str:
+    async def _capture_html(self, page: Any, budget: RunBudget | None) -> str:
         if budget is None:
-            return cast(str, await page.content())
+            with self.answers_within():
+                return cast(str, await page.content())
         # Bound the browser-to-Python HTML message before constructing the
         # parser. This counts rendered UTF-8 HTML, not wire bytes; browsers
         # have already received and rendered the document.
-        captured = await page.evaluate("""limit => {
-            let html = document.doctype
-                ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '';
-            if (document.documentElement) html += document.documentElement.outerHTML;
-            const bytes = new TextEncoder().encode(html).byteLength;
-            return {bytes, html: bytes <= limit ? html : null};
-        }""", budget.remaining_fetched_bytes)
+        with self.answers_within():
+            captured = await page.evaluate("""limit => {
+                let html = document.doctype
+                    ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '';
+                if (document.documentElement) html += document.documentElement.outerHTML;
+                const bytes = new TextEncoder().encode(html).byteLength;
+                return {bytes, html: bytes <= limit ? html : null};
+            }""", budget.remaining_fetched_bytes)
         content = captured["html"]
-        await budget.consume_fetched_bytes(
-            utf8_byte_length(content) if content is not None else captured["bytes"],
-        )
+        size = utf8_byte_length(content) if content is not None else captured["bytes"]
+        await budget.consume_fetched_bytes(size)
+        self._captured_bytes += size
         assert content is not None
         return cast(str, content)
 
-    @staticmethod
     async def _capture_snapshot(
+        self,
         builder: Callable[[str, dict[str, Any]], _T],
         page: Any,
         response_kwargs: dict[str, Any],
         budget: RunBudget | None,
     ) -> _T:
         """Build a response or snapshot from the page as it is now rendered."""
-        content = await BrowserSession._capture_html(page, budget)
+        content = await self._capture_html(page, budget)
         # Parsing and compression are CPU-bound; keep them off the event loop.
         return await run_thread_work(
             builder, content, {**response_kwargs, "url": page.url}, run_budget=budget,
@@ -583,20 +616,21 @@ class BrowserSession:
 
     async def _next_control(self, page: Any, spec: ClickPaginationSpec) -> Any | None:
         candidates = page.locator(self._locator_query(spec.next_query, spec.next_type))
-        for control in await candidates.all():
-            if (
-                await control.is_visible()
-                and await control.is_enabled()
-                and await control.get_attribute("aria-disabled") != "true"
-            ):
-                return control
+        with self.answers_within():
+            for control in await candidates.all():
+                if (
+                    await control.is_visible()
+                    and await control.is_enabled()
+                    and await control.get_attribute("aria-disabled") != "true"
+                ):
+                    return control
         return None
 
-    @staticmethod
-    async def _item_fingerprint(page: Any, spec: ClickPaginationSpec) -> tuple[int, str]:
-        value = await page.evaluate(
-            _ITEM_FINGERPRINT_SCRIPT, [spec.item_query, spec.item_type or "css"],
-        )
+    async def _item_fingerprint(self, page: Any, spec: ClickPaginationSpec) -> tuple[int, str]:
+        with self.answers_within():
+            value = await page.evaluate(
+                _ITEM_FINGERPRINT_SCRIPT, [spec.item_query, spec.item_type or "css"],
+            )
         return int(value["count"]), str(value["hash"])
 
     async def _wait_for_changed_items(
@@ -617,14 +651,16 @@ class BrowserSession:
             if budget is not None:
                 wait_ms = min(wait_ms, budget.remaining_seconds * 1000)
             try:
-                changed = await page.wait_for_function(
-                    _ITEMS_CHANGED_SCRIPT,
-                    arg=[spec.item_query, spec.item_type or "css", *previous],
-                    polling=_CLICK_CHANGE_POLL_MS,
-                    timeout=max(wait_ms, 1),
-                )
-                value = await changed.json_value()
-                await changed.dispose()
+                # A page that stopped answering outlasts this timeout too.
+                with self.answers_within(wait_ms):
+                    changed = await page.wait_for_function(
+                        _ITEMS_CHANGED_SCRIPT,
+                        arg=[spec.item_query, spec.item_type or "css", *previous],
+                        polling=_CLICK_CHANGE_POLL_MS,
+                        timeout=max(wait_ms, 1),
+                    )
+                    value = await changed.json_value()
+                    await changed.dispose()
                 return int(value["count"]), str(value["hash"])
             except Exception as exc:
                 # Stealth Chromium ships its own Playwright build, so match by name.
@@ -632,6 +668,8 @@ class BrowserSession:
                     if budget is not None:
                         budget.check_deadline()
                     return None
+                if self._unanswered:
+                    raise
                 # A click can navigate; the old execution context disappears
                 # until the next document is ready.
                 if loop.time() >= deadline:
@@ -787,7 +825,8 @@ class BrowserSession:
                         await page.locator(engine.wait_selector).first.wait_for(
                             state=engine.wait_selector_state,
                         )
-                await self._settle_after_click(page, engine.wait, in_flight)
+                with self.answers_within(engine.wait):
+                    await self._settle_after_click(page, engine.wait, in_flight)
                 current_url = page.url
                 if current_url != validated_url:
                     await assert_public_url_in_run(
@@ -801,6 +840,8 @@ class BrowserSession:
             except (BudgetExceeded, asyncio.CancelledError, UnsafeURLError, URLResolutionError):
                 raise
             except Exception as exc:
+                if self._unanswered:
+                    raise
                 logger.info("Click pagination stopped: %s", type(exc).__name__)
                 return ClickPaginationResult(pages=pages, stop_reason="unknown")
             if spec.item_query is not None and current[0] == 0:
@@ -1004,14 +1045,24 @@ class BrowserSession:
         finally:
             await state.finalize_reservations(stopped=stopped)
 
-    async def fetch(self, *args: Any, **kwargs: Any) -> Any:
+    async def fetch(self, *args: Any, budget: RunBudget | None = None, **kwargs: Any) -> Any:
         """Fetch one page; see ``_fetch``. Cancelling it cannot hang on the browser."""
-        fetching = asyncio.ensure_future(self._fetch(*args, **kwargs))
+        self._unanswered = False
+        self._captured_bytes = 0
+        fetching = asyncio.ensure_future(self._fetch(*args, budget=budget, **kwargs))
         try:
             return await shield(fetching)
         except asyncio.CancelledError:
             cancel_task_nowait(fetching)
             await await_cleanup(self._ends(fetching))
+            raise
+        except BudgetExceeded:
+            raise
+        except Exception:
+            if budget is not None:
+                # The pages it captured are discarded. Charged twice, a long
+                # catalogue would exhaust the run's limit on the retry.
+                budget.release_fetched_bytes(self._captured_bytes)
             raise
 
     async def _fetch(
@@ -1062,6 +1113,8 @@ class BrowserSession:
             fetch_error = exc
             if isinstance(exc, (BudgetExceeded, asyncio.CancelledError)):
                 raise
+            if self._unanswered:
+                raise httpx.NetworkError("Browser stopped answering") from exc
             if state.route_error is not None:
                 raise state.route_error from exc
             if not state.browser.is_connected():

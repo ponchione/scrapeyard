@@ -7,6 +7,7 @@ import inspect
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -542,6 +543,7 @@ async def capture_browser_state(
     capture: dict[str, Any],
     budget: RunBudget | None = None,
     require_resolved_dns: bool = False,
+    answers_within: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> Any:
     if browser is not None and browser.click_selector:
         try:
@@ -572,7 +574,8 @@ async def capture_browser_state(
             allow_unresolved=not require_resolved_dns,
         )
     try:
-        title = await _await_with_budget(page.title(), budget)
+        with answers_within():
+            title = await _await_with_budget(page.title(), budget)
         capture["page_title"] = title or None
         capture["_page_title_captured"] = True
     except BudgetExceeded:
@@ -585,7 +588,8 @@ async def capture_browser_state(
         )
         capture["page_title"] = None
     try:
-        await _capture_html_excerpt(page, capture, budget)
+        with answers_within():
+            await _capture_html_excerpt(page, capture, budget)
     except BudgetExceeded:
         raise
     except Exception as exc:
@@ -655,6 +659,7 @@ async def fetch_browser_response(
                 capture=capture,
                 budget=budget,
                 require_resolved_dns=require_resolved_dns,
+                answers_within=session.answers_within,
             )
         except BudgetExceeded:
             raise
